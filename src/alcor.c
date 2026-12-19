@@ -53,6 +53,19 @@ static int dma_arm;
 module_param(dma_arm, int, 0644);
 MODULE_PARM_DESC(dma_arm, "alcor-fix: con dma_verify_addr=0, escribir 1 arma el DMA para la siguiente lectura de 4096 B y 1 pagina (se desarma sola)");
 
+/*
+ * MMIO 0x00 NO es de solo escritura ni se puede comparar con lo escrito: es el
+ * PUNTERO VIVO del motor DMA (logs 143xxx). Tras escribir X, la lectura da el
+ * fin del DMA anterior (X_ant+0x1000) hasta que el motor arranca, y en las
+ * paginas re-armadas da X+0x180/0x200/0x400 (ya copiando). Lo util es leerlo
+ * en cada DMA_END: debe valer (pagina que acaba) + 0x1000. Con dma_ptr_strict=0
+ * (def.) una discrepancia solo se cuenta (stat_dma_ptr_mismatch) y se avisa; con
+ * 1 se trata como error de datos (-EIO) inmediato.
+ */
+static bool dma_ptr_strict;
+module_param(dma_ptr_strict, bool, 0644);
+MODULE_PARM_DESC(dma_ptr_strict, "alcor-fix: 1=un puntero DMA (MMIO 0x00) distinto de pagina+0x1000 en DMA_END es -EIO; 0=solo contarlo (def.)");
+
 static int dma_max_pages = 1;
 module_param(dma_max_pages, int, 0644);
 MODULE_PARM_DESC(dma_max_pages, "alcor-fix: con dma_verify_addr=0, paginas de 4 KiB maximas de la peticion armada (def. 1; tope 64; las siguientes se re-armaran con DMA_END)");
@@ -94,6 +107,7 @@ static struct {
 	u64 wr_blocks, wr_ns;		/* bloques PIO escritos y tiempo en iowrite32_rep */
 	u64 data_reqs, data_ns, data_blocks;	/* peticiones con datos: pared (cmd -> fin datos) */
 	u64 dma_reqs, dma_pages, dma_same_addr, dma_fallbacks, dma_armed_done;
+	u64 dma_ptr_mismatch, dma_cnt_mismatch, dma_eio;
 } st;
 #define ALCOR_STAT(n) module_param_named(stat_##n, st.n, ullong, 0444)
 ALCOR_STAT(irqs); ALCOR_STAT(irq_ns); ALCOR_STAT(irq_buf); ALCOR_STAT(irq_dend);
@@ -102,6 +116,7 @@ ALCOR_STAT(thr_runs); ALCOR_STAT(thr_ns);
 ALCOR_STAT(rd_blocks); ALCOR_STAT(rd_ns); ALCOR_STAT(wr_blocks); ALCOR_STAT(wr_ns);
 ALCOR_STAT(data_reqs); ALCOR_STAT(data_ns); ALCOR_STAT(data_blocks);
 ALCOR_STAT(dma_reqs); ALCOR_STAT(dma_pages); ALCOR_STAT(dma_same_addr); ALCOR_STAT(dma_fallbacks); ALCOR_STAT(dma_armed_done);
+ALCOR_STAT(dma_ptr_mismatch); ALCOR_STAT(dma_cnt_mismatch); ALCOR_STAT(dma_eio);
 
 enum alcor_cookie {
 	COOKIE_UNMAPPED,
@@ -130,6 +145,7 @@ struct alcor_sdmmc_host {
 	/* IRQ de datos recibidas durante la peticion armada, por tipo (solo diagnostico) */
 	u32 aq_buf, aq_dend, aq_dmaend, aq_cmd, aq_other, aq_pages;
 	unsigned int dma_failed:1;	/* no se pudo re-armar una pagina: error de datos inmediato */
+	u16 dma_progd, dma_chkd;	/* paginas programadas / con el puntero ya comprobado en esta peticion */
 
 	struct mutex cmd_mutex;
 
@@ -212,13 +228,16 @@ static struct device *alcor_dma_dev(struct alcor_sdmmc_host *host)
 
 /*
  * NOTAS 4: contador de paginas (MMIO 0x05, 16 bits) y luego direccion
- * (MMIO 0x00). Se escribe y se vuelve a leer ANTES de arrancar cada DMA; si
- * no coincide, no se hace DMA y la peticion se atiende por PIO.
+ * (MMIO 0x00). El contador se lee de vuelta (siempre valio 1 en las pruebas);
+ * la direccion NO se compara: MMIO 0x00 es el puntero vivo del motor (ver
+ * dma_ptr_strict). En la PRIMERA pagina un contador distinto de 1 aborta el DMA
+ * y la peticion va por PIO. En las re-armadas el motor ya esta en marcha, el
+ * registro podria estar vivo tambien: solo se cuenta (stat_dma_cnt_mismatch) y
+ * con dma_ptr_strict=1 es error.
  */
 static bool alcor_dma_program(struct alcor_sdmmc_host *host, u32 addr)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
-	u32 raddr;
 	u16 rcnt;
 
 	alcor_write16(priv, 1, AU6601_DMA_BOUNDARY);
@@ -226,24 +245,54 @@ static bool alcor_dma_program(struct alcor_sdmmc_host *host, u32 addr)
 
 	rcnt = alcor_read8(priv, AU6601_DMA_BOUNDARY) |
 	       alcor_read8(priv, AU6601_DMA_BOUNDARY + 1) << 8;
-	raddr = alcor_read32(priv, AU6601_REG_SDMA_ADDR);
 	if (host->dma_armed_req && !host->aq_pages)
 		dev_info(host->dev,
-			 "alcor-fix: DMA armado: CMD%u arg=0x%08x IOVA 0x%08x contador 0x%04x (esperado 1) direccion leida 0x%08x (no se exige) paginas=%d\n",
+			 "alcor-fix: DMA armado: CMD%u arg=0x%08x IOVA 0x%08x contador 0x%04x (esperado 1) puntero vivo MMIO 0x00 = 0x%08x (no se compara) paginas=%d\n",
 			 host->mrq ? host->mrq->cmd->opcode : 0,
-			 host->mrq ? host->mrq->cmd->arg : 0, addr, rcnt, raddr,
-			 host->sg_count);
+			 host->mrq ? host->mrq->cmd->arg : 0, addr, rcnt,
+			 alcor_read32(priv, AU6601_REG_SDMA_ADDR), host->sg_count);
 	else if (host->dma_armed_req)
 		dev_dbg(host->dev,
-			"alcor-fix: DMA armado: pagina %u re-armada: IOVA 0x%08x contador 0x%04x direccion leida 0x%08x\n",
-			host->aq_pages + 1, addr, rcnt, raddr);
-	if (rcnt == 1 && (raddr == addr || host->dma_armed_req))
+			"alcor-fix: DMA armado: pagina %u re-armada: IOVA 0x%08x contador 0x%04x puntero vivo 0x%08x\n",
+			host->aq_pages + 1, addr, rcnt,
+			alcor_read32(priv, AU6601_REG_SDMA_ADDR));
+	if (rcnt == 1)
 		return true;
 
+	if (!host->dma_progd) {
+		dev_warn_ratelimited(host->dev,
+			"alcor-fix: DMA abortado: contador 0x%04x (esperado 1); esta peticion va por PIO\n", rcnt);
+		return false;
+	}
+	st.dma_cnt_mismatch++;
 	dev_warn_ratelimited(host->dev,
-		"alcor-fix: DMA abortado: contador 0x%04x (esperado 1), direccion 0x%08x (esperada 0x%08x); uso PIO\n",
-		rcnt, raddr, addr);
-	return false;
+		"alcor-fix: DMA: contador 0x%04x (esperado 1) al re-armar la pagina %u%s\n",
+		rcnt, host->dma_progd + 1, dma_ptr_strict ? " (strict: -EIO)" : "");
+	return !dma_ptr_strict;
+}
+
+/*
+ * En cada DMA_END, antes de re-armar: el puntero vivo (MMIO 0x00) debe ser el
+ * fin de la pagina que acaba de terminar. Una vez por pagina (la IRQ puede
+ * procesarse dos veces: handler y hilo). Devuelve false si hay que abortar.
+ */
+static bool alcor_dma_check_ptr(struct alcor_sdmmc_host *host)
+{
+	u32 esperado, got;
+
+	if (host->dma_chkd >= host->dma_progd)
+		return true;
+	host->dma_chkd++;
+	esperado = host->last_dma_addr + AU6601_MAX_DMA_BLOCK_SIZE;
+	got = alcor_read32(host->alcor_pci, AU6601_REG_SDMA_ADDR);
+	if (got == esperado)
+		return true;
+
+	st.dma_ptr_mismatch++;
+	dev_warn_ratelimited(host->dev,
+		"alcor-fix: DMA: puntero MMIO 0x00 = 0x%08x, esperado 0x%08x (pagina %u de la peticion)%s\n",
+		got, esperado, host->dma_chkd, dma_ptr_strict ? " (strict: -EIO)" : "");
+	return !dma_ptr_strict;
 }
 
 static void alcor_reset(struct alcor_sdmmc_host *host, u8 val)
@@ -302,6 +351,7 @@ static bool alcor_data_set_dma(struct alcor_sdmmc_host *host)
 	}
 	host->sg = sg_next(host->sg);
 	host->sg_count--;
+	host->dma_progd++;
 	if (host->dma_armed_req)
 		host->aq_pages++;
 	return true;
@@ -468,6 +518,7 @@ static void alcor_prepare_data(struct alcor_sdmmc_host *host,
 	host->aq_buf = host->aq_dend = host->aq_dmaend = host->aq_cmd = host->aq_other = 0;
 	host->aq_pages = 0;
 	host->dma_failed = 0;
+	host->dma_progd = host->dma_chkd = 0;
 	dev_dbg(host->dev, "prepare DATA: sg %i, blocks: %i\n",
 			host->sg_count, host->blocks);
 
@@ -754,10 +805,21 @@ static int alcor_data_irq_done(struct alcor_sdmmc_host *host, u32 intmask)
 		alcor_trf_block_pio(host, false);
 		return 1;
 	case AU6601_INT_DMA_END:
-		if (!host->sg_count || host->dma_failed)
+		if (host->dma_failed)
+			break;
+		if (host->dma_on && !alcor_dma_check_ptr(host)) {
+			host->data->error = -EIO;
+			host->dma_failed = 1;
+			st.dma_eio++;
+			dev_err(host->dev,
+				"alcor-fix: DMA: puntero fuera de lo esperado (dma_ptr_strict=1); -EIO inmediato\n");
+			return 0;
+		}
+		if (!host->sg_count)
 			break;
 
 		if (!alcor_data_set_dma(host)) {
+			st.dma_eio++;
 			/*
 			 * A mitad de peticion no se puede volver a PIO (el chip ya
 			 * esta en modo DMA): error de datos inmediato (-EIO) para
