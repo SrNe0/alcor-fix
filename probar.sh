@@ -182,11 +182,11 @@ printf '%s\n' '# creado por probar.sh; se borra al terminar' 'blacklist alcor' '
         echo "        Descarga con: rmmod alcor; rmmod alcor_pci"
         exit 1
     fi
-    # El modulo puede forzar use_dma=0 al cargar (sin IOMMU de traduccion, o use_dma=1 aun no habilitado)
+    # El modulo puede forzar use_dma=0 al cargar (sin IOMMU de traduccion)
     if [ -n "$USE_DMA" ] && [ "$USE_DMA" != 0 ]; then
         USE_DMA_REAL="$(cat /sys/module/alcor/parameters/use_dma 2>/dev/null)"
         if [ "$USE_DMA_REAL" != "$USE_DMA" ]; then
-            echo "ABORTO: pediste use_dma=$USE_DMA pero el modulo quedo con use_dma=${USE_DMA_REAL:-?} (lo fuerza a 0 sin IOMMU de traduccion o con use_dma=1; ver 'alcor-fix' en el journal)."
+            echo "ABORTO: pediste use_dma=$USE_DMA pero el modulo quedo con use_dma=${USE_DMA_REAL:-?} (lo fuerza a 0 sin IOMMU de traduccion; ver 'alcor-fix' en el journal)."
             exit 1
         fi
         echo "use_dma efectivo: $USE_DMA_REAL"
