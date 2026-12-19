@@ -408,3 +408,17 @@ Resultado en hardware (EVO, `uhs=50`): CMD11 responde bien (resp0 `0x00000320`) 
 
 ### 23.2 Qué dice NOTAS de `Aux18vEn` y riesgo de escribirlo
 §2.10: en la variante B, 0xf1 bits 4-7 se copian de 0xeb (bit 3→4); §8.2: la clave `opción de chip: 1,8 V auxiliar` solo alimenta 0xf1 bit 4 (con su bit 7 = «usar mi valor») y **Windows no la consulta para decidir UHS**. Que signifique «1,8 V auxiliar» es **HIPÓTESIS** (solo el nombre). Con 0xeb = 0x00 el bit 4 vale 0 por configuración del chip/firmware. **No hay ningún riesgo conocido** porque nadie lo ha probado a 1; el riesgo desconocido es que 0xeb=0 signifique «la placa no tiene ese suministro» y activarlo lo habilite sin nada conectado (en el peor caso, 1,8 V sin regulación en un pin o ningún efecto). Por eso es de solo-carga (0444), vuelve a 0 y no se usa por defecto.
+
+## Vigesimocuarta tanda (rama `uhs`): descartar el reloj (hipótesis D) y comparar con Windows
+
+### 24.1 Resultado del diagnóstico (log 161156, 3 intentos idénticos)
+Reposo `0x84=0x80ff` (mapeo correcto: descarta C); tras CMD11 `0x00f0` (correcto); a +1/+5/+10/+20 ms y en la comprobación final `0x01f0` (CMD y DAT0-3 bajos, no cambia con el tiempo: descarta B). `uhs_tries=3` funcionó. Matiz: 0x85 es el byte alto de la lectura de 16 bits de 0x84, así que su bit 0 no demuestra el 1,8 V del host; y las muestras de +N ms se tomaban con el reloj parado por el núcleo (`0x72=0`).
+
+### 24.2 Cambios (un commit cada uno; `dkms/` sin tocar; por defecto nada cambia)
+1. **`uhs_diag` ampliado** (`alcor_pci.c` + `alcor.c`, **ABI `alcor-fix-abi-3`**: `probar.sh` carga los dos de `src/`, DKMS sigue en abi-2): registro en un anillo de **todos** los accesos MMIO (lecturas y escrituras, ancho, tiempo en µs y delta) desde que se envía CMD11 hasta la comprobación final o el primer fallo; se vuelca de una vez al final (sin printk durante la captura, para no distorsionar tiempos). Además un volcado `UHS clk` con 0x83, 0x72, 0x88, 0x86, 0x69, 0x70, 0x7a, 0x82, pads y PLL (0x1a5, 0x1a6, 0x1a8, 0x1aa) a +20 ms y en la comprobación final.
+2. **`uhs_win` bit 0** (uint, 0644, def. 0): justo tras `0x83=0x80` del cambio, reprogramar el reloj de identificación (Windows nunca deja 0x72 a 0).
+3. **`uhs_win` bit 1**: pads Sdr100 (0x43/0x04/0x00) **antes** de enviar CMD11, no durante el cambio.
+4. **NOTAS.md 8.9**: tabla paso a paso Windows (desensamblado) frente a Linux, anchos de acceso y respuestas a las preguntas (no hay registro legible de «1,8 V del host» distinto de las líneas; Windows no relee 0x85; escribe 0x85 con 8 bits, igual que Linux).
+
+### 24.3 Diferencias que quedan sin tocar
+Orden 0x72/0x88 (Linux escribe 0x72 y luego 0x88; Windows al revés; mismo valor en 400 kHz y 100 MHz) y 0x83=0x80 antes de cada comando sin datos (Linux no). `uhs_aux18v` sin probar, a petición.
