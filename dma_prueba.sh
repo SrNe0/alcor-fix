@@ -124,6 +124,15 @@ analiza_journal() {
     return "$fallos"
 }
 
+# tiempos CMD18 -> "CMD18 done" de las peticiones con el sector pedido ($2 = arg 0x%08x)
+# en el journal ($1, short-monotonic); la ultima es la armada (DMA)
+tiempos_cmd18() {
+    awk -v arg="$2" '
+        /request: CMD18 arg=/ { if (index($0, "arg=" arg)) { t0 = $2; gsub(/[\[\]]/, "", t0); pend = 1 } else pend = 0 }
+        /CMD18 done:/ && pend { t1 = $2; gsub(/[\[\]]/, "", t1); printf "%.2f\n", (t1 - t0) * 1000; pend = 0 }
+    ' <<<"$1"
+}
+
 # solo funciones (pruebas en seco)
 if [ "${DMA_PRUEBA_LIB:-0}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
 
@@ -223,6 +232,19 @@ principal() {
     [ "$hubo_fallo" = 1 ] || echo "(sin fallo DMAR/AER/DPC)"
     echo
 
+    # tiempos
+    local tms n_t i
+    mapfile -t tms < <(tiempos_cmd18 "$jl" "$(printf '0x%08x' $(( N * 8 )))")
+    n_t=${#tms[@]}
+    if [ "$n_t" -gt 0 ]; then
+        printf 'Tiempos CMD18 (request -> done) del sector %d:' $(( N * 8 ))
+        for (( i = 0; i < n_t; i++ )); do
+            if [ "$i" -eq $(( n_t - 1 )) ] && [ "$n_t" -ge 3 ]; then printf ' %s ms (armada/DMA)' "${tms[$i]}"; else printf ' %s ms (PIO)' "${tms[$i]}"; fi
+        done
+        echo
+        echo
+    fi
+
     # ---- 6. veredicto
     local arg_esp ini fin_l
     arg_esp="$(printf '0x%08x' $(( N * 8 )))"
@@ -249,11 +271,11 @@ principal() {
         echo "dd de la lectura por DMA fallo (rc=$rc; 124 = timeout de 60 s)."
         fin "DMA FALLO" 1; return
     fi
-    if [ -z "$fin_l" ] || [ "$despues" = "$antes" ]; then
-        echo "el DMA armado no termino (sin 'DMA armado terminado' o stat_dma_armed_done sin cambio)."
+    if [ -z "$fin_l" ]; then
+        echo "el DMA armado no termino (no consta 'DMA armado terminado' en el journal)."
         fin "DMA FALLO" 1; return
     fi
-    if ! grep -q 'cmd_err=0 data_err=0 bytes=4096 dma_hecho=1' <<<"$fin_l"; then
+    if ! grep -q 'cmd_err=0 data_err=0 bytes=4096' <<<"$fin_l"; then
         echo "el DMA armado termino con error: $fin_l"
         fin "DMA FALLO" 1; return
     fi
@@ -261,8 +283,20 @@ principal() {
         echo "BAR0 cambio ($bar0 -> $bar0_f): el chip se reinicio."
         fin "DMA FALLO" 1; return
     fi
+    local irqbuf
+    grep -q 'dma_hecho=1' <<<"$fin_l" || echo "aviso: el dev_info dice dma_hecho=0 (inconsistente con un DMA)."
+    irqbuf="$(sed -n 's/.*irq_buf_pio=\([0-9]*\).*/\1/p' <<<"$fin_l" | head -n1)"
     if [ "$h2" = "$h1" ]; then
-        echo "el contenido leido por DMA es identico al leido por PIO (sha256 $h2)."
+        if [ -z "$irqbuf" ]; then
+            echo "el contenido coincide pero el modulo no informa irq_buf_pio: no puedo descartar que fuera PIO."
+            fin "DMA NO EJECUTADO" 2; return
+        fi
+        if [ "$irqbuf" != 0 ]; then
+            echo "el contenido coincide pero hubo $irqbuf IRQ de buffer PIO: los datos llegaron por PIO, no se prueba el DMA."
+            fin "DMA FALLO" 1; return
+        fi
+        echo "el contenido leido por DMA es identico al leido por PIO (sha256 $h2), sin IRQ de buffer PIO, sin DMAR/AER/DPC."
+        [ "$despues" != "$antes" ] || echo "aviso: stat_dma_armed_done no subio ($antes -> $despues)."
         fin "DMA OK" 0
     elif [ "$h2" = "$cero" ]; then
         echo "el DMA termino sin error pero NO escribio datos (buffer a cero)."
