@@ -829,10 +829,20 @@ static irqreturn_t alcor_irq(int irq, void *d)
 
 	/* alcor-fix: 0xffffffff = dispositivo desaparecido, no son interrupciones */
 	if (status == 0xffffffff) {
+		/*
+		 * La linea INTx (compartida) queda asertada y, si seguimos
+		 * devolviendo IRQ_NONE, el nucleo acaba deshabilitando la IRQ
+		 * (log 130229: "irq 19: nobody cared"), tambien para los demas
+		 * dispositivos. Se enmascara INTx en el propio dispositivo (bit
+		 * INTX_DISABLE del COMMAND PCI) y se deja de procesar. Esta IRQ
+		 * se da por atendida; se vuelve a habilitar en el siguiente probe.
+		 */
 		if (!priv->dbg->gone_logged) {
 			priv->dbg->gone_logged = true;
+			pci_intx(priv->pdev, 0);
 			dev_err(host->dev,
-				"alcor-fix: INT_STATUS=0xffffffff, dispositivo desaparecido; ignoro estas IRQ\n");
+				"alcor-fix: INT_STATUS=0xffffffff, dispositivo desaparecido; INTx desactivada, dejo de procesar IRQ\n");
+			return IRQ_HANDLED;
 		}
 		return IRQ_NONE;
 	}
@@ -1556,6 +1566,9 @@ static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
 	/* make sure irqs are disabled */
 	alcor_write32(priv, 0, AU6601_REG_INT_ENABLE);
 	alcor_write32(priv, 0, AU6601_MS_INT_ENABLE);
+
+	/* por si un 0xffffffff anterior dejo INTx desactivada */
+	pci_intx(priv->pdev, 1);
 
 	ret = devm_request_threaded_irq(&pdev->dev, priv->irq,
 			alcor_irq, alcor_irq_thread, IRQF_SHARED,
