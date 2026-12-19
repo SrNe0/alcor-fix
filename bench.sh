@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# bench.sh: velocidad e integridad de la tarjeta montada (NO necesita sudo).
+#
+# Uso:   ./bench.sh [punto_de_montaje]        (def.: /run/media/$USER/SDCARD)
+#   SIZES="4096 1048576 104857600"  tamanos en bytes (multiplos de 4096; def. 4 KB, 1 MB, 100 MB)
+#   REPS=1                          repeticiones por tamano (cada una con datos aleatorios nuevos)
+#   BENCH_FORCE=1                   permitir un punto de montaje que no sea mmcblk (solo para probar el script)
+#
+# Por cada tamano y repeticion:
+#   1. genera un archivo aleatorio LOCAL (en un directorio temporal) y su sha256,
+#   2. lo escribe en la tarjeta con dd bs<=4M oflag=direct conv=fsync (tiempo = escritura real),
+#   3. lo relee de la tarjeta con dd iflag=direct (no pasa por la cache de paginas) y calcula su sha256
+#      en la misma pasada (el tiempo de lectura incluye ese hash, que es mucho mas rapido que la tarjeta),
+#   4. compara: SE DETIENE AL PRIMER HASH DISTINTO (conserva el archivo malo en la tarjeta para analizarlo).
+# Si el modulo alcor se cargo con pio_stats=1 (probar.sh: PARAMS_ALCOR="pio_stats=1 ..."), muestra tambien
+# los contadores de /sys/module/alcor/parameters/stat_* de cada fase.
+set -u
+
+MNT="${1:-/run/media/$USER/SDCARD}"
+SIZES="${SIZES:-4096 1048576 104857600}"
+REPS="${REPS:-1}"
+BENCH_FORCE="${BENCH_FORCE:-0}"
+PAR=/sys/module/alcor/parameters
+TMPD=""
+FALLO=0
+INICIO="$(date '+%Y-%m-%d %H:%M:%S')"
+
+die() { echo "ERROR: $*" >&2; exit 2; }
+cleanup() { [ -n "$TMPD" ] && rm -rf "$TMPD"; }
+trap cleanup EXIT
+
+# ---- comprobaciones previas ----
+[ "$BENCH_FORCE" = 1 ] || mountpoint -q "$MNT" || die "$MNT no es un punto de montaje (tarjeta sin montar)."
+[ -d "$MNT" ] || die "$MNT no existe"
+SRC_DEV="$(findmnt -no SOURCE -T "$MNT" 2>/dev/null)"
+FSTYPE="$(findmnt -no FSTYPE -T "$MNT" 2>/dev/null)"
+case "$SRC_DEV" in
+    /dev/mmcblk*) ;;
+    *) [ "$BENCH_FORCE" = 1 ] || die "$MNT es $SRC_DEV, no un mmcblk (BENCH_FORCE=1 para forzarlo)." ;;
+esac
+[ -w "$MNT" ] || die "$MNT no es escribible por $USER."
+MAX=0; for s in $SIZES; do [ $((s % 4096)) -eq 0 ] || die "tamano $s no multiplo de 4096"; [ "$s" -gt "$MAX" ] && MAX=$s; done
+LIBRE=$(df --output=avail -B1 "$MNT" | tail -1)
+[ "$LIBRE" -gt $((MAX + MAX / 5 + 1048576)) ] || die "poco espacio libre en $MNT ($LIBRE B) para $MAX B."
+TMPD="$(mktemp -d)" || die "no puedo crear directorio temporal"
+
+p() { cat "$PAR/$1" 2>/dev/null || echo "?"; }
+echo "=== bench.sh $(date -Is)  kernel $(uname -r) ==="
+echo "tarjeta: $SRC_DEV ($FSTYPE) en $MNT; libre $((LIBRE / 1048576)) MiB"
+echo "alcor: version $(cat /sys/module/alcor/version 2>/dev/null || echo ?)  use_dma=$(p use_dma) force_pio=$(p force_pio) pio_stats=$(p pio_stats)" \
+     "pwr_off_ms=$(p pwr_off_ms) pwr_settle_ms=$(p pwr_settle_ms) cmd_delay_us=$(p cmd_delay_us)"
+STATS=0; [ "$(p pio_stats)" = Y ] && STATS=1
+[ "$STATS" = 1 ] || echo "(sin contadores: cargar alcor con pio_stats=1 para ver IRQ/tiempos por fase)"
+echo "tamanos: $SIZES  repeticiones: $REPS"
+echo
+
+# ---- contadores ----
+NAMES="irqs irq_ns irq_buf irq_dend irq_dmaend irq_cmd irq_wake thr_runs thr_ns rd_blocks rd_ns wr_blocks wr_ns data_reqs data_ns data_blocks dma_reqs dma_pages dma_same_addr"
+snap() { local n; for n in $NAMES; do echo -n "$(cat "$PAR/stat_$n" 2>/dev/null || echo 0) "; done; echo; }
+# informe de una fase: $1 etiqueta, $2 snapshot antes, $3 despues, $4 us de pared
+informe() {
+    [ "$STATS" = 1 ] || return 0
+    awk -v lab="$1" -v wall="$4" -v names="$NAMES" -v a="$2" -v b="$3" 'BEGIN{
+        n=split(names,N," "); split(a,A," "); split(b,B," ");
+        for(i=1;i<=n;i++) d[N[i]]=B[i]-A[i];
+        blk=d["rd_blocks"]+d["wr_blocks"]; if(blk==0) blk=d["data_blocks"];
+        printf "    [%s] bloques=%d  reqs=%d (dma %d, %d paginas, misma-dir %d)\n", lab, blk, d["data_reqs"], d["dma_reqs"], d["dma_pages"], d["dma_same_addr"];
+        if (d["irqs"]>0 && blk>0) printf "    [%s] IRQ=%d (%.2f/bloque: buf %d, data_end %d, dma_end %d, cmd %d; hilo %d)\n", lab, d["irqs"], d["irqs"]/blk, d["irq_buf"], d["irq_dend"], d["irq_dmaend"], d["irq_cmd"], d["irq_wake"];
+        if (blk>0) {
+            if (d["rd_blocks"]>0) printf "    [%s] ioread32_rep: %.1f us/bloque (%.1f%% del tiempo de pared)\n", lab, d["rd_ns"]/d["rd_blocks"]/1000, 100*d["rd_ns"]/1000/wall;
+            if (d["wr_blocks"]>0) printf "    [%s] iowrite32_rep: %.1f us/bloque (%.1f%% del tiempo de pared)\n", lab, d["wr_ns"]/d["wr_blocks"]/1000, 100*d["wr_ns"]/1000/wall;
+            printf "    [%s] handler IRQ: %.1f us/bloque; hilo: %.1f us/bloque; peticion (cmd->fin datos): %.1f us/bloque; pared total: %.1f us/bloque\n", lab, d["irq_ns"]/blk/1000, d["thr_ns"]/blk/1000, d["data_ns"]/blk/1000, wall/blk;
+        }
+    }'
+}
+
+mbs() { awk -v b="$1" -v us="$2" 'BEGIN{ if(us<=0) us=1; printf "%.2f", b/us }'; }   # B/us = MB/s
+
+RES=""
+for size in $SIZES; do
+  for rep in $(seq 1 "$REPS"); do
+    src="$TMPD/src.$size.$rep"
+    dst="$MNT/.bench-alcor.$size.$rep"
+    bs=$(( size < 4194304 ? size : 4194304 ))
+    head -c "$size" /dev/urandom > "$src" || die "no puedo generar datos aleatorios"
+    h0="$(sha256sum "$src" | cut -d' ' -f1)"
+    echo "--- $size B (rep $rep), bs=$bs ---"
+
+    # escritura
+    s0="$(snap)"; t0=${EPOCHREALTIME/./}
+    if ! dd if="$src" of="$dst" bs=$bs oflag=direct conv=fsync status=none 2>"$TMPD/dd.err"; then
+        echo "    dd con oflag=direct fallo ($(head -1 "$TMPD/dd.err")); reintento sin direct"
+        dd if="$src" of="$dst" bs=$bs conv=fsync status=none 2>"$TMPD/dd.err" || die "escritura fallida: $(head -1 "$TMPD/dd.err")"
+    fi
+    t1=${EPOCHREALTIME/./}; s1="$(snap)"
+    wus=$((t1 - t0)); wmb=$(mbs "$size" "$wus")
+    echo "    escritura: ${wmb} MB/s  ($((wus / 1000)) ms)"
+    informe escritura "$s0" "$s1" "$wus"
+    sync -f "$MNT" 2>/dev/null || sync
+
+    # lectura + hash (iflag=direct: lee de la tarjeta, no de la cache)
+    s0="$(snap)"; t0=${EPOCHREALTIME/./}
+    h1="$(dd if="$dst" bs=$bs iflag=direct status=none 2>"$TMPD/dd.err" | sha256sum | cut -d' ' -f1)"
+    if [ -s "$TMPD/dd.err" ]; then
+        echo "    dd con iflag=direct fallo ($(head -1 "$TMPD/dd.err")); reintento sin direct (puede leer de la cache!)"
+        t0=${EPOCHREALTIME/./}
+        h1="$(dd if="$dst" bs=$bs iflag=nocache status=none 2>/dev/null | sha256sum | cut -d' ' -f1)"
+    fi
+    t1=${EPOCHREALTIME/./}; s1="$(snap)"
+    rus=$((t1 - t0)); rmb=$(mbs "$size" "$rus")
+    echo "    lectura:   ${rmb} MB/s  ($((rus / 1000)) ms)"
+    informe lectura "$s0" "$s1" "$rus"
+
+    if [ "$h0" = "$h1" ]; then
+        echo "    sha256 OK  ${h0:0:16}…"
+        RES+="$(printf '%12d  %6s  %12s  %12s  OK\n' "$size" "$rep" "$wmb" "$rmb")"$'\n'
+        rm -f "$dst"
+    else
+        echo "    *** SHA256 DISTINTO ***  esperado $h0"
+        echo "                              leido    $h1"
+        echo "    archivo conservado en la tarjeta: $dst   (original: $src)"
+        RES+="$(printf '%12d  %6s  %12s  %12s  FALLO\n' "$size" "$rep" "$wmb" "$rmb")"$'\n'
+        FALLO=1
+        TMPD=""   # conservar tambien el original local para compararlo (no se borra)
+        break 2
+    fi
+    rm -f "$src"
+  done
+done
+
+echo
+echo "=================== RESUMEN ==================="
+printf '%12s  %6s  %12s  %12s  %s\n' "bytes" "rep" "escr. MB/s" "lect. MB/s" "sha256"
+printf '%s' "$RES"
+# errores del kernel durante la prueba (si journalctl lo permite sin sudo)
+if J="$(journalctl -k --since "$INICIO" --no-pager -o short-monotonic 2>/dev/null)"; then
+    E="$(echo "$J" | grep -Ei 'alcor|mmc' | grep -Ei 'timeout|error|I/O|-110|-84|-5\b|stuck' || true)"
+    echo "mensajes de error del kernel durante la prueba: $(echo -n "$E" | grep -c . || true)"
+    [ -n "$E" ] && echo "$E" | head -10
+fi
+if [ "$FALLO" = 1 ]; then echo "RESULTADO: FALLO DE INTEGRIDAD"; exit 1; fi
+echo "RESULTADO: todos los hashes coinciden"

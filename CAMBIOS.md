@@ -126,3 +126,12 @@ Solo se usa DMA en las peticiones que ya cumplían las condiciones del driver (C
 - El comentario de `alcor_pci.h` dice que el motor del 6621 *se dispara por cambio de dirección*: dos páginas seguidas con la misma dirección lo dejarían parado. Con E/S directa de `dd` reutilizando el mismo buffer podría ocurrir entre peticiones. El contador `stat_dma_same_addr` (con `pio_stats=1`) cuenta cuándo se repite la dirección; si aparecen timeouts de 10 s (`Timeout waiting for hardware interrupt`) y ese contador sube, esa es la causa.
 - No sé si el SDMA de estilo 6601/6621 funciona igual en el 6625 (NOTAS §8, dudas abiertas).
 - El camino de escritura DMA (`use_dma=1`) es el de mayor riesgo para los datos de la tarjeta: usar solo con la tarjeta de pruebas.
+
+### 8.4 `bench.sh` (sin sudo)
+`./bench.sh [/run/media/$USER/SDCARD]`; `SIZES` (def. `4096 1048576 104857600`), `REPS` (def. 1). Por tamaño: datos aleatorios locales → sha256 → `dd bs≤4M oflag=direct conv=fsync` a la tarjeta (tiempo de escritura real, con fsync) → `dd iflag=direct | sha256sum` (lee de la tarjeta, no de la caché de páginas; ese tiempo incluye el hash, mucho más rápido que la tarjeta) → comparación. **Se detiene al primer hash distinto**, deja el archivo malo en la tarjeta y sale con código 1. Si el módulo se cargó con `pio_stats=1`, imprime por fase los IRQ/bloque, µs/bloque en `ioread32_rep`/`iowrite32_rep`, tiempo en el handler y en el hilo, y para DMA las páginas y `dma_same_addr`. Al final cuenta mensajes de error del kernel durante la prueba (si `journalctl` lo permite sin sudo). Aborta si el punto de montaje no es un `mmcblk` (`BENCH_FORCE=1` lo salta, solo para probar el script) o falta espacio.
+Verificado en seco, sin tarjeta: en tmpfs con tamaños pequeños, y la ruta de fallo con un `sha256sum` falso (para en el primer hash distinto, conserva el archivo, código 1).
+
+**Protocolo sugerido** (cada paso recargando los módulos con `probar.sh`, tarjeta desmontada; `sudo PARAMS_ALCOR="…" ./probar.sh`):
+1. `pio_stats=1` (PIO, referencia): confirma o desmiente el modelo de 8.2 (`bench.sh`).
+2. `pio_stats=1 use_dma=2` (DMA solo lectura): ver si `dma_pages`>0, la velocidad de lectura y que no haya `Timeout waiting for hardware interrupt` (si lo hay y `dma_same_addr`>0, ver riesgos de 8.3).
+3. `pio_stats=1 use_dma=1` (DMA lectura y escritura), solo si el 2 fue limpio.
