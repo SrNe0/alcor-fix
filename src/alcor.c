@@ -175,6 +175,17 @@ static unsigned int uhs_tries = 3;
 module_param(uhs_tries, uint, 0644);
 MODULE_PARM_DESC(uhs_tries, "alcor-fix: UHS: fallos del cambio a 1,8 V tras los cuales se rinde y sigue en High Speed (def. 3; 0 = reintentos del nucleo, ~10)");
 
+/*
+ * Diferencias concretas con la secuencia de Windows (NOTAS 8.9), activables una a una:
+ *  bit 0 (1): tras 0x83=0x80 del cambio de tension, reprogramar YA el reloj de identificacion.
+ *             Windows nunca pone 0x72 a 0: "parar SDCLK" es solo 0x83=0 y, al reanudar,
+ *             el reloj de identificacion se reescribe a continuacion. El nucleo en cambio
+ *             deja 0x72=0 y no lo reprograma hasta ~10 ms despues.
+ */
+static unsigned int uhs_win;
+module_param(uhs_win, uint, 0644);
+MODULE_PARM_DESC(uhs_win, "alcor-fix: UHS: imitar a Windows: bit0=reloj de identificacion justo tras 0x83=0x80 (def. 0)");
+
 static bool force_pio = true;
 module_param(force_pio, bool, 0444);
 MODULE_PARM_DESC(force_pio, "alcor-fix: no usar nunca DMA, solo PIO (def. 1)");
@@ -272,6 +283,7 @@ struct alcor_sdmmc_host {
 	unsigned char		vchk;		/* VCHK_*: comprobacion de lineas pendiente (CMD11) */
 	bool			aux18_set;	/* uhs_aux18v puso 0xf1 bit 4 (hay que deshacerlo) */
 	unsigned int		uhs_fails;	/* cambios a 1,8 V fallidos desde que se inserto la tarjeta */
+	unsigned int		last_clock;	/* ultimo reloj no nulo pedido (el de identificacion en CMD11) */
 	bool			tuning;		/* barrido de tuning en curso (timeout de comando de 1 s) */
 	bool			uhs_mode;	/* SDR50 con reloj > 50 MHz activo */
 	bool			uhs_off;	/* UHS desactivado tras un fallo hasta quitar la tarjeta */
@@ -1335,6 +1347,8 @@ static void alcor_set_clock_6625(struct alcor_sdmmc_host *host,
 	 * reloj cambia (NOTAS 2.3/2.4): no reescribirlos si ya estan puestos.
 	 */
 	host->ident_clk = mhz < 2;
+	if (clock)
+		host->last_clock = clock;
 	if (sel == host->last_sel)
 		return;
 	host->last_sel = sel;
@@ -1990,6 +2004,8 @@ static int alcor_signal_voltage_switch(struct mmc_host *mmc,
 		msleep(1);
 		alcor_write8(priv, AU6601_DATA_WRITE, AU6601_DATA_XFER_CTRL);
 		host->last_sel = 0;	/* los pads cambiaron: forzar la reprogramacion del reloj */
+		if ((uhs_win & 1) && host->last_clock)
+			alcor_set_clock(host, host->last_clock);	/* NOTAS 8.9: como Windows, sin dejar 0x72 a 0 */
 		if (uhs_diag) {
 			/* tiempos desde la reanudacion de 0x83: 1, 5, 10 y 20 ms */
 			msleep(1);
