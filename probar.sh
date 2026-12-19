@@ -13,7 +13,9 @@
 #   logs/AAAAMMDD-HHMMSS.txt            COMMAND/BAR0/LnkCtl (setpci), log filtrado
 #                                        (alcor|mmc|aer), lsblk y un resumen
 #   logs/AAAAMMDD-HHMMSS.journal.txt    log completo del kernel desde el inicio
-# NO monta ni lee ningun dispositivo de bloque.
+# Siempre prueba los DOS modulos de src/: si udev carga otro alcor (DKMS/kernel) entre
+# medias, se descarga y se carga el de src/; despues se verifica por srcversion y se
+# aborta si no coinciden. NO monta ni lee ningun dispositivo de bloque.
 # Para volver a los modulos del kernel: rmmod alcor; rmmod alcor_pci; modprobe alcor
 set -u
 
@@ -79,6 +81,22 @@ fi
 
 INICIO="$(date '+%Y-%m-%d %H:%M:%S')"
 
+# Compara el srcversion de lo que hay cargado (/sys/module) con el de src/*.ko.
+verificar_modulos() {
+    local m want have ok=0
+    for m in alcor_pci alcor; do
+        want="$(modinfo -F srcversion "$DIR/src/$m.ko" 2>/dev/null)"
+        have="$(cat /sys/module/$m/srcversion 2>/dev/null)"
+        if [ -n "$want" ] && [ "$want" = "$have" ]; then
+            echo "$m: cargado = src/  (srcversion $have)"
+        else
+            echo "$m: NO coincide  cargado='${have:-ninguno}'  src='${want:-?}'"
+            ok=1
+        fi
+    done
+    return $ok
+}
+
 {
     echo "# probar.sh $(date -Is)  kernel $(uname -r)  espera ${ESPERA}s"
     echo "# inicio (journalctl --since): $INICIO   VERBOSE=$VERBOSE"
@@ -98,8 +116,32 @@ INICIO="$(date '+%Y-%m-%d %H:%M:%S')"
     echo "--- carga ---"
     echo "params alcor_pci: dyndbg=+p trace=1 $PARAMS_ALCOR_PCI"
     echo "params alcor:     $DYN_ALCOR $PARAMS_ALCOR"
-    insmod "$DIR/src/alcor_pci.ko" dyndbg=+p trace=1 $PARAMS_ALCOR_PCI 2>&1 || echo "ERROR insmod alcor_pci"
-    insmod "$DIR/src/alcor.ko" "$DYN_ALCOR" $PARAMS_ALCOR 2>&1 || echo "ERROR insmod alcor"
+    insmod "$DIR/src/alcor_pci.ko" dyndbg=+p trace=1 $PARAMS_ALCOR_PCI 2>&1 \
+        || { echo "ABORTO: no pude cargar src/alcor_pci.ko"; exit 1; }
+    # En cuanto alcor_pci crea el hijo alcor_sdmmc, udev carga SU 'alcor' (updates/dkms
+    # o el del kernel) por el alias de la plataforma; si gana la carrera, nuestro
+    # insmod falla con "File exists" y la prueba mezclaria modulos. Se descarga el
+    # que haya puesto udev y se reintenta hasta cargar el de src/.
+    CARGADO=0
+    for intento in $(seq 1 15); do
+        if SALIDA="$(insmod "$DIR/src/alcor.ko" "$DYN_ALCOR" $PARAMS_ALCOR 2>&1)"; then
+            CARGADO=1; echo "insmod src/alcor.ko: ok (intento $intento)"; break
+        fi
+        echo "insmod src/alcor.ko (intento $intento): $SALIDA"
+        if lsmod | grep -q '^alcor '; then
+            echo "    ya hay un alcor cargado por udev (srcversion $(cat /sys/module/alcor/srcversion 2>/dev/null)); lo descargo"
+            rmmod alcor 2>&1 | sed 's/^/    /'
+        fi
+        sleep 0.2
+    done
+    [ "$CARGADO" = 1 ] || { echo "ABORTO: no pude cargar src/alcor.ko"; exit 1; }
+    # Verificacion: los dos modulos cargados deben ser los de src/ (mismo srcversion)
+    echo "--- verificacion de los modulos cargados ---"
+    if ! verificar_modulos; then
+        echo "ABORTO: los modulos cargados NO son los de src/ (prueba invalida)."
+        echo "        Descarga con: rmmod alcor; rmmod alcor_pci"
+        exit 1
+    fi
     # Refuerzo (si hay debugfs) y comprobacion de que el mensaje por bloque esta apagado
     if [ -e "$CTL" ]; then
         if [ "$VERBOSE" != 1 ]; then
@@ -145,6 +187,8 @@ INICIO="$(date '+%Y-%m-%d %H:%M:%S')"
         | sed 's/^/    /' | grep . || echo "    (ninguno)"
     echo "tarjeta detectada por el nucleo:"
     grep -E 'new .*card at address|card .* removed' "$FILTRADO" | sed 's/^/    /' | grep . || echo "    (ningun 'new ... card')"
+    echo "modulos cargados:"
+    verificar_modulos | sed 's/^/    /'
     echo "reinicio del chip detectado: $(grep -c 'REINICIO DEL CHIP' "$FILTRADO")"
     echo "mmcblk0 segun lsblk: $(lsblk -dno NAME,SIZE /dev/mmcblk0 2>/dev/null || echo 'no existe')"
     rm -f "$FILTRADO"

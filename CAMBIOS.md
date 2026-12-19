@@ -135,3 +135,10 @@ Verificado en seco, sin tarjeta: en tmpfs con tamaños pequeños, y la ruta de f
 1. `pio_stats=1` (PIO, referencia): confirma o desmiente el modelo de 8.2 (`bench.sh`).
 2. `pio_stats=1 use_dma=2` (DMA solo lectura): ver si `dma_pages`>0, la velocidad de lectura y que no haya `Timeout waiting for hardware interrupt` (si lo hay y `dma_same_addr`>0, ver riesgos de 8.3).
 3. `pio_stats=1 use_dma=1` (DMA lectura y escritura), solo si el 2 fue limpio.
+
+## Novena tanda: arreglos de los scripts (rama `velocidad`)
+
+### 9.1 probar.sh: cargar siempre los dos módulos de `src/`
+**Fallo** (`logs/20261219-124019.txt`): tras `insmod src/alcor_pci.ko`, `alcor_pci` crea el hijo MFD `alcor_sdmmc` y udev carga *su* `alcor` por el alias de la plataforma (el de `updates/dkms`, versión 0.1 instalada); entonces `insmod src/alcor.ko` fallaba con «File exists». Se probó `alcor_pci` nuevo con `alcor` viejo (de ahí `use_dma=?`, `pio_stats=?`, y los timeouts/-110 de esa prueba, que no valen).
+**Arreglo.** (a) Si `insmod src/alcor.ko` falla y hay un `alcor` cargado, se descarga ese (el de udev) y se reintenta, hasta 15 veces cada 0,2 s. Una vez cargado el de `src/`, el alias de udev ya no puede cargar otro (mismo nombre). (b) Verificación obligatoria: se compara el `srcversion` de `/sys/module/{alcor_pci,alcor}` con el de `modinfo -F srcversion src/*.ko`, se muestra en el log y **se aborta** si alguno no coincide. (c) La misma comprobación se repite en el RESUMEN. Los `srcversion` de los módulos DKMS instalados (`F6B66D7E…`/`DA621DEC…`) difieren de los de `src/` (`C1E92421…`/`9EB20CC7…`), así que la comprobación distingue una combinación mezclada.
+No se toca nada fuera de la carpeta (no se escribe en `/etc/modprobe.d`).
