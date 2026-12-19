@@ -15,6 +15,8 @@
 # Si el modulo alcor se cargo con pio_stats=1 (probar.sh: PARAMS_ALCOR="pio_stats=1 ..."), muestra tambien
 # los contadores de /sys/module/alcor/parameters/stat_* de cada fase.
 set -u
+# Con LC_NUMERIC=es_* EPOCHREALTIME y awk usan coma decimal y la aritmetica se rompe.
+export LC_ALL=C
 
 MNT="${1:-/run/media/$USER/SDCARD}"
 SIZES="${SIZES:-4096 1048576 104857600}"
@@ -25,7 +27,15 @@ TMPD=""
 FALLO=0
 INICIO="$(date '+%Y-%m-%d %H:%M:%S')"
 
-die() { echo "ERROR: $*" >&2; exit 2; }
+die() { echo "ERROR: $*" >&2; echo "RESULTADO: FALLO (no se pudo completar la prueba)"; exit 2; }
+
+# Tiempo en microsegundos enteros -> variable global T (sin subshell). Acepta el
+# separador decimal '.' o ',' y, si aun asi no es un entero, recurre a date +%s%N.
+ahora_us() {
+    T="${EPOCHREALTIME/[.,]/}"
+    [[ "$T" =~ ^[0-9]+$ ]] || T=$(( $(date +%s%N) / 1000 ))
+    T=$((10#$T))
+}
 cleanup() { [ -n "$TMPD" ] && rm -rf "$TMPD"; }
 trap cleanup EXIT
 
@@ -49,6 +59,10 @@ echo "=== bench.sh $(date -Is)  kernel $(uname -r) ==="
 echo "tarjeta: $SRC_DEV ($FSTYPE) en $MNT; libre $((LIBRE / 1048576)) MiB"
 echo "alcor: version $(cat /sys/module/alcor/version 2>/dev/null || echo ?)  use_dma=$(p use_dma) force_pio=$(p force_pio) pio_stats=$(p pio_stats)" \
      "pwr_off_ms=$(p pwr_off_ms) pwr_settle_ms=$(p pwr_settle_ms) cmd_delay_us=$(p cmd_delay_us)"
+if [ ! -d "$PAR" ] || [ ! -e "$PAR/use_dma" ]; then
+    echo "AVISO: el alcor cargado no tiene use_dma/pio_stats: NO es el de src/ (¿DKMS 0.1 o del kernel?)."
+    echo "       Usa probar.sh (verifica que se cargan los dos de src/) antes de medir."
+fi
 STATS=0; [ "$(p pio_stats)" = Y ] && STATS=1
 [ "$STATS" = 1 ] || echo "(sin contadores: cargar alcor con pio_stats=1 para ver IRQ/tiempos por fase)"
 echo "tamanos: $SIZES  repeticiones: $REPS"
@@ -77,6 +91,12 @@ informe() {
 mbs() { awk -v b="$1" -v us="$2" 'BEGIN{ if(us<=0) us=1; printf "%.2f", b/us }'; }   # B/us = MB/s
 
 RES=""
+ESPERADAS=0; COMPLETADAS=0
+for s_ in $SIZES; do ESPERADAS=$((ESPERADAS + REPS)); done
+# Marca un fallo de la prueba (fase que no termina, error de dd...), lo anota en el
+# resumen y sale de los bucles: nunca puede acabar en "todos los hashes coinciden".
+fallo() { echo "    *** FALLO: $* ***"; RES+="$(printf '%12d  %6s  %12s  %12s  FALLO (%s)\n' "$size" "$rep" "${wmb:--}" "${rmb:--}" "$*")"$'\n'; FALLO=1; }
+
 for size in $SIZES; do
   for rep in $(seq 1 "$REPS"); do
     src="$TMPD/src.$size.$rep"
@@ -86,34 +106,41 @@ for size in $SIZES; do
     h0="$(sha256sum "$src" | cut -d' ' -f1)"
     echo "--- $size B (rep $rep), bs=$bs ---"
 
+    wmb=""; rmb=""
     # escritura
-    s0="$(snap)"; t0=${EPOCHREALTIME/./}
+    s0="$(snap)"; ahora_us; t0=$T
     if ! dd if="$src" of="$dst" bs=$bs oflag=direct conv=fsync status=none 2>"$TMPD/dd.err"; then
         echo "    dd con oflag=direct fallo ($(head -1 "$TMPD/dd.err")); reintento sin direct"
-        dd if="$src" of="$dst" bs=$bs conv=fsync status=none 2>"$TMPD/dd.err" || die "escritura fallida: $(head -1 "$TMPD/dd.err")"
+        if ! dd if="$src" of="$dst" bs=$bs conv=fsync status=none 2>"$TMPD/dd.err"; then
+            fallo "escritura: $(head -1 "$TMPD/dd.err")"; break 2
+        fi
     fi
-    t1=${EPOCHREALTIME/./}; s1="$(snap)"
-    wus=$((t1 - t0)); wmb=$(mbs "$size" "$wus")
+    ahora_us; t1=$T; s1="$(snap)"
+    wus=$((t1 - t0)); [ "$wus" -gt 0 ] || { fallo "tiempo de escritura invalido ($wus us)"; break 2; }
+    wmb=$(mbs "$size" "$wus")
     echo "    escritura: ${wmb} MB/s  ($((wus / 1000)) ms)"
     informe escritura "$s0" "$s1" "$wus"
     sync -f "$MNT" 2>/dev/null || sync
 
     # lectura + hash (iflag=direct: lee de la tarjeta, no de la cache)
-    s0="$(snap)"; t0=${EPOCHREALTIME/./}
+    s0="$(snap)"; ahora_us; t0=$T
     h1="$(dd if="$dst" bs=$bs iflag=direct status=none 2>"$TMPD/dd.err" | sha256sum | cut -d' ' -f1)"
     if [ -s "$TMPD/dd.err" ]; then
         echo "    dd con iflag=direct fallo ($(head -1 "$TMPD/dd.err")); reintento sin direct (puede leer de la cache!)"
-        t0=${EPOCHREALTIME/./}
-        h1="$(dd if="$dst" bs=$bs iflag=nocache status=none 2>/dev/null | sha256sum | cut -d' ' -f1)"
+        ahora_us; t0=$T
+        h1="$(dd if="$dst" bs=$bs iflag=nocache status=none 2>"$TMPD/dd.err" | sha256sum | cut -d' ' -f1)"
+        [ -s "$TMPD/dd.err" ] && { fallo "lectura: $(head -1 "$TMPD/dd.err")"; break 2; }
     fi
-    t1=${EPOCHREALTIME/./}; s1="$(snap)"
-    rus=$((t1 - t0)); rmb=$(mbs "$size" "$rus")
+    ahora_us; t1=$T; s1="$(snap)"
+    rus=$((t1 - t0)); [ "$rus" -gt 0 ] || { fallo "tiempo de lectura invalido ($rus us)"; break 2; }
+    rmb=$(mbs "$size" "$rus")
     echo "    lectura:   ${rmb} MB/s  ($((rus / 1000)) ms)"
     informe lectura "$s0" "$s1" "$rus"
 
     if [ "$h0" = "$h1" ]; then
         echo "    sha256 OK  ${h0:0:16}…"
         RES+="$(printf '%12d  %6s  %12s  %12s  OK\n' "$size" "$rep" "$wmb" "$rmb")"$'\n'
+        COMPLETADAS=$((COMPLETADAS + 1))
         rm -f "$dst"
     else
         echo "    *** SHA256 DISTINTO ***  esperado $h0"
@@ -138,5 +165,9 @@ if J="$(journalctl -k --since "$INICIO" --no-pager -o short-monotonic 2>/dev/nul
     echo "mensajes de error del kernel durante la prueba: $(echo -n "$E" | grep -c . || true)"
     [ -n "$E" ] && echo "$E" | head -10
 fi
-if [ "$FALLO" = 1 ]; then echo "RESULTADO: FALLO DE INTEGRIDAD"; exit 1; fi
-echo "RESULTADO: todos los hashes coinciden"
+echo "fases completadas con hash correcto: $COMPLETADAS de $ESPERADAS"
+if [ "$FALLO" = 1 ]; then echo "RESULTADO: FALLO"; exit 1; fi
+if [ "$COMPLETADAS" -ne "$ESPERADAS" ]; then
+    echo "RESULTADO: FALLO (prueba incompleta: $COMPLETADAS de $ESPERADAS)"; exit 1
+fi
+echo "RESULTADO: todos los hashes coinciden ($COMPLETADAS de $ESPERADAS)"
