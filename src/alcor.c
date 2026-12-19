@@ -25,6 +25,7 @@
 #include <linux/mmc/host.h>
 #include <linux/iommu.h>
 #include <linux/mmc/mmc.h>
+#include <linux/mmc/sd.h>
 
 #include "alcor_pci.h"
 
@@ -214,7 +215,20 @@ struct alcor_sdmmc_host {
 	u16			last_sel;	/* ultimo 0x72 escrito (0 = ninguno) */
 	bool			ident_clk;	/* reloj de identificacion activo */
 	unsigned char		cur_power_mode;
+	unsigned char		vchk;		/* VCHK_*: comprobacion de lineas pendiente (CMD11) */
 };
+
+/*
+ * alcor-fix, NOTAS.md 8.1: comprobaciones de lineas del cambio a 1,8 V.
+ * Tras la R1 de CMD11 la tarjeta baja CMD y DAT0-3 (ALCOR_VCHK_LOW); tras
+ * el cambio y el reloj de identificacion deben estar todas en alto
+ * (ALCOR_VCHK_HIGH). Solo se arma al enviar CMD11, asi que sin UHS (el
+ * nucleo nunca manda CMD11) card_busy() se comporta como siempre.
+ */
+#define ALCOR_VCHK_NONE		0
+#define ALCOR_VCHK_LOW		1
+#define ALCOR_VCHK_HIGH		2
+#define ALCOR_VLINES_MASK	0x0f	/* DAT3..DAT0 en 0x84 */
 
 static const struct alcor_pll_conf alcor_pll_cfg[] = {
 	/* MHZ,		CLK src,		max div, min div */
@@ -610,6 +624,8 @@ static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 	host->cmd = cmd;
 	if (pio_stats && cmd->data)
 		host->req_t0 = ktime_get_ns();
+	if (cmd->opcode == SD_SWITCH_VOLTAGE)
+		host->vchk = ALCOR_VCHK_LOW;	/* NOTAS 8.1 paso 3: lo comprobara card_busy() */
 	/* NOTAS 2.6 p.13: 20 us entre comandos a reloj de identificacion */
 	if (cmd_delay_us && host->ident_clk)
 		udelay(cmd_delay_us);
@@ -1300,11 +1316,47 @@ static void alcor_set_bus_width(struct mmc_host *mmc, struct mmc_ios *ios)
 
 }
 
+/*
+ * Estado de CMD (bit 15 de 0x84) y DAT0-3 (bits 3:0). El bit 15 es el bit 7 del
+ * byte 0x85 (AU6601_OPT_CMD_LINE_LEVEL al leerlo); no hay lectura de 16 bits en
+ * alcor_pci, asi que se leen los dos bytes.
+ */
+static bool alcor_lines_all(struct alcor_sdmmc_host *host, bool high)
+{
+	struct alcor_pci_priv *priv = host->alcor_pci;
+	u8 dat = alcor_read8(priv, AU6601_DATA_PIN_STATE) & ALCOR_VLINES_MASK;
+	bool cmd = alcor_read8(priv, AU6601_OPT) & AU6601_OPT_CMD_LINE_LEVEL;
+
+	return high ? (dat == ALCOR_VLINES_MASK && cmd) : (dat == 0 && !cmd);
+}
+
 static int alcor_card_busy(struct mmc_host *mmc)
 {
 	struct alcor_sdmmc_host *host = mmc_priv(mmc);
 	struct alcor_pci_priv *priv = host->alcor_pci;
+	unsigned char vchk = host->vchk;
 	u8 status;
+
+	/*
+	 * NOTAS 8.1 pasos 3 y 6, solo si se envio CMD11. El nucleo llama aqui
+	 * justo despues de CMD11 (espera "ocupado" = todo en bajo) y despues del
+	 * cambio (ocupado = alguna linea no esta en alto -> -EAGAIN y ciclo de
+	 * alimentacion, es decir, se vuelve a 3,3 V).
+	 */
+	if (vchk != ALCOR_VCHK_NONE) {
+		bool busy;
+
+		host->vchk = ALCOR_VCHK_NONE;
+		if (vchk == ALCOR_VCHK_LOW)
+			busy = alcor_lines_all(host, false);
+		else
+			busy = !alcor_lines_all(host, true);
+		dev_info(host->dev, "alcor-fix: UHS: lineas CMD/DAT0-3 %s tras %s: %s\n",
+			 vchk == ALCOR_VCHK_LOW ? "en bajo" : "en alto",
+			 vchk == ALCOR_VCHK_LOW ? "CMD11" : "el cambio de tension",
+			 (vchk == ALCOR_VCHK_LOW) == busy ? "correcto" : "FALLO");
+		return busy;
+	}
 
 	/* Check whether dat[0:3] low */
 	status = alcor_read8(priv, AU6601_DATA_PIN_STATE);
@@ -1477,6 +1529,7 @@ static void alcor_power_on_6625(struct alcor_sdmmc_host *host,
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
 
+	host->vchk = ALCOR_VCHK_NONE;
 	alcor_aspm_off(priv, "power on");
 	alcor_trace(priv, "power_on: inicio (clock=%u)", ios->clock);
 
@@ -1532,6 +1585,7 @@ static void alcor_set_power_mode(struct mmc_host *mmc, struct mmc_ios *ios)
 
 	switch (ios->power_mode) {
 	case MMC_POWER_OFF:
+		host->vchk = ALCOR_VCHK_NONE;
 		alcor_set_clock(host, ios->clock);
 		/* set all pins to input */
 		alcor_write8(priv, 0, AU6601_OUTPUT_ENABLE);
@@ -1617,15 +1671,43 @@ static int alcor_signal_voltage_switch(struct mmc_host *mmc,
 				       struct mmc_ios *ios)
 {
 	struct alcor_sdmmc_host *host = mmc_priv(mmc);
+	struct alcor_pci_priv *priv = host->alcor_pci;
+	int ret = 0;
 
 	mutex_lock(&host->cmd_mutex);
 
 	switch (ios->signal_voltage) {
 	case MMC_SIGNAL_VOLTAGE_330:
+		host->vchk = ALCOR_VCHK_NONE;
 		alcor_rmw8(host, AU6601_OPT, AU6601_OPT_SD_18V, 0);
 		break;
 	case MMC_SIGNAL_VOLTAGE_180:
-		alcor_rmw8(host, AU6601_OPT, 0, AU6601_OPT_SD_18V);
+		/*
+		 * NOTAS 8.1 pasos 4-5. El nucleo ya paro el reloj (0x72 = 0) antes de
+		 * llamar aqui: pads Sdr100 para el cambio, DATA_XFER_CTRL (0x83) = 0,
+		 * 1 ms, OPT = 0x01 (byte completo, solo 1,8 V), 1 ms, 0x83 = 0x80.
+		 * Cuando el nucleo reanude el reloj, set_clock() reescribe los pads
+		 * Sdr25 y el reloj de identificacion (como el paso 5 de Windows) y
+		 * despues llama a card_busy() para la comprobacion "todo en alto".
+		 * Diferencia con Windows: este mantiene el reloj ~10 ms parado y
+		 * lo reanuda 10 ms antes de comprobar; el nucleo espera 10 ms parado
+		 * y 1 ms despues. [HIPOTESIS] que el chip tolera ese reparto.
+		 */
+		alcor_write8(priv, 0x43, AU6601_PAD_DRIVE0);
+		alcor_write8(priv, 0x04, AU6601_PAD_DRIVE1);
+		alcor_write8(priv, 0x00, AU6601_PAD_DRIVE2);
+		alcor_write8(priv, 0, AU6601_DATA_XFER_CTRL);
+		msleep(1);
+		alcor_write8(priv, AU6601_OPT_SD_18V, AU6601_OPT);
+		msleep(1);
+		alcor_write8(priv, AU6601_DATA_WRITE, AU6601_DATA_XFER_CTRL);
+		host->last_sel = 0;	/* los pads cambiaron: forzar la reprogramacion del reloj */
+		host->vchk = ALCOR_VCHK_HIGH;
+		if (!(alcor_read8(priv, AU6601_OPT) & AU6601_OPT_SD_18V)) {
+			dev_err(host->dev, "alcor-fix: UHS: OPT no quedo en 1,8 V\n");
+			host->vchk = ALCOR_VCHK_NONE;
+			ret = -EIO;	/* el nucleo hace el ciclo de alimentacion (3,3 V) */
+		}
 		break;
 	default:
 		/* No signal voltage switch required */
@@ -1633,7 +1715,7 @@ static int alcor_signal_voltage_switch(struct mmc_host *mmc,
 	}
 
 	mutex_unlock(&host->cmd_mutex);
-	return 0;
+	return ret;
 }
 
 static const struct mmc_host_ops alcor_sdc_ops = {
