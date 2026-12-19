@@ -36,6 +36,23 @@ static int use_dma;
 module_param(use_dma, int, 0444);
 MODULE_PARM_DESC(use_dma, "alcor-fix: 0=PIO (def.), 1=DMA lectura+escritura, 2=DMA solo lectura (NOTAS 4)");
 
+/*
+ * Prueba controlada del DMA (solo con use_dma=2, lecturas). Con
+ * dma_verify_addr=0 NO se exige que la direccion escrita en MMIO 0x00 se lea
+ * igual (0x00 se lee siempre como 0; NOTAS 4 no dice que sea legible), pero
+ * se mantiene la comprobacion del contador. Para limitar el riesgo, en ese
+ * modo solo hay DMA en UNA peticion armada: de lectura, 4096 B y una pagina,
+ * tras escribir 1 en dma_arm (se desarma sola); el resto va por PIO. Con el
+ * valor por defecto (1) nada de esto actua. Ver dma_prueba.sh.
+ */
+static bool dma_verify_addr = true;
+module_param(dma_verify_addr, bool, 0444);
+MODULE_PARM_DESC(dma_verify_addr, "alcor-fix: 1=exigir direccion DMA leida igual (def.); 0=omitirlo, solo use_dma=2 y una peticion armada con dma_arm");
+
+static int dma_arm;
+module_param(dma_arm, int, 0644);
+MODULE_PARM_DESC(dma_arm, "alcor-fix: con dma_verify_addr=0, escribir 1 arma el DMA para la siguiente lectura de 4096 B y 1 pagina (se desarma sola)");
+
 static bool force_pio = true;
 module_param(force_pio, bool, 0444);
 MODULE_PARM_DESC(force_pio, "alcor-fix: no usar nunca DMA, solo PIO (def. 1)");
@@ -72,7 +89,7 @@ static struct {
 	u64 rd_blocks, rd_ns;		/* bloques PIO leidos y tiempo en ioread32_rep */
 	u64 wr_blocks, wr_ns;		/* bloques PIO escritos y tiempo en iowrite32_rep */
 	u64 data_reqs, data_ns, data_blocks;	/* peticiones con datos: pared (cmd -> fin datos) */
-	u64 dma_reqs, dma_pages, dma_same_addr, dma_fallbacks;
+	u64 dma_reqs, dma_pages, dma_same_addr, dma_fallbacks, dma_armed_done;
 } st;
 #define ALCOR_STAT(n) module_param_named(stat_##n, st.n, ullong, 0444)
 ALCOR_STAT(irqs); ALCOR_STAT(irq_ns); ALCOR_STAT(irq_buf); ALCOR_STAT(irq_dend);
@@ -80,7 +97,7 @@ ALCOR_STAT(irq_dmaend); ALCOR_STAT(irq_cmd); ALCOR_STAT(irq_wake);
 ALCOR_STAT(thr_runs); ALCOR_STAT(thr_ns);
 ALCOR_STAT(rd_blocks); ALCOR_STAT(rd_ns); ALCOR_STAT(wr_blocks); ALCOR_STAT(wr_ns);
 ALCOR_STAT(data_reqs); ALCOR_STAT(data_ns); ALCOR_STAT(data_blocks);
-ALCOR_STAT(dma_reqs); ALCOR_STAT(dma_pages); ALCOR_STAT(dma_same_addr); ALCOR_STAT(dma_fallbacks);
+ALCOR_STAT(dma_reqs); ALCOR_STAT(dma_pages); ALCOR_STAT(dma_same_addr); ALCOR_STAT(dma_fallbacks); ALCOR_STAT(dma_armed_done);
 
 enum alcor_cookie {
 	COOKIE_UNMAPPED,
@@ -104,6 +121,7 @@ struct alcor_sdmmc_host {
 	struct mmc_data *data;
 	unsigned int dma_on:1;
 	unsigned int dma_fallback:1;	/* esta peticion mapeada va por PIO */
+	unsigned int dma_armed_req:1;	/* peticion armada con dma_arm (dma_verify_addr=0) */
 
 	struct mutex cmd_mutex;
 
@@ -201,7 +219,12 @@ static bool alcor_dma_program(struct alcor_sdmmc_host *host, u32 addr)
 	rcnt = alcor_read8(priv, AU6601_DMA_BOUNDARY) |
 	       alcor_read8(priv, AU6601_DMA_BOUNDARY + 1) << 8;
 	raddr = alcor_read32(priv, AU6601_REG_SDMA_ADDR);
-	if (rcnt == 1 && raddr == addr)
+	if (host->dma_armed_req)
+		dev_info(host->dev,
+			 "alcor-fix: DMA armado: CMD%u arg=0x%08x IOVA 0x%08x contador 0x%04x (esperado 1) direccion leida 0x%08x (no se exige)\n",
+			 host->mrq ? host->mrq->cmd->opcode : 0,
+			 host->mrq ? host->mrq->cmd->arg : 0, addr, rcnt, raddr);
+	if (rcnt == 1 && (raddr == addr || host->dma_armed_req))
 		return true;
 
 	dev_warn_ratelimited(host->dev,
@@ -269,6 +292,24 @@ static bool alcor_data_set_dma(struct alcor_sdmmc_host *host)
 	return true;
 }
 
+/*
+ * Con dma_verify_addr=0 (solo use_dma=2) solo hace DMA la peticion armada: de
+ * lectura, 4096 B y una pagina. Una peticion no elegible no gasta el armado.
+ * Con dma_verify_addr=1 siempre devuelve true (comportamiento normal).
+ */
+static bool alcor_dma_gate(struct alcor_sdmmc_host *host, struct mmc_data *data)
+{
+	if (dma_verify_addr || use_dma != 2)
+		return true;
+	if ((data->flags & MMC_DATA_WRITE) || data->sg_count != 1 ||
+	    data->blocks * data->blksz != AU6601_MAX_DMA_BLOCK_SIZE)
+		return false;
+	if (cmpxchg(&dma_arm, 1, 0) != 1)
+		return false;
+	host->dma_armed_req = 1;
+	return true;
+}
+
 static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
@@ -277,6 +318,13 @@ static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
 
 	if (data->flags & MMC_DATA_WRITE)
 		ctrl |= AU6601_DATA_WRITE;
+
+	if (data->host_cookie == COOKIE_MAPPED && !host->dma_fallback &&
+	    !alcor_dma_gate(host, data)) {
+		/* no armada: esta peticion va por PIO (no cuenta como fallo) */
+		host->dma_fallback = 1;
+		alcor_prepare_sg_miter(host);
+	}
 
 	if (data->host_cookie == COOKIE_MAPPED && !host->dma_fallback) {
 		/*
@@ -296,6 +344,7 @@ static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
 		}
 		/* la lectura de vuelta no coincide: esta peticion va por PIO */
 		host->dma_fallback = 1;
+		host->dma_armed_req = 0;
 		st.dma_fallbacks++;
 		alcor_prepare_sg_miter(host);
 	}
@@ -392,6 +441,7 @@ static void alcor_prepare_data(struct alcor_sdmmc_host *host,
 	host->sg = data->sg;
 	host->sg_count = data->sg_count;
 	host->dma_fallback = 0;
+	host->dma_armed_req = 0;
 	dev_dbg(host->dev, "prepare DATA: sg %i, blocks: %i\n",
 			host->sg_count, host->blocks);
 
@@ -478,6 +528,17 @@ static void alcor_request_complete(struct alcor_sdmmc_host *host,
 	dev_dbg(host->dev, "alcor-fix: CMD%u done: err=%d resp0=0x%08x%s\n",
 		mrq->cmd->opcode, mrq->cmd->error, mrq->cmd->resp[0],
 		mrq->data ? (mrq->data->error ? " (data error)" : " (data ok)") : "");
+
+	if (host->dma_armed_req) {
+		if (host->dma_on)
+			st.dma_armed_done++;
+		dev_info(host->dev,
+			 "alcor-fix: DMA armado terminado: CMD%u arg=0x%08x cmd_err=%d data_err=%d bytes=%u dma_hecho=%d\n",
+			 mrq->cmd->opcode, mrq->cmd->arg, mrq->cmd->error,
+			 mrq->data ? mrq->data->error : 0,
+			 mrq->data ? mrq->data->bytes_xfered : 0, host->dma_on);
+		host->dma_armed_req = 0;
+	}
 
 	host->mrq = NULL;
 	host->cmd = NULL;
@@ -1562,6 +1623,10 @@ static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
 	dev_dbg(&pdev->dev, "alcor-fix: %s sdmmc probe, CHIP=0x%02x REV=0x%02x variante=%d\n",
 		ALCOR_FIX_VERSION, priv->chip, priv->rev, priv->variant);
 	alcor_trace(priv, "sdmmc probe: inicio");
+	if (!dma_verify_addr && use_dma != 2)
+		dev_warn(&pdev->dev, "alcor-fix: dma_verify_addr=0 solo vale con use_dma=2; se ignora y se verifica la direccion\n");
+	else if (!dma_verify_addr)
+		dev_warn(&pdev->dev, "alcor-fix: PRUEBA DMA: direccion sin verificar, DMA solo en la peticion armada (dma_arm=1)\n");
 
 	/* make sure irqs are disabled */
 	alcor_write32(priv, 0, AU6601_REG_INT_ENABLE);

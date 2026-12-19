@@ -188,3 +188,14 @@ Confirmado con el log: probar.sh imprime `ya hay un alcor cargado por udev (srcv
 
 ### 11.2 `error -110 whilst initialising SD card` en el primer intento
 Ver el análisis en la conversación: aparece solo en logs con el `rmmod` durante la inicialización (124019, 124938, 130229, 135556) y nunca en el `alcor` de `src/` cargado sin interferencias. Sin cambios de código.
+
+## Duodécima tanda
+
+### 12.1 Prueba armada del DMA: `dma_verify_addr`, `dma_arm`, `stat_dma_armed_done`
+**Motivo** (log `140920`, IOMMU activa): con `use_dma=2` todos los DMA se abortaban porque MMIO 0x00 se lee siempre como 0 (`direccion 0x00000000 (esperada 0xfffff000)`); el contador (0x05) sí se lee bien. NOTAS no dice que 0x00 sea legible ni lo lee Windows, así que esa comprobación era una suposición mía. Se necesita una forma controlada de probar un DMA real sin ella.
+**Cambio** (por defecto nada cambia: `dma_verify_addr=1`):
+- `dma_verify_addr` (bool, 0444, def. 1). Con 0 y solo con `use_dma=2`: se mantiene la comprobación del contador y se omite la de la dirección, **pero solo para la petición armada**.
+- `dma_arm` (int, 0644, def. 0). Escribir 1 arma UNA petición: lectura, 4096 B (`blocks*blksz`), un solo segmento. Se consume con `cmpxchg` al elegir esa petición (una petición no elegible no gasta el armado). Cualquier otra petición mapeada va por PIO (sin contarla como fallo). Con `use_dma != 2` se ignora (aviso en el probe).
+- `stat_dma_armed_done` (0444, siempre activo, no depende de `pio_stats`): peticiones armadas que terminaron habiendo hecho DMA.
+- Dos `dev_info` por petición armada: al programar (`DMA armado: CMDn arg=… IOVA … contador … direccion leida …`, antes de arrancar, para que llegue al log aunque el chip se reinicie) y al terminar (`DMA armado terminado: … cmd_err data_err bytes dma_hecho`). Se usan desde `dma_prueba.sh`.
+**Límite.** Un TLP mal formado (como el de 130229) lo descarta el puerto raíz antes de la IOMMU: la IOMMU protege la RAM de un DMA válido a una dirección equivocada, no evita el DPC ni el reinicio del chip.
