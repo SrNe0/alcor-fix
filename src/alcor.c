@@ -29,12 +29,13 @@
 
 /*
  * DMA de la familia 6625 en modo de estilo 6621 por paginas (NOTAS 4):
- * 0 = PIO (def.), 1 = DMA en lecturas y escrituras, 2 = DMA solo en lecturas.
+ * 0 = PIO (def.), 2 = DMA en las lecturas elegibles (produccion). 1 (DMA en
+ * lecturas y escrituras) todavia NO esta habilitado: se fuerza a 0 al cargar.
  * Se fija al cargar el modulo. Con 0 rige force_pio como antes.
  */
 static int use_dma;
 module_param(use_dma, int, 0444);
-MODULE_PARM_DESC(use_dma, "alcor-fix: 0=PIO (def.), 1=DMA lectura+escritura, 2=DMA solo lectura (NOTAS 4)");
+MODULE_PARM_DESC(use_dma, "alcor-fix: 0=PIO (def.), 2=DMA en lecturas elegibles (NOTAS 4); 1 (escrituras) aun no habilitado");
 
 /*
  * Prueba controlada del DMA (solo con use_dma=2, lecturas). Con
@@ -47,7 +48,7 @@ MODULE_PARM_DESC(use_dma, "alcor-fix: 0=PIO (def.), 1=DMA lectura+escritura, 2=D
  */
 static bool dma_verify_addr = true;
 module_param(dma_verify_addr, bool, 0444);
-MODULE_PARM_DESC(dma_verify_addr, "alcor-fix: 1=exigir direccion DMA leida igual (def.); 0=omitirlo, solo use_dma=2 y una peticion armada con dma_arm");
+MODULE_PARM_DESC(dma_verify_addr, "alcor-fix: OBSOLETO (la direccion ya no se compara, MMIO 0x00 es el puntero vivo); 0 equivale a dma_solo_armado=1");
 
 static int dma_arm;
 module_param(dma_arm, int, 0644);
@@ -66,9 +67,20 @@ static bool dma_ptr_strict;
 module_param(dma_ptr_strict, bool, 0644);
 MODULE_PARM_DESC(dma_ptr_strict, "alcor-fix: 1=un puntero DMA (MMIO 0x00) distinto de pagina+0x1000 en DMA_END es -EIO; 0=solo contarlo (def.)");
 
+/*
+ * Modo de PRODUCCION de lecturas: use_dma=2 hace DMA en todas las lecturas
+ * (CMD18) cuyos segmentos son paginas completas de 4 KiB alineadas, hasta el
+ * limite de la peticion (max_blk_count=240 -> 30 paginas); el resto, PIO.
+ * Modo de DIAGNOSTICO (dma_solo_armado=1, o el antiguo dma_verify_addr=0): solo
+ * hace DMA la peticion armada con dma_arm, de hasta dma_max_pages paginas.
+ */
+static bool dma_solo_armado;
+module_param(dma_solo_armado, bool, 0444);
+MODULE_PARM_DESC(dma_solo_armado, "alcor-fix: use_dma=2 solo en la peticion armada con dma_arm (diagnostico, dma_prueba.sh); 0=todas las lecturas elegibles (def.)");
+
 static int dma_max_pages = 1;
 module_param(dma_max_pages, int, 0644);
-MODULE_PARM_DESC(dma_max_pages, "alcor-fix: con dma_verify_addr=0, paginas de 4 KiB maximas de la peticion armada (def. 1; tope 64; las siguientes se re-armaran con DMA_END)");
+MODULE_PARM_DESC(dma_max_pages, "alcor-fix: SOLO en modo armado: paginas de 4 KiB maximas de la peticion armada (def. 1; tope 64)");
 
 static bool force_pio = true;
 module_param(force_pio, bool, 0444);
@@ -357,27 +369,34 @@ static bool alcor_data_set_dma(struct alcor_sdmmc_host *host)
 	return true;
 }
 
+/* modo de diagnostico: solo la peticion armada hace DMA */
+static bool alcor_dma_solo_armado(void)
+{
+	return use_dma == 2 && (dma_solo_armado || !dma_verify_addr);
+}
+
+/* si el chip no vuelve a dar IRQ a mitad de una peticion DMA, no esperar los 10 s de send_cmd */
+#define ALCOR_DMA_WATCHDOG_MS	1000
+
 /*
- * Con dma_verify_addr=0 (solo use_dma=2) solo hace DMA la peticion armada: de
- * lectura, de 1 a dma_max_pages paginas completas de 4 KiB (def. 1). Una peticion no elegible no gasta el armado.
- * Con dma_verify_addr=1 siempre devuelve true (comportamiento normal).
+ * Decide si una peticion ya mapeada hace DMA. En ambos modos: los bytes deben
+ * ser exactamente las paginas mapeadas. Produccion: todas las elegibles.
+ * Solo armado: lectura, de 1 a dma_max_pages paginas y dma_arm == 1 (se
+ * consume aqui; una peticion no elegible no gasta el armado).
  */
 static bool alcor_dma_gate(struct alcor_sdmmc_host *host, struct mmc_data *data)
 {
-	if (dma_verify_addr || use_dma != 2)
-		return true;
-	if ((data->flags & MMC_DATA_WRITE) || data->sg_count < 1 ||
-	    data->sg_count > clamp(dma_max_pages, 1, AU6601_MAX_DMA_SEGMENTS) ||
+	if (data->sg_count < 1 ||
 	    data->blocks * data->blksz != data->sg_count * AU6601_MAX_DMA_BLOCK_SIZE)
+		return false;
+	if (!alcor_dma_solo_armado())
+		return true;
+	if ((data->flags & MMC_DATA_WRITE) ||
+	    data->sg_count > clamp(dma_max_pages, 1, AU6601_MAX_DMA_SEGMENTS))
 		return false;
 	if (cmpxchg(&dma_arm, 1, 0) != 1)
 		return false;
 	host->dma_armed_req = 1;
-	/*
-	 * Perro guardian corto: si el chip no vuelve a dar IRQ a mitad de la
-	 * peticion, no esperar los 10 s de send_cmd (timeout -> reset -> error de datos).
-	 */
-	mod_delayed_work(system_dfl_wq, &host->timeout_work, msecs_to_jiffies(1000));
 	return true;
 }
 
@@ -392,7 +411,7 @@ static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
 
 	if (data->host_cookie == COOKIE_MAPPED && !host->dma_fallback &&
 	    !alcor_dma_gate(host, data)) {
-		/* no armada: esta peticion va por PIO (no cuenta como fallo) */
+		/* no elegible (o no armada): esta peticion va por PIO (no cuenta como fallo) */
 		host->dma_fallback = 1;
 		alcor_prepare_sg_miter(host);
 	}
@@ -410,6 +429,8 @@ static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
 			ctrl |= AU6601_DATA_DMA_MODE;
 			host->dma_on = 1;
 			host->dma_used = 1;
+			mod_delayed_work(system_dfl_wq, &host->timeout_work,
+					 msecs_to_jiffies(ALCOR_DMA_WATCHDOG_MS));
 			alcor_write32(priv, data->sg_count * 0x1000,
 				       AU6601_REG_BLOCK_SIZE);
 			goto start;
@@ -1723,6 +1744,12 @@ static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
 	struct mmc_host *mmc;
 	struct alcor_sdmmc_host *host;
 	int ret;
+
+	/* DMA en escrituras (use_dma=1) todavia no esta habilitado: solo lecturas (2) */
+	if (use_dma == 1 || use_dma < 0 || use_dma > 2) {
+		dev_warn(&pdev->dev, "alcor-fix: use_dma=%d no esta habilitado (solo 0=PIO o 2=DMA en lecturas); uso use_dma=0\n", use_dma);
+		use_dma = 0;
+	}
 
 	mmc = devm_mmc_alloc_host(&pdev->dev, sizeof(*host));
 	if (!mmc) {
