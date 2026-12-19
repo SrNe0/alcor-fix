@@ -106,3 +106,23 @@ Las lecturas MMIO a un dispositivo PCIe son *non-posted* (la CPU espera la ida y
 - Quitar la segunda IRQ por bloque (releer INT_STATUS dentro del handler en vez de salir) ahorraría una latencia de IRQ (decenas de µs) frente a ~380 µs de lecturas: ≤10 %, y toca la máquina de estados. No lo hago sin medir.
 - Leer con 64 bits para reducir a la mitad las ida y vuelta no es válido: 0x08 es un puerto FIFO y 0x0c es otro registro (`AU6621_DMA_CTRL`); una lectura de 8 bytes leería también 0x0c.
 - Conclusión: el límite es el número de lecturas MMIO por bloque; la solución real es DMA (8.3).
+
+### 8.3 DMA de la familia 6625, modo de estilo 6621 por páginas (`use_dma`, por defecto 0)
+**Elección (NOTAS §4).** Hay dos candidatos: contador de páginas (0x0c=0x10, 0x05 = nº de páginas, 0x00 = dirección) y ADMA (tabla en 0x10). Se elige el primero, en su variante más simple: **una página de 4 KiB por disparo**, que es el camino que `alcor.c` ya implementa (`alcor_data_set_dma`: dirección en 0x00 y la siguiente página en cada IRQ `DMA_END`), con `0x05 = 1` como el 6621 y `0x0c = 0x10` como Windows. Motivos: reutiliza código ya probado en el 6601/6621 y NOTAS **no** describe cómo termina la tabla ADMA (¿nº de entradas?, ¿marca de fin?), y un descriptor mal formado podría hacer que el chip escriba en memoria que no es suya. Siguiente paso, si funciona: contador de páginas con N páginas contiguas, o ADMA.
+
+**Parámetro** `use_dma` (se fija al cargar; `probar.sh`: `PARAMS_ALCOR="use_dma=2"`):
+- `0` (def.): PIO, y rige `force_pio` como antes. Nada cambia respecto a f2736fc.
+- `2`: DMA solo en lecturas (CMD18). **Probar primero esto**: si el DMA estuviera mal, una lectura puede ensuciar RAM pero no la tarjeta.
+- `1`: DMA en lecturas y escrituras (CMD18/CMD25).
+Solo se usa DMA en las peticiones que ya cumplían las condiciones del driver (CMD18/CMD25, ≥ 4 KiB, todos los segmentos de exactamente 4096 B y offset 0); el resto va por PIO.
+
+**Registros (solo variante ≠ NONE y `use_dma ≠ 0`).** `hw_init`: 0x05 = 1 en vez de `cfg->dma`; MMIO 0x0c = 0x10 al iniciar y **tras cada reset 0x79** (`alcor_reset`), como Windows (§2.10, §4).
+
+**API DMA — dos correcciones de fondo** (afectan solo cuando hay DMA):
+1. **Dispositivo correcto.** El driver mapeaba con `host->dev`, que es el dispositivo *plataforma* hijo de MFD, sin grupo IOMMU ni ops DMA propios; el chip PCIe hace el DMA a través del dispositivo PCI. Con IOMMU activo, las direcciones mapeadas con el hijo no existirían para el chip. Ahora `dma_map_sg`/`dma_unmap_sg` usan `&pdev->dev` del PCI (`alcor_dma_dev()`), y el límite de segmento también se fija ahí.
+2. **Alineación.** `dma_set_min_align_mask(…, 4095)` para que swiotlb, si rebota (RAM > 4 GiB con máscara de 32 bits, `AU6601_SDMA_MASK` ya fijada en `alcor_pci`), conserve la alineación de 4 KiB. Tras `dma_map_sg` se comprueba que haya tantos segmentos como antes, cada uno de 4096 B y con dirección alineada a 4 KiB; si no, se desmapea y esa petición va por PIO.
+
+**Riesgos conocidos (no verificados en hardware).**
+- El comentario de `alcor_pci.h` dice que el motor del 6621 *se dispara por cambio de dirección*: dos páginas seguidas con la misma dirección lo dejarían parado. Con E/S directa de `dd` reutilizando el mismo buffer podría ocurrir entre peticiones. El contador `stat_dma_same_addr` (con `pio_stats=1`) cuenta cuándo se repite la dirección; si aparecen timeouts de 10 s (`Timeout waiting for hardware interrupt`) y ese contador sube, esa es la causa.
+- No sé si el SDMA de estilo 6601/6621 funciona igual en el 6625 (NOTAS §8, dudas abiertas).
+- El camino de escritura DMA (`use_dma=1`) es el de mayor riesgo para los datos de la tarjeta: usar solo con la tarjeta de pruebas.

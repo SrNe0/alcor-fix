@@ -27,6 +27,15 @@
 
 #include "alcor_pci.h"
 
+/*
+ * DMA de la familia 6625 en modo de estilo 6621 por paginas (NOTAS 4):
+ * 0 = PIO (def.), 1 = DMA en lecturas y escrituras, 2 = DMA solo en lecturas.
+ * Se fija al cargar el modulo. Con 0 rige force_pio como antes.
+ */
+static int use_dma;
+module_param(use_dma, int, 0444);
+MODULE_PARM_DESC(use_dma, "alcor-fix: 0=PIO (def.), 1=DMA lectura+escritura, 2=DMA solo lectura (NOTAS 4)");
+
 static bool force_pio = true;
 module_param(force_pio, bool, 0444);
 MODULE_PARM_DESC(force_pio, "alcor-fix: no usar nunca DMA, solo PIO (def. 1)");
@@ -63,7 +72,7 @@ static struct {
 	u64 rd_blocks, rd_ns;		/* bloques PIO leidos y tiempo en ioread32_rep */
 	u64 wr_blocks, wr_ns;		/* bloques PIO escritos y tiempo en iowrite32_rep */
 	u64 data_reqs, data_ns, data_blocks;	/* peticiones con datos: pared (cmd -> fin datos) */
-	u64 dma_reqs, dma_pages;
+	u64 dma_reqs, dma_pages, dma_same_addr;
 } st;
 #define ALCOR_STAT(n) module_param_named(stat_##n, st.n, ullong, 0444)
 ALCOR_STAT(irqs); ALCOR_STAT(irq_ns); ALCOR_STAT(irq_buf); ALCOR_STAT(irq_dend);
@@ -71,7 +80,7 @@ ALCOR_STAT(irq_dmaend); ALCOR_STAT(irq_cmd); ALCOR_STAT(irq_wake);
 ALCOR_STAT(thr_runs); ALCOR_STAT(thr_ns);
 ALCOR_STAT(rd_blocks); ALCOR_STAT(rd_ns); ALCOR_STAT(wr_blocks); ALCOR_STAT(wr_ns);
 ALCOR_STAT(data_reqs); ALCOR_STAT(data_ns); ALCOR_STAT(data_blocks);
-ALCOR_STAT(dma_reqs); ALCOR_STAT(dma_pages);
+ALCOR_STAT(dma_reqs); ALCOR_STAT(dma_pages); ALCOR_STAT(dma_same_addr);
 
 enum alcor_cookie {
 	COOKIE_UNMAPPED,
@@ -107,6 +116,7 @@ struct alcor_sdmmc_host {
 	int sg_count;
 
 	u32			irq_status_sd;
+	u32			last_dma_addr;	/* ultima direccion DMA escrita (diagnostico) */
 	u64			req_t0;		/* pio_stats: inicio de la peticion con datos */
 	u16			last_sel;	/* ultimo 0x72 escrito (0 = ninguno) */
 	bool			ident_clk;	/* reloj de identificacion activo */
@@ -153,6 +163,25 @@ static inline void alcor_unmask_sd_irqs(struct alcor_sdmmc_host *host)
 		  AU6601_REG_INT_ENABLE);
 }
 
+/* DMA de estilo 6621 activo (solo familia 6625 y use_dma != 0) */
+static bool alcor_dma6625(struct alcor_sdmmc_host *host)
+{
+	return use_dma && host->alcor_pci->variant != ALCOR_VAR_NONE;
+}
+
+/* El dispositivo que hace el DMA es el PCI, no el hijo MFD (plataforma). */
+static struct device *alcor_dma_dev(struct alcor_sdmmc_host *host)
+{
+	return &host->alcor_pci->pdev->dev;
+}
+
+/* NOTAS 4 y 2.10: MMIO 0x0c = 0x10 al arrancar y tras cada reset (0x79) */
+static void alcor_dma_hw_setup(struct alcor_sdmmc_host *host)
+{
+	if (alcor_dma6625(host))
+		alcor_write8(host->alcor_pci, 0x10, AU6625_REG_DMA_CTRL2);
+}
+
 static void alcor_reset(struct alcor_sdmmc_host *host, u8 val)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
@@ -161,11 +190,14 @@ static void alcor_reset(struct alcor_sdmmc_host *host, u8 val)
 	alcor_write8(priv, val | AU6601_BUF_CTRL_RESET,
 		      AU6601_REG_SW_RESET);
 	for (i = 0; i < 100; i++) {
-		if (!(alcor_read8(priv, AU6601_REG_SW_RESET) & val))
+		if (!(alcor_read8(priv, AU6601_REG_SW_RESET) & val)) {
+			alcor_dma_hw_setup(host);
 			return;
+		}
 		udelay(50);
 	}
 	dev_err(host->dev, "%s: timeout\n", __func__);
+	alcor_dma_hw_setup(host);
 }
 
 /*
@@ -191,8 +223,13 @@ static void alcor_data_set_dma(struct alcor_sdmmc_host *host)
 
 
 	addr = (u32)sg_dma_address(host->sg);
-	if (pio_stats)
+	if (pio_stats) {
 		st.dma_pages++;
+		/* el motor de estilo 6621 se dispara por CAMBIO de direccion */
+		if (addr == host->last_dma_addr)
+			st.dma_same_addr++;
+	}
+	host->last_dma_addr = addr;
 
 	alcor_write32(priv, addr, AU6601_REG_SDMA_ADDR);
 	host->sg = sg_next(host->sg);
@@ -1025,8 +1062,10 @@ static void alcor_pre_req(struct mmc_host *mmc,
 
 	data->host_cookie = COOKIE_UNMAPPED;
 
-	/* alcor-fix, NOTAS.md 7.C.18: PIO siempre hasta que la lectura funcione */
-	if (force_pio)
+	/* alcor-fix, NOTAS.md 7.C.18 y 4: PIO salvo use_dma (o force_pio=0, como antes) */
+	if (use_dma == 0 && force_pio)
+		return;
+	if (use_dma == 2 && cmd->opcode != MMC_READ_MULTIPLE_BLOCK)
 		return;
 
 	/* FIXME: looks like the DMA engine works only with CMD18 */
@@ -1057,12 +1096,31 @@ static void alcor_pre_req(struct mmc_host *mmc,
 
 	/* This data might be unmapped at this time */
 
-	sg_len = dma_map_sg(host->dev, data->sg, data->sg_len,
+	sg_len = dma_map_sg(alcor_dma_dev(host), data->sg, data->sg_len,
 			    mmc_get_dma_dir(data));
-	if (sg_len)
-		data->host_cookie = COOKIE_MAPPED;
+	if (!sg_len)
+		return;
 
+	/*
+	 * El motor mueve exactamente una pagina de 4 KiB alineada por direccion.
+	 * Si el mapeo (IOMMU/swiotlb) no deja segmentos asi, se usa PIO.
+	 */
+	if (sg_len != data->sg_len) {
+		goto unmap;
+	}
+	for_each_sg(data->sg, sg, sg_len, i) {
+		if (sg_dma_len(sg) != AU6601_MAX_DMA_BLOCK_SIZE ||
+		    (sg_dma_address(sg) & (AU6601_MAX_DMA_BLOCK_SIZE - 1)))
+			goto unmap;
+	}
+
+	data->host_cookie = COOKIE_MAPPED;
 	data->sg_count = sg_len;
+	return;
+
+unmap:
+	dma_unmap_sg(alcor_dma_dev(host), data->sg, data->sg_len,
+		     mmc_get_dma_dir(data));
 }
 
 static void alcor_post_req(struct mmc_host *mmc,
@@ -1076,7 +1134,7 @@ static void alcor_post_req(struct mmc_host *mmc,
 		return;
 
 	if (data->host_cookie == COOKIE_MAPPED) {
-		dma_unmap_sg(host->dev,
+		dma_unmap_sg(alcor_dma_dev(host),
 			     data->sg,
 			     data->sg_len,
 			     mmc_get_dma_dir(data));
@@ -1339,7 +1397,8 @@ static void alcor_hw_init(struct alcor_sdmmc_host *host)
 	/* for 6601 - dma_boundary; for 6621 - dma_page_cnt
 	 * exact meaning of this register is not clear.
 	 */
-	alcor_write8(priv, cfg->dma, AU6601_DMA_BOUNDARY);
+	alcor_write8(priv, alcor_dma6625(host) ? 1 : cfg->dma, AU6601_DMA_BOUNDARY);
+	alcor_dma_hw_setup(host);
 
 	/* make sure all pins are set to input and VDD is off */
 	alcor_write8(priv, 0, AU6601_OUTPUT_ENABLE);
@@ -1418,6 +1477,12 @@ static void alcor_init_mmc(struct alcor_sdmmc_host *host)
 	mmc->max_blk_count = 240;
 	mmc->max_req_size = mmc->max_blk_count * mmc->max_blk_size;
 	dma_set_max_seg_size(host->dev, mmc->max_seg_size);
+	if (use_dma || !force_pio) {
+		/* limites del DMA en el dispositivo que realmente lo hace (PCI) */
+		dma_set_max_seg_size(alcor_dma_dev(host), mmc->max_seg_size);
+		/* si swiotlb rebota (>4 GiB con mascara de 32 bits), conservar la alineacion de 4 KiB */
+		dma_set_min_align_mask(alcor_dma_dev(host), AU6601_MAX_DMA_BLOCK_SIZE - 1);
+	}
 }
 
 static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
