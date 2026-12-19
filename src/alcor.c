@@ -689,6 +689,8 @@ static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 		host->req_t0 = ktime_get_ns();
 	if (cmd->opcode == SD_SWITCH_VOLTAGE) {
 		alcor_uhs_dump(host, "reposo antes de CMD11");
+		if (uhs_diag)
+			alcor_mmio_rec_start();	/* se vuelca en card_busy(), tras la comprobacion final */
 		host->vchk = ALCOR_VCHK_LOW;	/* NOTAS 8.1 paso 3: lo comprobara card_busy() */
 	}
 	/* NOTAS 2.6 p.13: 20 us entre comandos a reloj de identificacion */
@@ -1478,6 +1480,32 @@ static void alcor_uhs_dump(struct alcor_sdmmc_host *host, const char *tag)
 		 alcor_read8(priv, AU6625_REG_OPT_F1), alcor_read8(priv, AU6625_REG_CFG_EB));
 }
 
+/*
+ * Estado del reloj y de la alimentacion (diagnostico). NOTAS no define un bit
+ * "SDCLK corriendo"; lo que se sabe: 0x72 bit 0 = habilitacion del reloj (0 =
+ * parado), 0x83 = 0 es lo que Windows llama "parar SDCLK" (NOTAS 8.1) y 0x7a /
+ * 0x70 = salida / alimentacion de la tarjeta.
+ */
+static void alcor_uhs_clkdump(struct alcor_sdmmc_host *host, const char *tag)
+{
+	struct alcor_pci_priv *priv = host->alcor_pci;
+
+	if (!uhs_diag)
+		return;
+	dev_info(host->dev,
+		 "alcor-fix: UHS clk [%s]: 0x83=0x%02x 0x72=0x%02x%02x 0x88=0x%02x 0x86=0x%02x 0x69=0x%02x 0x70=0x%02x 0x7a=0x%02x 0x82=0x%02x pads=%02x/%02x/%02x PLL 0x1a5=0x%02x 0x1a6=0x%02x%02x 0x1a8=0x%02x%02x 0x1aa=0x%02x\n",
+		 tag, alcor_read8(priv, AU6601_DATA_XFER_CTRL),
+		 alcor_read8(priv, AU6601_CLK_SELECT + 1), alcor_read8(priv, AU6601_CLK_SELECT),
+		 alcor_read8(priv, AU6625_REG_CLK_EXT), alcor_read8(priv, AU6601_CLK_DELAY),
+		 alcor_read8(priv, AU6601_TIME_OUT_CTRL), alcor_read8(priv, AU6601_POWER_CONTROL),
+		 alcor_read8(priv, AU6601_OUTPUT_ENABLE), alcor_read8(priv, AU6601_REG_BUS_CTRL),
+		 alcor_read8(priv, AU6601_PAD_DRIVE0), alcor_read8(priv, AU6601_PAD_DRIVE1),
+		 alcor_read8(priv, AU6601_PAD_DRIVE2),
+		 alcor_read8(priv, AU6625_REG_PLL_SSC), alcor_read8(priv, AU6625_REG_PLL_INIT + 1),
+		 alcor_read8(priv, AU6625_REG_PLL_INIT), alcor_read8(priv, AU6625_REG_PLL_STEP + 1),
+		 alcor_read8(priv, AU6625_REG_PLL_STEP), alcor_read8(priv, AU6625_REG_PLL_SDM));
+}
+
 static bool alcor_lines_all(struct alcor_sdmmc_host *host, bool high)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
@@ -1515,6 +1543,12 @@ static int alcor_card_busy(struct mmc_host *mmc)
 			host->uhs_fails++;
 		else if (vchk == ALCOR_VCHK_HIGH)
 			host->uhs_fails = 0;
+		if (uhs_diag && ((vchk == ALCOR_VCHK_LOW) != busy || vchk == ALCOR_VCHK_HIGH)) {
+			/* fin de la captura: tras la comprobacion final o al primer fallo */
+			alcor_mmio_rec_dump(host->dev, vchk == ALCOR_VCHK_LOW ? "CMD11 -> fallo tras CMD11" :
+					    "CMD11 -> comprobacion final");
+			alcor_uhs_clkdump(host, "comprobacion final");
+		}
 		dev_info(host->dev, "alcor-fix: UHS: lineas CMD/DAT0-3 %s tras %s: %s\n",
 			 vchk == ALCOR_VCHK_LOW ? "en bajo" : "en alto",
 			 vchk == ALCOR_VCHK_LOW ? "CMD11" : "el cambio de tension",
@@ -1966,6 +2000,7 @@ static int alcor_signal_voltage_switch(struct mmc_host *mmc,
 			alcor_uhs_dump(host, "+10 ms del cambio");
 			msleep(10);
 			alcor_uhs_dump(host, "+20 ms del cambio");
+			alcor_uhs_clkdump(host, "+20 ms del cambio (reloj parado por el nucleo)");
 		}
 		host->vchk = ALCOR_VCHK_HIGH;
 		if (!(alcor_read8(priv, AU6601_OPT) & AU6601_OPT_SD_18V)) {
