@@ -156,3 +156,10 @@ Probado en seco con `LC_NUMERIC=es_CO.UTF-8`: éxito (rc 0), fallo simulado de e
 
 ### 9.4 probar.sh: no probar binarios viejos
 Los `.ko` están versionados en git. `probar.sh` aborta antes de tocar nada si `src/alcor.c`, `src/alcor_pci.c` o `src/alcor_pci.h` son más nuevos que el `.ko` correspondiente («ejecuta make en src/») o si el `vermagic` del `.ko` no es el del kernel en ejecución.
+
+## Décima tanda (rama `velocidad`)
+
+### 10.1 `remove`: quitar el host MMC antes de apagar el hardware
+**Fallo** (logs `124938` y `130229`): `rmmod alcor` con tarjeta insertada tardaba ~41 s (`CMD7 done: err=-110` ×4, un `Timeout waiting for hardware interrupt` de 10 s cada vez) y hasta ~267 s si había una inicialización en curso (`task rmmod blocked for more than 122 seconds` en `mmc_stop_host → cancel_delayed_work_sync`). `alcor_pci_sdmmc_drv_remove()` llamaba a `alcor_hw_uninit()` (que enmascara las IRQ) **antes** de `mmc_remove_host()`, que aún envía comandos al quitar el host; sin IRQ, cada uno esperaba al `timeout_work`.
+**Cambio.** Orden nuevo: cancelar `cd_work` → `mmc_remove_host()` (IRQ activas) → `alcor_hw_uninit()` → `synchronize_irq()` → cancelar `cd_work` y `timeout_work` de nuevo (una IRQ de detección durante el remove podría reencolar `cd_work`).
+**¿Es un error del driver original?** Sí, el mismo orden está en Linux 7.3.9 (`linux-7.3.9/alcor.c:1127-1128`: `alcor_hw_uninit(host); mmc_remove_host(mmc);`). **Candidato a parche upstream** (`mmc: alcor: remove the host before masking interrupts`). Solo se manifiesta con tarjeta insertada o inicialización en curso al descargar el módulo, por eso pasa desapercibido. El mismo orden se ve en otros hosts MMC mal escritos: `mmc_remove_host()` primero y luego la parte hardware es el patrón habitual.

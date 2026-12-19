@@ -1541,12 +1541,24 @@ static void alcor_pci_sdmmc_drv_remove(struct platform_device *pdev)
 	struct alcor_sdmmc_host *host = dev_get_drvdata(&pdev->dev);
 	struct mmc_host *mmc = mmc_from_priv(host);
 
+	/* sin detecciones nuevas mientras se quita el host */
+	cancel_delayed_work_sync(&host->cd_work);
+
+	/*
+	 * Primero se quita el host del nucleo MMC, con las IRQ todavia activas:
+	 * mmc_remove_host() envia comandos (CMD7 de deseleccion...) y, si hay una
+	 * inicializacion en curso, espera a que termine. Con las IRQ ya
+	 * enmascaradas, cada comando esperaba 10 s al timeout_work (4 reintentos
+	 * = ~41 s por rmmod con tarjeta; hasta ~267 s con una inicializacion en curso).
+	 */
+	mmc_remove_host(mmc);
+
+	/* ahora si: apagar el hardware, esperar a que acabe cualquier IRQ y cancelar trabajos */
+	alcor_hw_uninit(host);
+	synchronize_irq(host->alcor_pci->irq);
 	cancel_delayed_work_sync(&host->cd_work);
 	if (cancel_delayed_work_sync(&host->timeout_work))
 		alcor_request_complete(host, 0);
-
-	alcor_hw_uninit(host);
-	mmc_remove_host(mmc);
 }
 
 static int alcor_pci_sdmmc_suspend(struct device *dev)
