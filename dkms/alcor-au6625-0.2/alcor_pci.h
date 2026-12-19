@@ -12,7 +12,17 @@
 #include <linux/spinlock.h>
 
 /* alcor-fix: version propia para distinguir estos modulos de los del kernel */
-#define ALCOR_FIX_VERSION			"alcor-fix-0.1"
+#define ALCOR_FIX_VERSION			"alcor-fix-0.2"
+
+/*
+ * Version de la interfaz entre alcor_pci y alcor (struct alcor_pci_priv,
+ * struct alcor_dbg y funciones exportadas). alcor_pci la exporta y alcor la
+ * comprueba al arrancar: una combinacion de modulos de compilaciones
+ * distintas falla con un mensaje claro en vez de comportarse de forma rara.
+ * Subirla al cambiar esas estructuras o funciones.
+ */
+#define ALCOR_FIX_ABI				"alcor-fix-abi-2"
+extern const char alcor_fix_abi[];
 
 #define ALCOR_SD_CARD 0
 #define ALCOR_MS_CARD 1
