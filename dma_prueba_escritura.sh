@@ -7,7 +7,8 @@
 #          DESPLAZAMIENTO  OBLIGATORIO. Bytes desde el inicio del dispositivo; multiplo de 4096,
 #                          >= 1 MiB y DESPLAZAMIENTO+TAMANO <= tamano del dispositivo.
 #                          Sin argumento muestra el tamano del dispositivo y una sugerencia.
-#          TAMANO          bytes a escribir, multiplo de 4096 y <= 122880 (def. 4096; tambien SIZE=...)
+#          TAMANO          bytes a escribir, multiplo de 4096 y <= max_blk_count/8*4096 (def. 240 -> 122880;
+#                          con max_blk_count=2048 hasta 1048576; def. 4096; tambien SIZE=...)
 #        Ejemplo (dispositivo de 7,7 GB): sudo ./dma_prueba_escritura.sh 7700000000 65536
 #
 # Antes: la tarjeta DESMONTADA (umount; el script aborta si hay algo montado) y el modulo en modo armado:
@@ -131,7 +132,8 @@ principal() {
     # ---- 1. comprobaciones previas
     case "$OFFSET" in ''|*[!0-9]*) echo "NO EJECUTADO: DESPLAZAMIENTO debe ser un entero de bytes (recibido '$OFFSET')."; return;; esac
     case "$SIZE" in ''|*[!0-9]*) echo "NO EJECUTADO: TAMANO debe ser un entero (recibido '$SIZE')."; return;; esac
-    { [ "$SIZE" -ge 4096 ] && [ $(( SIZE % 4096 )) -eq 0 ] && [ "$SIZE" -le 122880 ]; } || { echo "NO EJECUTADO: TAMANO debe ser multiplo de 4096 entre 4096 y 122880 (recibido $SIZE)."; return; }
+    local tmax; tmax="$(tam_max_bytes)"
+    { [ "$SIZE" -ge 4096 ] && [ $(( SIZE % 4096 )) -eq 0 ] && [ "$SIZE" -le "$tmax" ]; } || { echo "NO EJECUTADO: TAMANO debe ser multiplo de 4096 entre 4096 y $tmax (maximo de UNA peticion con max_blk_count=$(cat "$SYSMOD/alcor/parameters/max_blk_count" 2>/dev/null || echo 240) y la cola de $DEV; recibido $SIZE)."; return; }
     [ $(( OFFSET % 4096 )) -eq 0 ] || { echo "NO EJECUTADO: DESPLAZAMIENTO debe ser multiplo de 4096 (recibido $OFFSET)."; return; }
     [ "$OFFSET" -ge 1048576 ] || { echo "NO EJECUTADO: DESPLAZAMIENTO < 1 MiB: ahi estan el sector de arranque, la tabla de particiones y las FAT."; return; }
     paginas=$(( SIZE / 4096 ))

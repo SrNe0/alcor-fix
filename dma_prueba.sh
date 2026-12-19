@@ -2,7 +2,8 @@
 # dma_prueba.sh: prueba controlada de UN DMA de lectura de 1 a N paginas (necesita sudo).
 #
 # Uso:   sudo ./dma_prueba.sh [TAMANO [N]]
-#          TAMANO = bytes a leer, multiplo de 4096 y <= 122880 (def. 4096; tambien SIZE=...), p. ej. 4096, 8192, 65536
+#          TAMANO = bytes a leer, multiplo de 4096 y <= max_blk_count/8*4096 (def. 240 -> 122880; con
+#                 max_blk_count=2048 hasta 1048576; def. 4096; tambien SIZE=...), p. ej. 4096, 65536, 524288
 #          N      = posicion inicial en unidades de 4096 B (def. 2048 = sector 16384; tambien SKIP=N)
 #        Si dma_max_pages < TAMANO/4096 el script lo sube durante la prueba y lo restaura al salir.
 #
@@ -140,6 +141,23 @@ tiempos_cmd18() {
 }
 
 # solo funciones (pruebas en seco)
+# Tamano maximo de UNA peticion segun el modulo cargado (max_blk_count de 512 B, def. 240 -> 122880 B)
+# y la cola del dispositivo (max_sectors_kb; el nucleo parte las E/S mayores en varias peticiones y
+# entonces la peticion armada no seria la de TAMANO bytes). Imprime el maximo en bytes.
+tam_max_bytes() {
+    local mb q sk dev max
+    mb="$(cat "$SYSMOD/alcor/parameters/max_blk_count" 2>/dev/null)"
+    case "$mb" in ''|*[!0-9]*) mb=240;; esac
+    max=$(( mb / 8 * 4096 ))
+    dev="${DEV##*/}"
+    q="${SYSBLK:-/sys/block}/$dev/queue/max_sectors_kb"
+    if [ -r "$q" ]; then
+        sk="$(cat "$q")"
+        case "$sk" in ''|*[!0-9]*) ;; *) [ $(( sk * 1024 / 4096 * 4096 )) -lt "$max" ] && max=$(( sk * 1024 / 4096 * 4096 ));; esac
+    fi
+    echo "$max"
+}
+
 if [ "${DMA_PRUEBA_LIB:-0}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
 
 # ---------------------------------------------------------------- prueba
@@ -157,7 +175,8 @@ principal() {
     [ "$(id -u)" -eq 0 ] || { echo "NO EJECUTADO: ejecuta con sudo (hace falta escribir dma_arm y leer $DEV)."; return; }
     case "$N" in ''|*[!0-9]*) echo "NO EJECUTADO: N debe ser un entero (recibido '$N')."; return;; esac
     case "$SIZE" in ''|*[!0-9]*) echo "NO EJECUTADO: TAMANO debe ser un entero (recibido '$SIZE')."; return;; esac
-    { [ "$SIZE" -ge 4096 ] && [ $(( SIZE % 4096 )) -eq 0 ] && [ "$SIZE" -le 122880 ]; } || { echo "NO EJECUTADO: TAMANO debe ser multiplo de 4096 entre 4096 y 122880 (max_req_size de una peticion; recibido $SIZE)."; return; }
+    local tmax; tmax="$(tam_max_bytes)"
+    { [ "$SIZE" -ge 4096 ] && [ $(( SIZE % 4096 )) -eq 0 ] && [ "$SIZE" -le "$tmax" ]; } || { echo "NO EJECUTADO: TAMANO debe ser multiplo de 4096 entre 4096 y $tmax (maximo de UNA peticion con max_blk_count=$(cat "$SYSMOD/alcor/parameters/max_blk_count" 2>/dev/null || echo 240) y la cola de $DEV; recibido $SIZE)."; return; }
     [ -d "$SYSMOD/alcor" ] && [ -d "$SYSMOD/alcor_pci" ] || { echo "NO EJECUTADO: alcor/alcor_pci no estan cargados (usa probar.sh antes)."; return; }
     local m ko sv_ko sv_cargado
     for m in alcor_pci alcor; do
