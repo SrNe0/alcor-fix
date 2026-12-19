@@ -51,6 +51,17 @@ static bool dma_verify_addr = true;
 module_param(dma_verify_addr, bool, 0444);
 MODULE_PARM_DESC(dma_verify_addr, "alcor-fix: OBSOLETO (la direccion ya no se compara, MMIO 0x00 es el puntero vivo); 0 equivale a dma_solo_armado=1");
 
+/*
+ * Escrituras por DMA (SOLO diagnostico, solo con dma_solo_armado=1 y use_dma=2):
+ * escribir 1 en dma_arm_write arma la siguiente escritura CMD25 de 1 a
+ * dma_max_pages paginas completas (se desarma sola; no la gasta una lectura).
+ * use_dma=1 (escrituras en produccion) sigue sin estar habilitado. Ver
+ * dma_prueba_escritura.sh (escribe en la tarjeta: hace copia y restaura).
+ */
+static int dma_arm_write;
+module_param(dma_arm_write, int, 0644);
+MODULE_PARM_DESC(dma_arm_write, "alcor-fix: con dma_solo_armado=1, escribir 1 arma la siguiente ESCRITURA (CMD25) de 1..dma_max_pages paginas por DMA (se desarma sola; ESCRIBE en la tarjeta)");
+
 static int dma_arm;
 module_param(dma_arm, int, 0644);
 MODULE_PARM_DESC(dma_arm, "alcor-fix: con dma_verify_addr=0, escribir 1 arma el DMA para la siguiente lectura de 4096 B y 1 pagina (se desarma sola)");
@@ -390,8 +401,9 @@ static bool alcor_dma_solo_armado(void)
 /*
  * Decide si una peticion ya mapeada hace DMA. En ambos modos: los bytes deben
  * ser exactamente las paginas mapeadas. Produccion: todas las elegibles.
- * Solo armado: lectura, de 1 a dma_max_pages paginas y dma_arm == 1 (se
- * consume aqui; una peticion no elegible no gasta el armado).
+ * Solo armado: de 1 a dma_max_pages paginas y dma_arm == 1 (lectura) o
+ * dma_arm_write == 1 (escritura), que se consume aqui; una peticion no
+ * elegible no gasta el armado.
  */
 static bool alcor_dma_gate(struct alcor_sdmmc_host *host, struct mmc_data *data)
 {
@@ -400,10 +412,10 @@ static bool alcor_dma_gate(struct alcor_sdmmc_host *host, struct mmc_data *data)
 		return false;
 	if (!alcor_dma_solo_armado())
 		return true;
-	if ((data->flags & MMC_DATA_WRITE) ||
-	    data->sg_count > clamp(dma_max_pages, 1, AU6601_MAX_DMA_SEGMENTS))
+	if (data->sg_count > clamp(dma_max_pages, 1, AU6601_MAX_DMA_SEGMENTS))
 		return false;
-	if (cmpxchg(&dma_arm, 1, 0) != 1)
+	/* una escritura solo gasta dma_arm_write; una lectura, solo dma_arm */
+	if (cmpxchg((data->flags & MMC_DATA_WRITE) ? &dma_arm_write : &dma_arm, 1, 0) != 1)
 		return false;
 	host->dma_armed_req = 1;
 	return true;
@@ -1328,8 +1340,12 @@ static void alcor_pre_req(struct mmc_host *mmc,
 	/* alcor-fix, NOTAS.md 7.C.18 y 4: PIO salvo use_dma (o force_pio=0, como antes) */
 	if (use_dma == 0 && force_pio)
 		return;
-	if (use_dma == 2 && cmd->opcode != MMC_READ_MULTIPLE_BLOCK)
-		return;
+	if (use_dma == 2 && cmd->opcode != MMC_READ_MULTIPLE_BLOCK) {
+		/* escritura armada (diagnostico): solo CMD25 y solo si dma_arm_write == 1 */
+		if (!(cmd->opcode == MMC_WRITE_MULTIPLE_BLOCK &&
+		      alcor_dma_solo_armado() && READ_ONCE(dma_arm_write) == 1))
+			return;
+	}
 
 	/* FIXME: looks like the DMA engine works only with CMD18 */
 	if (cmd->opcode != MMC_READ_MULTIPLE_BLOCK
