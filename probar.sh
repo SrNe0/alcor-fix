@@ -13,7 +13,9 @@
 #   logs/AAAAMMDD-HHMMSS.txt            COMMAND/BAR0/LnkCtl (setpci), log filtrado
 #                                        (alcor|mmc|aer), lsblk y un resumen
 #   logs/AAAAMMDD-HHMMSS.journal.txt    log completo del kernel desde el inicio
-# NO monta ni lee ningun dispositivo de bloque.
+# Siempre prueba los DOS modulos de src/: si udev carga otro alcor (DKMS/kernel) entre
+# medias, se descarga y se carga el de src/; despues se verifica por srcversion y se
+# aborta si no coinciden. NO monta ni lee ningun dispositivo de bloque.
 # Para volver a los modulos del kernel: rmmod alcor; rmmod alcor_pci; modprobe alcor
 set -u
 
@@ -45,6 +47,42 @@ for f in alcor_pci.ko alcor.ko; do
     [ -f "$DIR/src/$f" ] || { echo "Falta src/$f: ejecuta make en src/." >&2; exit 1; }
 done
 mkdir -p "$DIR/logs"
+
+# Los .ko estan versionados en git: no probar binarios viejos o de otro kernel.
+for m in alcor_pci alcor; do
+    for f in "$DIR/src/$m.c" "$DIR/src/alcor_pci.h"; do
+        [ "$f" -nt "$DIR/src/$m.ko" ] && { echo "ABORTO: $(basename "$f") es mas nuevo que src/$m.ko; ejecuta make en src/." >&2; exit 1; }
+    done
+    VM="$(modinfo -F vermagic "$DIR/src/$m.ko" 2>/dev/null | cut -d' ' -f1)"
+    [ "$VM" = "$(uname -r)" ] || { echo "ABORTO: src/$m.ko es para el kernel '$VM', no para $(uname -r); ejecuta make en src/." >&2; exit 1; }
+done
+
+# use_dma != 0 sin IOMMU: un TLP de DMA equivocado escribiria en RAM de verdad
+# (con la IOMMU activa se bloquea y queda en el log). Se exige iommu_group.
+USE_DMA="$(printf '%s\n' $PARAMS_ALCOR | sed -n 's/^use_dma=//p' | tail -n1)"
+SIN_IOMMU="$(printf '%s\n' $PARAMS_ALCOR | sed -n 's/^dma_sin_iommu=//p' | tail -n1)"
+case "$SIN_IOMMU" in 1|Y|y) SIN_IOMMU=1;; *) SIN_IOMMU=0;; esac
+if [ -n "$USE_DMA" ] && [ "$USE_DMA" != 0 ] && [ "$SIN_IOMMU" = 1 ]; then
+    echo "AVISO: dma_sin_iommu=1: se omite la comprobacion de la IOMMU; un DMA con direccion equivocada escribiria en RAM." >&2
+elif [ -n "$USE_DMA" ] && [ "$USE_DMA" != 0 ]; then
+    if [ ! -e "/sys/bus/pci/devices/0000:$DEV/iommu_group" ]; then
+        echo "ABORTO: use_dma=$USE_DMA pero 0000:$DEV no tiene iommu_group (IOMMU desactivada)." >&2
+        echo "        Activa la IOMMU (intel_iommu=on en la linea de comandos del kernel) y reinicia." >&2
+        echo "        Sin IOMMU, un DMA con direccion equivocada escribiria en memoria del sistema." >&2
+        exit 1
+    fi
+    # El grupo debe TRADUCIR (DMA / DMA-FQ). Con 'identity' (iommu=pt, passthrough) hay
+    # iommu_group pero el dispositivo ve la RAM sin traduccion ni proteccion.
+    TIPO_IOMMU="$(cat "/sys/bus/pci/devices/0000:$DEV/iommu_group/type" 2>/dev/null)"
+    case "$TIPO_IOMMU" in
+        DMA|DMA-FQ) ;;
+        *)
+            echo "ABORTO: use_dma=$USE_DMA pero el grupo IOMMU de 0000:$DEV es de tipo '${TIPO_IOMMU:-desconocido}' (se exige DMA o DMA-FQ)." >&2
+            echo "        Con 'identity' el dispositivo accede a la RAM sin traduccion: quita iommu=pt / iommu.passthrough=1." >&2
+            exit 1 ;;
+    esac
+    echo "IOMMU: 0000:$DEV en iommu_group $(basename "$(readlink -f "/sys/bus/pci/devices/0000:$DEV/iommu_group")") (tipo $TIPO_IOMMU)"
+fi
 
 # 1. Nada de mmcblk montado (la tarjeta puede llevar el sistema de archivos
 #    directamente en /dev/mmcblk0, sin particiones).
@@ -79,10 +117,40 @@ fi
 
 INICIO="$(date '+%Y-%m-%d %H:%M:%S')"
 
+# Compara el srcversion de lo que hay cargado (/sys/module) con el de src/*.ko.
+verificar_modulos() {
+    local m want have ok=0
+    for m in alcor_pci alcor; do
+        want="$(modinfo -F srcversion "$DIR/src/$m.ko" 2>/dev/null)"
+        have="$(cat /sys/module/$m/srcversion 2>/dev/null)"
+        if [ -n "$want" ] && [ "$want" = "$have" ]; then
+            echo "$m: cargado = src/  (srcversion $have)"
+        else
+            echo "$m: NO coincide  cargado='${have:-ninguno}'  src='${want:-?}'"
+            ok=1
+        fi
+    done
+    return $ok
+}
+
+# BLOQUEO_UDEV: en cuanto alcor_pci crea el hijo alcor_sdmmc, udev carga SU 'alcor'
+# (updates/dkms o el del kernel) por el alias de la plataforma, y nuestro insmod
+# fallaba con "File exists". Para que no lo cargue se crea un archivo temporal en
+# /run/modprobe.d (tmpfs; se pierde al reiniciar; nada en /etc) con un 'install'
+# que falla. insmod no pasa por modprobe, asi que no le afecta. Se borra al salir
+# (EXIT, Ctrl+C, kill); si el script muriese por SIGKILL, borrar el archivo a mano.
+BLOQUEO_UDEV=/run/modprobe.d/zz-alcor-fix-probar.conf
+limpiar_bloqueo() { rm -f -- "$BLOQUEO_UDEV"; }
+trap limpiar_bloqueo EXIT
+trap 'exit 130' INT TERM HUP
+mkdir -p /run/modprobe.d
+printf '%s\n' '# creado por probar.sh; se borra al terminar' 'blacklist alcor' 'install alcor /bin/false' > "$BLOQUEO_UDEV"
+
 {
     echo "# probar.sh $(date -Is)  kernel $(uname -r)  espera ${ESPERA}s"
     echo "# inicio (journalctl --since): $INICIO   VERBOSE=$VERBOSE"
     echo "# modulos: $(modinfo -F version "$DIR/src/alcor_pci.ko") / $(modinfo -F version "$DIR/src/alcor.ko")"
+    echo "bloqueo de udev: $BLOQUEO_UDEV (install alcor /bin/false), se borra al salir"
     estado "ANTES de descargar"
 
     echo "--- descarga ---"
@@ -98,8 +166,31 @@ INICIO="$(date '+%Y-%m-%d %H:%M:%S')"
     echo "--- carga ---"
     echo "params alcor_pci: dyndbg=+p trace=1 $PARAMS_ALCOR_PCI"
     echo "params alcor:     $DYN_ALCOR $PARAMS_ALCOR"
-    insmod "$DIR/src/alcor_pci.ko" dyndbg=+p trace=1 $PARAMS_ALCOR_PCI 2>&1 || echo "ERROR insmod alcor_pci"
-    insmod "$DIR/src/alcor.ko" "$DYN_ALCOR" $PARAMS_ALCOR 2>&1 || echo "ERROR insmod alcor"
+    insmod "$DIR/src/alcor_pci.ko" dyndbg=+p trace=1 $PARAMS_ALCOR_PCI 2>&1 \
+        || { echo "ABORTO: no pude cargar src/alcor_pci.ko"; exit 1; }
+    # udev no puede cargar otro alcor (ver BLOQUEO_UDEV arriba), asi que este insmod
+    # no deberia fallar con "File exists". Si falla, hay algo cargando alcor por otra
+    # via: se aborta SIN hacer rmmod, porque descargar un alcor que esta inicializando
+    # la tarjeta cuelga el rmmod (con el alcor de DKMS 0.1 hasta ~267 s).
+    insmod "$DIR/src/alcor.ko" "$DYN_ALCOR" $PARAMS_ALCOR 2>&1 \
+        || { echo "ABORTO: no pude cargar src/alcor.ko (srcversion cargado: $(cat /sys/module/alcor/srcversion 2>/dev/null || echo ninguno))"; exit 1; }
+    echo "insmod src/alcor.ko: ok"
+    # Verificacion: los dos modulos cargados deben ser los de src/ (mismo srcversion)
+    echo "--- verificacion de los modulos cargados ---"
+    if ! verificar_modulos; then
+        echo "ABORTO: los modulos cargados NO son los de src/ (prueba invalida)."
+        echo "        Descarga con: rmmod alcor; rmmod alcor_pci"
+        exit 1
+    fi
+    # El modulo puede forzar use_dma=0 al cargar (sin IOMMU de traduccion)
+    if [ -n "$USE_DMA" ] && [ "$USE_DMA" != 0 ]; then
+        USE_DMA_REAL="$(cat /sys/module/alcor/parameters/use_dma 2>/dev/null)"
+        if [ "$USE_DMA_REAL" != "$USE_DMA" ]; then
+            echo "ABORTO: pediste use_dma=$USE_DMA pero el modulo quedo con use_dma=${USE_DMA_REAL:-?} (lo fuerza a 0 sin IOMMU de traduccion; ver 'alcor-fix' en el journal)."
+            exit 1
+        fi
+        echo "use_dma efectivo: $USE_DMA_REAL"
+    fi
     # Refuerzo (si hay debugfs) y comprobacion de que el mensaje por bloque esta apagado
     if [ -e "$CTL" ]; then
         if [ "$VERBOSE" != 1 ]; then
@@ -145,6 +236,8 @@ INICIO="$(date '+%Y-%m-%d %H:%M:%S')"
         | sed 's/^/    /' | grep . || echo "    (ninguno)"
     echo "tarjeta detectada por el nucleo:"
     grep -E 'new .*card at address|card .* removed' "$FILTRADO" | sed 's/^/    /' | grep . || echo "    (ningun 'new ... card')"
+    echo "modulos cargados:"
+    verificar_modulos | sed 's/^/    /'
     echo "reinicio del chip detectado: $(grep -c 'REINICIO DEL CHIP' "$FILTRADO")"
     echo "mmcblk0 segun lsblk: $(lsblk -dno NAME,SIZE /dev/mmcblk0 2>/dev/null || echo 'no existe')"
     rm -f "$FILTRADO"

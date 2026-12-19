@@ -23,9 +23,86 @@
 #include <linux/string_choices.h>
 
 #include <linux/mmc/host.h>
+#include <linux/iommu.h>
 #include <linux/mmc/mmc.h>
 
 #include "alcor_pci.h"
+
+/*
+ * DMA de la familia 6625 en modo de estilo 6621 por paginas (NOTAS 4):
+ * 0 = PIO (def.), 1 = DMA en lecturas y escrituras elegibles, 2 = DMA solo en
+ * lecturas (produccion). Se fuerza a 0 al cargar si no hay IOMMU de traduccion.
+ * Se fija al cargar el modulo. Con 0 rige force_pio como antes.
+ */
+static int use_dma;
+module_param(use_dma, int, 0444);
+MODULE_PARM_DESC(use_dma, "alcor-fix: 0=PIO (def.), 1=DMA en lecturas Y escrituras elegibles (CMD18/CMD25), 2=DMA solo en lecturas (NOTAS 4)");
+
+/*
+ * Prueba controlada del DMA (solo con use_dma=2, lecturas). Con
+ * dma_verify_addr=0 NO se exige que la direccion escrita en MMIO 0x00 se lea
+ * igual (0x00 se lee siempre como 0; NOTAS 4 no dice que sea legible), pero
+ * se mantiene la comprobacion del contador. Para limitar el riesgo, en ese
+ * modo solo hay DMA en UNA peticion armada: de lectura, 4096 B y una pagina,
+ * tras escribir 1 en dma_arm (se desarma sola); el resto va por PIO. Con el
+ * valor por defecto (1) nada de esto actua. Ver dma_prueba.sh.
+ */
+static bool dma_verify_addr = true;
+module_param(dma_verify_addr, bool, 0444);
+MODULE_PARM_DESC(dma_verify_addr, "alcor-fix: OBSOLETO (la direccion ya no se compara, MMIO 0x00 es el puntero vivo); 0 equivale a dma_solo_armado=1");
+
+/*
+ * Escrituras por DMA (SOLO diagnostico, solo con dma_solo_armado=1 y use_dma=2):
+ * escribir 1 en dma_arm_write arma la siguiente escritura CMD25 de 1 a
+ * dma_max_pages paginas completas (se desarma sola; no la gasta una lectura).
+ * use_dma=1 (lecturas y escrituras en produccion) no usa este armado. Ver
+ * dma_prueba_escritura.sh (escribe en la tarjeta: hace copia y restaura).
+ */
+static int dma_arm_write;
+module_param(dma_arm_write, int, 0644);
+MODULE_PARM_DESC(dma_arm_write, "alcor-fix: con dma_solo_armado=1, escribir 1 arma la siguiente ESCRITURA (CMD25) de 1..dma_max_pages paginas por DMA (se desarma sola; ESCRIBE en la tarjeta)");
+
+static int dma_arm;
+module_param(dma_arm, int, 0644);
+MODULE_PARM_DESC(dma_arm, "alcor-fix: con dma_verify_addr=0, escribir 1 arma el DMA para la siguiente lectura de 4096 B y 1 pagina (se desarma sola)");
+
+/*
+ * MMIO 0x00 NO es de solo escritura ni se puede comparar con lo escrito: es el
+ * PUNTERO VIVO del motor DMA (logs 143xxx). Tras escribir X, la lectura da el
+ * fin del DMA anterior (X_ant+0x1000) hasta que el motor arranca, y en las
+ * paginas re-armadas da X+0x180/0x200/0x400 (ya copiando). Lo util es leerlo
+ * en cada DMA_END: debe valer (pagina que acaba) + 0x1000. Con dma_ptr_strict=0
+ * (def.) una discrepancia solo se cuenta (stat_dma_ptr_mismatch) y se avisa; con
+ * 1 se trata como error de datos (-EIO) inmediato.
+ */
+static bool dma_ptr_strict;
+module_param(dma_ptr_strict, bool, 0644);
+MODULE_PARM_DESC(dma_ptr_strict, "alcor-fix: 1=un puntero DMA (MMIO 0x00) distinto de pagina+0x1000 en DMA_END es -EIO; 0=solo contarlo (def.)");
+
+/*
+ * Modo de PRODUCCION de lecturas: use_dma=2 hace DMA en todas las lecturas
+ * (CMD18) cuyos segmentos son paginas completas de 4 KiB alineadas, hasta el
+ * limite de la peticion (max_blk_count=240 -> 30 paginas); el resto, PIO.
+ * Modo de DIAGNOSTICO (dma_solo_armado=1, o el antiguo dma_verify_addr=0): solo
+ * hace DMA la peticion armada con dma_arm, de hasta dma_max_pages paginas.
+ */
+/*
+ * Seguridad: con la IOMMU en traduccion (dominio DMA/DMA-FQ) un DMA a una
+ * direccion equivocada da un fallo DMAR en vez de escribir en RAM. Sin ella
+ * (sin IOMMU o dominio 'identity') use_dma != 0 se fuerza a 0 al cargar, salvo
+ * que se pase dma_sin_iommu=1 de forma explicita.
+ */
+static bool dma_sin_iommu;
+module_param(dma_sin_iommu, bool, 0444);
+MODULE_PARM_DESC(dma_sin_iommu, "alcor-fix: permitir use_dma != 0 aunque el dispositivo no tenga un dominio IOMMU de traduccion (PELIGROSO; def. 0)");
+
+static bool dma_solo_armado;
+module_param(dma_solo_armado, bool, 0444);
+MODULE_PARM_DESC(dma_solo_armado, "alcor-fix: use_dma=2 solo en la peticion armada con dma_arm (diagnostico, dma_prueba.sh); 0=todas las lecturas elegibles (def.)");
+
+static int dma_max_pages = 1;
+module_param(dma_max_pages, int, 0644);
+MODULE_PARM_DESC(dma_max_pages, "alcor-fix: SOLO en modo armado: paginas de 4 KiB maximas de la peticion armada (def. 1; tope 64)");
 
 static bool force_pio = true;
 module_param(force_pio, bool, 0444);
@@ -46,6 +123,34 @@ MODULE_PARM_DESC(pwr_off_ms, "alcor-fix: espera del apagado previo en el encendi
 static unsigned int pwr_settle_ms = 50;
 module_param(pwr_settle_ms, uint, 0644);
 MODULE_PARM_DESC(pwr_settle_ms, "alcor-fix: espera extra al final del encendido (def. 50, medido)");
+
+/*
+ * Diagnostico de velocidad (NO cambia el comportamiento). Con pio_stats=1 se
+ * acumulan contadores globales, legibles en /sys/module/alcor/parameters/stat_*
+ * (tiempos en ns). bench.sh los lee antes y despues de cada medida.
+ */
+static bool pio_stats;
+module_param(pio_stats, bool, 0644);
+MODULE_PARM_DESC(pio_stats, "alcor-fix: acumular contadores de tiempo/IRQ en stat_* (def. 0)");
+
+static struct {
+	u64 irqs, irq_ns;		/* IRQ propias y tiempo total en el handler (hardirq) */
+	u64 irq_buf, irq_dend, irq_dmaend, irq_cmd, irq_wake;
+	u64 thr_runs, thr_ns;		/* hilo de la IRQ */
+	u64 rd_blocks, rd_ns;		/* bloques PIO leidos y tiempo en ioread32_rep */
+	u64 wr_blocks, wr_ns;		/* bloques PIO escritos y tiempo en iowrite32_rep */
+	u64 data_reqs, data_ns, data_blocks;	/* peticiones con datos: pared (cmd -> fin datos) */
+	u64 dma_reqs, dma_pages, dma_same_addr, dma_fallbacks, dma_armed_done;
+	u64 dma_ptr_mismatch, dma_cnt_mismatch, dma_eio;
+} st;
+#define ALCOR_STAT(n) module_param_named(stat_##n, st.n, ullong, 0444)
+ALCOR_STAT(irqs); ALCOR_STAT(irq_ns); ALCOR_STAT(irq_buf); ALCOR_STAT(irq_dend);
+ALCOR_STAT(irq_dmaend); ALCOR_STAT(irq_cmd); ALCOR_STAT(irq_wake);
+ALCOR_STAT(thr_runs); ALCOR_STAT(thr_ns);
+ALCOR_STAT(rd_blocks); ALCOR_STAT(rd_ns); ALCOR_STAT(wr_blocks); ALCOR_STAT(wr_ns);
+ALCOR_STAT(data_reqs); ALCOR_STAT(data_ns); ALCOR_STAT(data_blocks);
+ALCOR_STAT(dma_reqs); ALCOR_STAT(dma_pages); ALCOR_STAT(dma_same_addr); ALCOR_STAT(dma_fallbacks); ALCOR_STAT(dma_armed_done);
+ALCOR_STAT(dma_ptr_mismatch); ALCOR_STAT(dma_cnt_mismatch); ALCOR_STAT(dma_eio);
 
 enum alcor_cookie {
 	COOKIE_UNMAPPED,
@@ -68,6 +173,13 @@ struct alcor_sdmmc_host {
 	struct mmc_command *cmd;
 	struct mmc_data *data;
 	unsigned int dma_on:1;
+	unsigned int dma_fallback:1;	/* esta peticion mapeada va por PIO */
+	unsigned int dma_armed_req:1;	/* peticion armada con dma_arm (dma_verify_addr=0) */
+	unsigned int dma_used:1;	/* esta peticion arranco un DMA (a diferencia de dma_on, no se borra en finish_data) */
+	/* IRQ de datos recibidas durante la peticion armada, por tipo (solo diagnostico) */
+	u32 aq_buf, aq_dend, aq_dmaend, aq_cmd, aq_other, aq_pages;
+	unsigned int dma_failed:1;	/* no se pudo re-armar una pagina: error de datos inmediato */
+	u16 dma_progd, dma_chkd;	/* paginas programadas / con el puntero ya comprobado en esta peticion */
 
 	struct mutex cmd_mutex;
 
@@ -81,6 +193,8 @@ struct alcor_sdmmc_host {
 	int sg_count;
 
 	u32			irq_status_sd;
+	u32			last_dma_addr;	/* ultima direccion DMA escrita (diagnostico) */
+	u64			req_t0;		/* pio_stats: inicio de la peticion con datos */
 	u16			last_sel;	/* ultimo 0x72 escrito (0 = ninguno) */
 	bool			ident_clk;	/* reloj de identificacion activo */
 	unsigned char		cur_power_mode;
@@ -126,6 +240,95 @@ static inline void alcor_unmask_sd_irqs(struct alcor_sdmmc_host *host)
 		  AU6601_REG_INT_ENABLE);
 }
 
+/* DMA de estilo 6621 activo (solo familia 6625 y use_dma != 0) */
+static bool alcor_dma6625(struct alcor_sdmmc_host *host)
+{
+	return use_dma && host->alcor_pci->variant != ALCOR_VAR_NONE;
+}
+
+/* El dispositivo que hace el DMA es el PCI, no el hijo MFD (plataforma). */
+static struct device *alcor_dma_dev(struct alcor_sdmmc_host *host)
+{
+	return &host->alcor_pci->pdev->dev;
+}
+
+/*
+ * MMIO 0x0c (AU6625_REG_DMA_CTRL2) NO se escribe en el modo de contador de
+ * paginas: NOTAS 2.10 (l.257) y 5 (l.326) lo dan como "0x10 si ADMA esta
+ * activo", y aqui no hay ADMA (tabla en MMIO 0x10). Escribirlo hacia que el
+ * chip buscase una tabla de descriptores inexistente (log 20261219-130229:
+ * TLP mal formado hacia 0x76 -> DPC -> reinicio del chip).
+ */
+
+/*
+ * NOTAS 4: contador de paginas (MMIO 0x05, 16 bits) y luego direccion
+ * (MMIO 0x00). El contador se lee de vuelta (siempre valio 1 en las pruebas);
+ * la direccion NO se compara: MMIO 0x00 es el puntero vivo del motor (ver
+ * dma_ptr_strict). En la PRIMERA pagina un contador distinto de 1 aborta el DMA
+ * y la peticion va por PIO. En las re-armadas el motor ya esta en marcha, el
+ * registro podria estar vivo tambien: solo se cuenta (stat_dma_cnt_mismatch) y
+ * con dma_ptr_strict=1 es error.
+ */
+static bool alcor_dma_program(struct alcor_sdmmc_host *host, u32 addr)
+{
+	struct alcor_pci_priv *priv = host->alcor_pci;
+	u16 rcnt;
+
+	alcor_write16(priv, 1, AU6601_DMA_BOUNDARY);
+	alcor_write32(priv, addr, AU6601_REG_SDMA_ADDR);
+
+	rcnt = alcor_read8(priv, AU6601_DMA_BOUNDARY) |
+	       alcor_read8(priv, AU6601_DMA_BOUNDARY + 1) << 8;
+	if (host->dma_armed_req && !host->aq_pages)
+		dev_info(host->dev,
+			 "alcor-fix: DMA armado: CMD%u arg=0x%08x IOVA 0x%08x contador 0x%04x (esperado 1) puntero vivo MMIO 0x00 = 0x%08x (no se compara) paginas=%d\n",
+			 host->mrq ? host->mrq->cmd->opcode : 0,
+			 host->mrq ? host->mrq->cmd->arg : 0, addr, rcnt,
+			 alcor_read32(priv, AU6601_REG_SDMA_ADDR), host->sg_count);
+	else if (host->dma_armed_req)
+		dev_dbg(host->dev,
+			"alcor-fix: DMA armado: pagina %u re-armada: IOVA 0x%08x contador 0x%04x puntero vivo 0x%08x\n",
+			host->aq_pages + 1, addr, rcnt,
+			alcor_read32(priv, AU6601_REG_SDMA_ADDR));
+	if (rcnt == 1)
+		return true;
+
+	if (!host->dma_progd) {
+		dev_warn_ratelimited(host->dev,
+			"alcor-fix: DMA abortado: contador 0x%04x (esperado 1); esta peticion va por PIO\n", rcnt);
+		return false;
+	}
+	st.dma_cnt_mismatch++;
+	dev_warn_ratelimited(host->dev,
+		"alcor-fix: DMA: contador 0x%04x (esperado 1) al re-armar la pagina %u%s\n",
+		rcnt, host->dma_progd + 1, dma_ptr_strict ? " (strict: -EIO)" : "");
+	return !dma_ptr_strict;
+}
+
+/*
+ * En cada DMA_END, antes de re-armar: el puntero vivo (MMIO 0x00) debe ser el
+ * fin de la pagina que acaba de terminar. Una vez por pagina (la IRQ puede
+ * procesarse dos veces: handler y hilo). Devuelve false si hay que abortar.
+ */
+static bool alcor_dma_check_ptr(struct alcor_sdmmc_host *host)
+{
+	u32 esperado, got;
+
+	if (host->dma_chkd >= host->dma_progd)
+		return true;
+	host->dma_chkd++;
+	esperado = host->last_dma_addr + AU6601_MAX_DMA_BLOCK_SIZE;
+	got = alcor_read32(host->alcor_pci, AU6601_REG_SDMA_ADDR);
+	if (got == esperado)
+		return true;
+
+	st.dma_ptr_mismatch++;
+	dev_warn_ratelimited(host->dev,
+		"alcor-fix: DMA: puntero MMIO 0x00 = 0x%08x, esperado 0x%08x (pagina %u de la peticion)%s\n",
+		got, esperado, host->dma_chkd, dma_ptr_strict ? " (strict: -EIO)" : "");
+	return !dma_ptr_strict;
+}
+
 static void alcor_reset(struct alcor_sdmmc_host *host, u8 val)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
@@ -144,30 +347,92 @@ static void alcor_reset(struct alcor_sdmmc_host *host, u8 val)
 /*
  * Perform DMA I/O of a single page.
  */
-static void alcor_data_set_dma(struct alcor_sdmmc_host *host)
+static void alcor_prepare_sg_miter(struct alcor_sdmmc_host *host);
+
+static bool alcor_data_set_dma(struct alcor_sdmmc_host *host)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
 	u32 addr;
 
 	if (!host->sg_count)
-		return;
+		return true;
 
 	if (!host->sg) {
 		dev_err(host->dev, "have blocks, but no SG\n");
-		return;
+		return true;
 	}
 
 	if (!sg_dma_len(host->sg)) {
 		dev_err(host->dev, "DMA SG len == 0\n");
-		return;
+		return true;
 	}
 
 
 	addr = (u32)sg_dma_address(host->sg);
+	st.dma_pages++;
+	/* el motor de estilo 6621 se dispara por CAMBIO de direccion */
+	if (pio_stats && addr == host->last_dma_addr)
+		st.dma_same_addr++;
+	host->last_dma_addr = addr;
 
-	alcor_write32(priv, addr, AU6601_REG_SDMA_ADDR);
+	if (alcor_dma6625(host)) {
+		if (!alcor_dma_program(host, addr))
+			return false;
+	} else {
+		alcor_write32(priv, addr, AU6601_REG_SDMA_ADDR);
+	}
 	host->sg = sg_next(host->sg);
 	host->sg_count--;
+	host->dma_progd++;
+	if (host->dma_armed_req)
+		host->aq_pages++;
+	return true;
+}
+
+/* modo de diagnostico: solo la peticion armada hace DMA */
+static bool alcor_dma_solo_armado(void)
+{
+	return use_dma == 2 && (dma_solo_armado || !dma_verify_addr);
+}
+
+/* si el chip no vuelve a dar IRQ a mitad de una peticion DMA, no esperar los 10 s de send_cmd */
+#define ALCOR_DMA_WATCHDOG_MS	1000
+/*
+ * Escrituras: la tarjeta puede estar ocupada (borrado/programacion) entre paginas y
+ * antes del DATA_END final; medido: 720 ms la primera escritura en una zona y pausas
+ * de 33 ms entre paginas. mmc_core limita el timeout de datos de una escritura SD a
+ * 3 s (mmc_set_data_timeout), asi que se usa el mismo valor y se re-arma en cada
+ * pagina: el limite es "sin progreso durante 3 s", no "toda la peticion en 3 s".
+ */
+#define ALCOR_DMA_WATCHDOG_WRITE_MS	3000
+
+static unsigned int alcor_dma_watchdog_ms(struct mmc_data *data)
+{
+	return (data->flags & MMC_DATA_WRITE) ? ALCOR_DMA_WATCHDOG_WRITE_MS :
+						ALCOR_DMA_WATCHDOG_MS;
+}
+
+/*
+ * Decide si una peticion ya mapeada hace DMA. En ambos modos: los bytes deben
+ * ser exactamente las paginas mapeadas. Produccion: todas las elegibles.
+ * Solo armado: de 1 a dma_max_pages paginas y dma_arm == 1 (lectura) o
+ * dma_arm_write == 1 (escritura), que se consume aqui; una peticion no
+ * elegible no gasta el armado.
+ */
+static bool alcor_dma_gate(struct alcor_sdmmc_host *host, struct mmc_data *data)
+{
+	if (data->sg_count < 1 ||
+	    data->blocks * data->blksz != data->sg_count * AU6601_MAX_DMA_BLOCK_SIZE)
+		return false;
+	if (!alcor_dma_solo_armado())
+		return true;
+	if (data->sg_count > clamp(dma_max_pages, 1, AU6601_MAX_DMA_SEGMENTS))
+		return false;
+	/* una escritura solo gasta dma_arm_write; una lectura, solo dma_arm */
+	if (cmpxchg((data->flags & MMC_DATA_WRITE) ? &dma_arm_write : &dma_arm, 1, 0) != 1)
+		return false;
+	host->dma_armed_req = 1;
+	return true;
 }
 
 static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
@@ -179,7 +444,14 @@ static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
 	if (data->flags & MMC_DATA_WRITE)
 		ctrl |= AU6601_DATA_WRITE;
 
-	if (data->host_cookie == COOKIE_MAPPED) {
+	if (data->host_cookie == COOKIE_MAPPED && !host->dma_fallback &&
+	    !alcor_dma_gate(host, data)) {
+		/* no elegible (o no armada): esta peticion va por PIO (no cuenta como fallo) */
+		host->dma_fallback = 1;
+		alcor_prepare_sg_miter(host);
+	}
+
+	if (data->host_cookie == COOKIE_MAPPED && !host->dma_fallback) {
 		/*
 		 * For DMA transfers, this function is called just once,
 		 * at the start of the operation. The hardware can only
@@ -188,21 +460,31 @@ static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
 		 * subsequent pages to be transferred upon IRQ events
 		 * indicating that the single-page DMA was completed.
 		 */
-		alcor_data_set_dma(host);
-		ctrl |= AU6601_DATA_DMA_MODE;
-		host->dma_on = 1;
-		alcor_write32(priv, data->sg_count * 0x1000,
-			       AU6601_REG_BLOCK_SIZE);
-	} else {
-		/*
-		 * For PIO transfers, we break down each operation
-		 * into several sector-sized transfers. When one sector has
-		 * complete, the IRQ handler will call this function again
-		 * to kick off the transfer of the next sector.
-		 */
-		alcor_write32(priv, data->blksz, AU6601_REG_BLOCK_SIZE);
+		if (alcor_data_set_dma(host)) {
+			ctrl |= AU6601_DATA_DMA_MODE;
+			host->dma_on = 1;
+			host->dma_used = 1;
+			mod_delayed_work(system_dfl_wq, &host->timeout_work,
+					 msecs_to_jiffies(alcor_dma_watchdog_ms(data)));
+			alcor_write32(priv, data->sg_count * 0x1000,
+				       AU6601_REG_BLOCK_SIZE);
+			goto start;
+		}
+		/* la lectura de vuelta no coincide: esta peticion va por PIO */
+		host->dma_fallback = 1;
+		host->dma_armed_req = 0;
+		st.dma_fallbacks++;
+		alcor_prepare_sg_miter(host);
 	}
+	/*
+	 * For PIO transfers, we break down each operation
+	 * into several sector-sized transfers. When one sector has
+	 * complete, the IRQ handler will call this function again
+	 * to kick off the transfer of the next sector.
+	 */
+	alcor_write32(priv, data->blksz, AU6601_REG_BLOCK_SIZE);
 
+start:
 	alcor_write8(priv, ctrl | AU6601_DATA_START_XFER,
 		      AU6601_DATA_XFER_CTRL);
 }
@@ -211,6 +493,7 @@ static void alcor_trf_block_pio(struct alcor_sdmmc_host *host, bool read)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
 	size_t blksize, len;
+	u64 t0;
 	u8 *buf;
 
 	if (!host->blocks)
@@ -240,10 +523,20 @@ static void alcor_trf_block_pio(struct alcor_sdmmc_host *host, bool read)
 
 	buf = host->sg_miter.addr;
 
+	t0 = pio_stats ? ktime_get_ns() : 0;
 	if (read)
 		ioread32_rep(priv->iobase + AU6601_REG_BUFFER, buf, len >> 2);
 	else
 		iowrite32_rep(priv->iobase + AU6601_REG_BUFFER, buf, len >> 2);
+	if (pio_stats) {
+		if (read) {
+			st.rd_blocks++;
+			st.rd_ns += ktime_get_ns() - t0;
+		} else {
+			st.wr_blocks++;
+			st.wr_ns += ktime_get_ns() - t0;
+		}
+	}
 
 	sg_miter_stop(&host->sg_miter);
 }
@@ -275,6 +568,13 @@ static void alcor_prepare_data(struct alcor_sdmmc_host *host,
 	host->blocks = data->blocks;
 	host->sg = data->sg;
 	host->sg_count = data->sg_count;
+	host->dma_fallback = 0;
+	host->dma_armed_req = 0;
+	host->dma_used = 0;
+	host->aq_buf = host->aq_dend = host->aq_dmaend = host->aq_cmd = host->aq_other = 0;
+	host->aq_pages = 0;
+	host->dma_failed = 0;
+	host->dma_progd = host->dma_chkd = 0;
 	dev_dbg(host->dev, "prepare DATA: sg %i, blocks: %i\n",
 			host->sg_count, host->blocks);
 
@@ -292,6 +592,8 @@ static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 	u8 ctrl = 0;
 
 	host->cmd = cmd;
+	if (pio_stats && cmd->data)
+		host->req_t0 = ktime_get_ns();
 	/* NOTAS 2.6 p.13: 20 us entre comandos a reloj de identificacion */
 	if (cmd_delay_us && host->ident_clk)
 		udelay(cmd_delay_us);
@@ -360,6 +662,24 @@ static void alcor_request_complete(struct alcor_sdmmc_host *host,
 		mrq->cmd->opcode, mrq->cmd->error, mrq->cmd->resp[0],
 		mrq->data ? (mrq->data->error ? " (data error)" : " (data ok)") : "");
 
+	if (host->dma_armed_req) {
+		/*
+		 * dma_used y no dma_on: alcor_finish_data() pone dma_on a 0 antes de llegar
+		 * aqui (log 142314: dma_hecho=0 con un DMA que si funciono).
+		 */
+		if (host->dma_used && !mrq->cmd->error &&
+		    !(mrq->data && mrq->data->error))
+			st.dma_armed_done++;
+		dev_info(host->dev,
+			 "alcor-fix: DMA armado terminado: CMD%u arg=0x%08x cmd_err=%d data_err=%d bytes=%u dma_hecho=%d irq_buf_pio=%u irq_data_end=%u irq_dma_end=%u irq_cmd_end=%u irq_otras=%u paginas=%u rearmadas=%u dma_fallo=%u\n",
+			 mrq->cmd->opcode, mrq->cmd->arg, mrq->cmd->error,
+			 mrq->data ? mrq->data->error : 0,
+			 mrq->data ? mrq->data->bytes_xfered : 0, host->dma_used,
+			 host->aq_buf, host->aq_dend, host->aq_dmaend, host->aq_cmd, host->aq_other,
+			 host->aq_pages, host->aq_pages ? host->aq_pages - 1 : 0, host->dma_failed);
+		host->dma_armed_req = 0;
+	}
+
 	host->mrq = NULL;
 	host->cmd = NULL;
 	host->data = NULL;
@@ -375,6 +695,15 @@ static void alcor_finish_data(struct alcor_sdmmc_host *host)
 	data = host->data;
 	host->data = NULL;
 	host->dma_on = 0;
+
+	if (pio_stats && host->req_t0) {
+		st.data_reqs++;
+		st.data_ns += ktime_get_ns() - host->req_t0;
+		st.data_blocks += data->blocks;
+		host->req_t0 = 0;
+	}
+	if (host->dma_used)
+		st.dma_reqs++;
 
 	/*
 	 * The specification states that the block count register must
@@ -532,10 +861,37 @@ static int alcor_data_irq_done(struct alcor_sdmmc_host *host, u32 intmask)
 		alcor_trf_block_pio(host, false);
 		return 1;
 	case AU6601_INT_DMA_END:
+		if (host->dma_failed)
+			break;
+		if (host->dma_on && !alcor_dma_check_ptr(host)) {
+			host->data->error = -EIO;
+			host->dma_failed = 1;
+			st.dma_eio++;
+			dev_err(host->dev,
+				"alcor-fix: DMA: puntero fuera de lo esperado (dma_ptr_strict=1); -EIO inmediato\n");
+			return 0;
+		}
 		if (!host->sg_count)
 			break;
 
-		alcor_data_set_dma(host);
+		if (!alcor_data_set_dma(host)) {
+			st.dma_eio++;
+			/*
+			 * A mitad de peticion no se puede volver a PIO (el chip ya
+			 * esta en modo DMA): error de datos inmediato (-EIO) para
+			 * que mmc_core reintente, en vez de esperar al timeout.
+			 */
+			host->data->error = -EIO;
+			host->dma_failed = 1;
+			dev_err(host->dev,
+				"alcor-fix: DMA: no pude re-armar la pagina siguiente (quedaban %d); -EIO inmediato\n",
+				host->sg_count);
+			return 0;
+		}
+		/* escrituras: hubo progreso, el limite vuelve a empezar */
+		if (host->data->flags & MMC_DATA_WRITE)
+			mod_delayed_work(system_dfl_wq, &host->timeout_work,
+					 msecs_to_jiffies(ALCOR_DMA_WATCHDOG_WRITE_MS));
 		break;
 	default:
 		dev_err(host->dev, "Got READ_BUF_RDY and WRITE_BUF_RDY at same time\n");
@@ -568,11 +924,11 @@ static void alcor_data_irq_thread(struct alcor_sdmmc_host *host, u32 intmask)
 		return;
 	}
 
-	if (alcor_data_irq_done(host, intmask))
+	if (!host->dma_failed && alcor_data_irq_done(host, intmask))
 		return;
 
 	if ((intmask & AU6601_INT_DATA_END) || !host->blocks ||
-	    (host->dma_on && !host->sg_count))
+	    (host->dma_on && !host->sg_count) || host->dma_failed)
 		alcor_finish_data(host);
 }
 
@@ -636,6 +992,7 @@ static irqreturn_t alcor_irq_thread(int irq, void *d)
 {
 	struct alcor_sdmmc_host *host = d;
 	irqreturn_t ret = IRQ_HANDLED;
+	u64 t0 = pio_stats ? ktime_get_ns() : 0;
 	u32 intmask, tmp;
 
 	mutex_lock(&host->cmd_mutex);
@@ -677,6 +1034,10 @@ static irqreturn_t alcor_irq_thread(int irq, void *d)
 exit:
 	mutex_unlock(&host->cmd_mutex);
 	alcor_unmask_sd_irqs(host);
+	if (pio_stats) {
+		st.thr_runs++;
+		st.thr_ns += ktime_get_ns() - t0;
+	}
 	return ret;
 }
 
@@ -685,6 +1046,7 @@ static irqreturn_t alcor_irq(int irq, void *d)
 {
 	struct alcor_sdmmc_host *host = d;
 	struct alcor_pci_priv *priv = host->alcor_pci;
+	u64 t0 = pio_stats ? ktime_get_ns() : 0;
 	u32 status, tmp;
 	irqreturn_t ret;
 	int cmd_done, data_done;
@@ -695,15 +1057,40 @@ static irqreturn_t alcor_irq(int irq, void *d)
 
 	/* alcor-fix: 0xffffffff = dispositivo desaparecido, no son interrupciones */
 	if (status == 0xffffffff) {
+		/*
+		 * La linea INTx (compartida) queda asertada y, si seguimos
+		 * devolviendo IRQ_NONE, el nucleo acaba deshabilitando la IRQ
+		 * (log 130229: "irq 19: nobody cared"), tambien para los demas
+		 * dispositivos. Se enmascara INTx en el propio dispositivo (bit
+		 * INTX_DISABLE del COMMAND PCI) y se deja de procesar. Esta IRQ
+		 * se da por atendida; se vuelve a habilitar en el siguiente probe.
+		 */
 		if (!priv->dbg->gone_logged) {
 			priv->dbg->gone_logged = true;
+			pci_intx(priv->pdev, 0);
 			dev_err(host->dev,
-				"alcor-fix: INT_STATUS=0xffffffff, dispositivo desaparecido; ignoro estas IRQ\n");
+				"alcor-fix: INT_STATUS=0xffffffff, dispositivo desaparecido; INTx desactivada, dejo de procesar IRQ\n");
+			return IRQ_HANDLED;
 		}
 		return IRQ_NONE;
 	}
 
 	alcor_write32(priv, status, AU6601_REG_INT_STATUS);
+
+	if (host->dma_armed_req) {
+		if (status & (AU6601_INT_READ_BUF_RDY | AU6601_INT_WRITE_BUF_RDY))
+			host->aq_buf++;
+		if (status & AU6601_INT_DATA_END)
+			host->aq_dend++;
+		if (status & AU6601_INT_DMA_END)
+			host->aq_dmaend++;
+		if (status & AU6601_INT_CMD_END)
+			host->aq_cmd++;
+		if (status & ~(AU6601_INT_READ_BUF_RDY | AU6601_INT_WRITE_BUF_RDY |
+			       AU6601_INT_DATA_END | AU6601_INT_DMA_END |
+			       AU6601_INT_CMD_END))
+			host->aq_other++;
+	}
 
 	tmp = status & (AU6601_INT_READ_BUF_RDY | AU6601_INT_WRITE_BUF_RDY
 			| AU6601_INT_DATA_END | AU6601_INT_DMA_END
@@ -722,6 +1109,20 @@ static irqreturn_t alcor_irq(int irq, void *d)
 	ret = IRQ_WAKE_THREAD;
 	alcor_mask_sd_irqs(host);
 alcor_irq_done:
+	if (pio_stats) {
+		st.irqs++;
+		st.irq_ns += ktime_get_ns() - t0;
+		if (status & (AU6601_INT_READ_BUF_RDY | AU6601_INT_WRITE_BUF_RDY))
+			st.irq_buf++;
+		if (status & AU6601_INT_DATA_END)
+			st.irq_dend++;
+		if (status & AU6601_INT_DMA_END)
+			st.irq_dmaend++;
+		if (status & AU6601_INT_CMD_END)
+			st.irq_cmd++;
+		if (ret == IRQ_WAKE_THREAD)
+			st.irq_wake++;
+	}
 	return ret;
 }
 
@@ -954,9 +1355,15 @@ static void alcor_pre_req(struct mmc_host *mmc,
 
 	data->host_cookie = COOKIE_UNMAPPED;
 
-	/* alcor-fix, NOTAS.md 7.C.18: PIO siempre hasta que la lectura funcione */
-	if (force_pio)
+	/* alcor-fix, NOTAS.md 7.C.18 y 4: PIO salvo use_dma (o force_pio=0, como antes) */
+	if (use_dma == 0 && force_pio)
 		return;
+	if (use_dma == 2 && cmd->opcode != MMC_READ_MULTIPLE_BLOCK) {
+		/* escritura armada (diagnostico): solo CMD25 y solo si dma_arm_write == 1 */
+		if (!(cmd->opcode == MMC_WRITE_MULTIPLE_BLOCK &&
+		      alcor_dma_solo_armado() && READ_ONCE(dma_arm_write) == 1))
+			return;
+	}
 
 	/* FIXME: looks like the DMA engine works only with CMD18 */
 	if (cmd->opcode != MMC_READ_MULTIPLE_BLOCK
@@ -986,12 +1393,31 @@ static void alcor_pre_req(struct mmc_host *mmc,
 
 	/* This data might be unmapped at this time */
 
-	sg_len = dma_map_sg(host->dev, data->sg, data->sg_len,
+	sg_len = dma_map_sg(alcor_dma_dev(host), data->sg, data->sg_len,
 			    mmc_get_dma_dir(data));
-	if (sg_len)
-		data->host_cookie = COOKIE_MAPPED;
+	if (!sg_len)
+		return;
 
+	/*
+	 * El motor mueve exactamente una pagina de 4 KiB alineada por direccion.
+	 * Si el mapeo (IOMMU/swiotlb) no deja segmentos asi, se usa PIO.
+	 */
+	if (sg_len != data->sg_len) {
+		goto unmap;
+	}
+	for_each_sg(data->sg, sg, sg_len, i) {
+		if (sg_dma_len(sg) != AU6601_MAX_DMA_BLOCK_SIZE ||
+		    (sg_dma_address(sg) & (AU6601_MAX_DMA_BLOCK_SIZE - 1)))
+			goto unmap;
+	}
+
+	data->host_cookie = COOKIE_MAPPED;
 	data->sg_count = sg_len;
+	return;
+
+unmap:
+	dma_unmap_sg(alcor_dma_dev(host), data->sg, data->sg_len,
+		     mmc_get_dma_dir(data));
 }
 
 static void alcor_post_req(struct mmc_host *mmc,
@@ -1005,7 +1431,7 @@ static void alcor_post_req(struct mmc_host *mmc,
 		return;
 
 	if (data->host_cookie == COOKIE_MAPPED) {
-		dma_unmap_sg(host->dev,
+		dma_unmap_sg(alcor_dma_dev(host),
 			     data->sg,
 			     data->sg_len,
 			     mmc_get_dma_dir(data));
@@ -1268,7 +1694,7 @@ static void alcor_hw_init(struct alcor_sdmmc_host *host)
 	/* for 6601 - dma_boundary; for 6621 - dma_page_cnt
 	 * exact meaning of this register is not clear.
 	 */
-	alcor_write8(priv, cfg->dma, AU6601_DMA_BOUNDARY);
+	alcor_write8(priv, alcor_dma6625(host) ? 1 : cfg->dma, AU6601_DMA_BOUNDARY);
 
 	/* make sure all pins are set to input and VDD is off */
 	alcor_write8(priv, 0, AU6601_OUTPUT_ENABLE);
@@ -1347,6 +1773,12 @@ static void alcor_init_mmc(struct alcor_sdmmc_host *host)
 	mmc->max_blk_count = 240;
 	mmc->max_req_size = mmc->max_blk_count * mmc->max_blk_size;
 	dma_set_max_seg_size(host->dev, mmc->max_seg_size);
+	if (use_dma || !force_pio) {
+		/* limites del DMA en el dispositivo que realmente lo hace (PCI) */
+		dma_set_max_seg_size(alcor_dma_dev(host), mmc->max_seg_size);
+		/* si swiotlb rebota (>4 GiB con mascara de 32 bits), conservar la alineacion de 4 KiB */
+		dma_set_min_align_mask(alcor_dma_dev(host), AU6601_MAX_DMA_BLOCK_SIZE - 1);
+	}
 }
 
 static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
@@ -1356,10 +1788,39 @@ static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
 	struct alcor_sdmmc_host *host;
 	int ret;
 
+	/* use_dma: 0=PIO, 1=DMA lecturas y escrituras, 2=DMA solo lecturas */
+	if (use_dma < 0 || use_dma > 2) {
+		dev_warn(&pdev->dev, "alcor-fix: use_dma=%d no valido (0=PIO, 1=DMA lectura y escritura, 2=DMA solo lectura); uso use_dma=0\n", use_dma);
+		use_dma = 0;
+	}
+	if (use_dma) {
+		struct device *dd = &priv->pdev->dev;
+		struct iommu_domain *dom = iommu_get_domain_for_dev(dd);
+		bool traduce = dom && (dom->type & __IOMMU_DOMAIN_DMA_API);
+
+		if (traduce) {
+			dev_info(&pdev->dev, "alcor-fix: IOMMU en traduccion (dominio tipo 0x%x); DMA permitido\n", dom->type);
+		} else if (dma_sin_iommu) {
+			dev_warn(&pdev->dev, "alcor-fix: use_dma=%d SIN IOMMU de traduccion (%s) por dma_sin_iommu=1: un DMA con direccion equivocada escribiria en RAM\n",
+				 use_dma, dom ? "dominio identity u otro" : "sin IOMMU");
+		} else {
+			dev_warn(&pdev->dev, "alcor-fix: use_dma=%d pero %s no tiene un dominio IOMMU de traduccion (%s); uso use_dma=0. Activa la IOMMU (intel_iommu=on) o pasa dma_sin_iommu=1 bajo tu responsabilidad\n",
+				 use_dma, dev_name(dd), dom ? "dominio identity u otro" : "sin IOMMU");
+			use_dma = 0;
+		}
+	}
+
 	mmc = devm_mmc_alloc_host(&pdev->dev, sizeof(*host));
 	if (!mmc) {
 		dev_err(&pdev->dev, "Can't allocate MMC\n");
 		return -ENOMEM;
+	}
+
+	if (strcmp(alcor_fix_abi, ALCOR_FIX_ABI)) {
+		dev_err(&pdev->dev,
+			"alcor-fix: alcor_pci incompatible (ABI '%s', alcor espera '%s'): modulos de compilaciones distintas\n",
+			alcor_fix_abi, ALCOR_FIX_ABI);
+		return -ENODEV;
 	}
 
 	host = mmc_priv(mmc);
@@ -1370,10 +1831,17 @@ static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
 	dev_dbg(&pdev->dev, "alcor-fix: %s sdmmc probe, CHIP=0x%02x REV=0x%02x variante=%d\n",
 		ALCOR_FIX_VERSION, priv->chip, priv->rev, priv->variant);
 	alcor_trace(priv, "sdmmc probe: inicio");
+	if (!dma_verify_addr && use_dma != 2)
+		dev_warn(&pdev->dev, "alcor-fix: dma_verify_addr=0 solo vale con use_dma=2; se ignora y se verifica la direccion\n");
+	else if (!dma_verify_addr)
+		dev_warn(&pdev->dev, "alcor-fix: PRUEBA DMA: direccion sin verificar, DMA solo en la peticion armada (dma_arm=1)\n");
 
 	/* make sure irqs are disabled */
 	alcor_write32(priv, 0, AU6601_REG_INT_ENABLE);
 	alcor_write32(priv, 0, AU6601_MS_INT_ENABLE);
+
+	/* por si un 0xffffffff anterior dejo INTx desactivada */
+	pci_intx(priv->pdev, 1);
 
 	ret = devm_request_threaded_irq(&pdev->dev, priv->irq,
 			alcor_irq, alcor_irq_thread, IRQF_SHARED,
@@ -1398,12 +1866,24 @@ static void alcor_pci_sdmmc_drv_remove(struct platform_device *pdev)
 	struct alcor_sdmmc_host *host = dev_get_drvdata(&pdev->dev);
 	struct mmc_host *mmc = mmc_from_priv(host);
 
+	/* sin detecciones nuevas mientras se quita el host */
+	cancel_delayed_work_sync(&host->cd_work);
+
+	/*
+	 * Primero se quita el host del nucleo MMC, con las IRQ todavia activas:
+	 * mmc_remove_host() envia comandos (CMD7 de deseleccion...) y, si hay una
+	 * inicializacion en curso, espera a que termine. Con las IRQ ya
+	 * enmascaradas, cada comando esperaba 10 s al timeout_work (4 reintentos
+	 * = ~41 s por rmmod con tarjeta; hasta ~267 s con una inicializacion en curso).
+	 */
+	mmc_remove_host(mmc);
+
+	/* ahora si: apagar el hardware, esperar a que acabe cualquier IRQ y cancelar trabajos */
+	alcor_hw_uninit(host);
+	synchronize_irq(host->alcor_pci->irq);
 	cancel_delayed_work_sync(&host->cd_work);
 	if (cancel_delayed_work_sync(&host->timeout_work))
 		alcor_request_complete(host, 0);
-
-	alcor_hw_uninit(host);
-	mmc_remove_host(mmc);
 }
 
 static int alcor_pci_sdmmc_suspend(struct device *dev)

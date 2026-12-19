@@ -1,0 +1,96 @@
+# alcor-fix: lector SD Alcor AU6625 (PCI 1aea:6625) en Linux
+
+Versión de los módulos `alcor_pci` y `alcor` con soporte del AU6625, hecha a partir de `NOTAS.md`
+(comportamiento del hardware) y del código de Linux 7.3.9. Versión interna **`alcor-fix-0.2`**, paquete
+DKMS **`alcor-au6625` 0.2**. Detalle de cada cambio y su sección de NOTAS en `CAMBIOS.md`.
+
+| Modo | Lectura | Escritura |
+|---|---|---|
+| PIO (`use_dma=0`, el defecto del módulo) | 1,35 MB/s | 3,76 MB/s |
+| DMA (`use_dma=1`) | 16,3 MB/s | 4,25 MB/s |
+
+(medido con `bench.sh`, 100 MB, tarjeta SDHC; sha256 correcto en todas las fases).
+
+## Requisito: IOMMU de traducción
+
+El DMA solo se activa si el lector está en un dominio IOMMU que traduce direcciones. Sin él, un DMA con una
+dirección equivocada podría escribir en RAM, así que el módulo **fuerza `use_dma=0` al cargar** y lo anota en
+el journal (se puede saltar con `dma_sin_iommu=1`, bajo tu responsabilidad). En este equipo hace falta
+`intel_iommu=on` en la línea del kernel (en AMD suele venir activa por defecto).
+
+Comprobar:
+```
+cat /proc/cmdline | tr ' ' '\n' | grep -i iommu        # debe salir intel_iommu=on
+ls /sys/class/iommu                                   # dmar0 dmar1 ...
+cat /sys/bus/pci/devices/0000:02:00.0/iommu_group/type   # DMA o DMA-FQ (si sale identity o no existe, no hay DMA)
+```
+Si falta, añade `intel_iommu=on` a `GRUB_CMDLINE_LINUX_DEFAULT` en `/etc/default/grub`, ejecuta
+`sudo grub-mkconfig -o /boot/grub/grub.cfg` y reinicia.
+
+## Instalar (DKMS; lo ejecutas tú, con sudo)
+
+Requiere `dkms` y `linux-headers` del kernel en uso. Los módulos de DKMS van a `updates/dkms` y tienen
+prioridad sobre los del kernel (que no se tocan). Se recompilan solos con cada kernel nuevo.
+
+```
+sudo dkms remove alcor-au6625/0.1 --all          # solo si tenias la 0.1 instalada
+sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.2
+sudo dkms build alcor-au6625/0.2
+sudo dkms install alcor-au6625/0.2
+sudo install -m 644 ~/alcor-fix/dkms/modprobe-alcor-fix.conf /etc/modprobe.d/alcor-fix.conf
+```
+Aplicar sin reiniciar (con la tarjeta desmontada: `umount` y ningún `mmcblk*` montado):
+```
+sudo rmmod alcor alcor_pci
+sudo modprobe alcor
+```
+No hace falta regenerar el initramfs (`dracut`): `alcor` no está en él. Solo habría que hacerlo
+(`sudo dracut --force`) si algún día lo añades a `force_drivers`.
+
+## Verificar
+
+```
+dkms status                                          # alcor-au6625/0.2 ... installed
+modinfo -n alcor alcor_pci                           # .../updates/dkms/...
+cat /sys/module/alcor/version                        # alcor-fix-0.2
+cat /sys/module/alcor/parameters/use_dma             # 1 (si sale 0, mira el journal: ¿sin IOMMU?)
+journalctl -k -b | grep -E 'alcor|mmc0'              # 2-3 lineas: CHIP/REV, "IOMMU en traduccion", "new ... card"
+```
+Prueba de velocidad e integridad (sin sudo, tarjeta montada, escribe y borra un archivo temporal en ella):
+`./bench.sh`. Cada fase muestra los contadores DMA; deben salir `fallbacks 0`, `puntero!=esperado 0`,
+`contador!=1 0`, `EIO 0` y sha256 correcto. Los contadores globales también están en
+`/sys/module/alcor/parameters/stat_dma_*`.
+
+## Volver a PIO (sin desinstalar)
+
+```
+sudo sed -i 's/use_dma=1/use_dma=0/' /etc/modprobe.d/alcor-fix.conf     # o: sudo rm /etc/modprobe.d/alcor-fix.conf
+sudo rmmod alcor alcor_pci && sudo modprobe alcor                      # con la tarjeta desmontada
+cat /sys/module/alcor/parameters/use_dma                               # 0
+```
+Con `use_dma=2` se hace DMA solo en lecturas (escrituras por PIO).
+
+## Desinstalar
+
+```
+sudo dkms remove alcor-au6625/0.2 --all
+sudo rm -f /etc/modprobe.d/alcor-fix.conf
+sudo rmmod alcor alcor_pci; sudo modprobe alcor      # vuelven los del kernel
+modinfo -n alcor                                     # .../kernel/drivers/mmc/host/alcor.ko.zst
+```
+Más detalle (prioridad de módulos, arranque con un módulo malo con `module_blacklist=alcor,alcor_pci`):
+`dkms/README.md`.
+
+## Ajustes de uso diario
+
+Los valores por defecto ya son los de uso diario: `trace=0`, `pio_stats=0`, sin `dev_info` por petición (los
+mensajes por petición son `dev_dbg` o solo del modo de diagnóstico armado), `pwr_off_ms=100`,
+`pwr_settle_ms=50`, `detect_delay_ms=200`. Al arrancar con DMA salen solo `alcor-fix: CHIP=… REV=… variante …`,
+`alcor-fix: IOMMU en traduccion … DMA permitido` y los de `mmc0` del núcleo. Parámetros de diagnóstico
+(`dma_arm*`, `dma_solo_armado`, `dma_ptr_strict`, `dma_max_pages`) y los scripts `probar.sh`, `bench.sh`,
+`dma_prueba.sh`, `dma_prueba_escritura.sh` (esta última **escribe en la tarjeta**) solo hacen falta para depurar.
+
+## Contenido
+
+`src/` fuentes (`make`); `dkms/` paquete DKMS; `NOTAS.md` hardware; `CAMBIOS.md` historial de cambios;
+`UPSTREAM.md` cambios candidatos a parches para el kernel; `linux-7.3.9/` fuentes originales de referencia.

@@ -1,10 +1,10 @@
 # alcor-au6625 (DKMS)
 
-Módulos `alcor_pci` y `alcor` modificados (versión interna `alcor-fix-0.1`, paquete DKMS `alcor-au6625` 0.1)
+Módulos `alcor_pci` y `alcor` modificados (versión interna `alcor-fix-0.2`, paquete DKMS `alcor-au6625` 0.2)
 para el lector SD Alcor AU6625 (1aea:6625). Se recompilan solos con cada kernel nuevo y sustituyen
 a los del kernel.
 
-Contenido de `alcor-au6625-0.1/`: `dkms.conf`, `Kbuild`, `Makefile` (solo para compilar a mano) y las
+Contenido de `alcor-au6625-0.2/`: `dkms.conf`, `Kbuild`, `Makefile` (solo para compilar a mano) y las
 fuentes `alcor.c`, `alcor_pci.c`, `alcor_pci.h`. Si cambias algo en `../src/`, ejecuta antes
 `./sincronizar.sh` (copia las fuentes al árbol DKMS) y sube la versión si ya está instalada (ver al final).
 
@@ -29,9 +29,9 @@ fuentes `alcor.c`, `alcor_pci.c`, `alcor_pci.h`. Si cambias algo en `../src/`, e
 Requiere `dkms` y `linux-headers` del kernel en uso (ambos instalados).
 
 ```
-sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.1
-sudo dkms build alcor-au6625/0.1
-sudo dkms install alcor-au6625/0.1
+sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.2
+sudo dkms build alcor-au6625/0.2
+sudo dkms install alcor-au6625/0.2
 dkms status
 ```
 
@@ -42,7 +42,7 @@ sudo rmmod alcor alcor_pci      # si estaban cargados (también los de probar.sh
 sudo modprobe alcor
 ```
 
-Comprobación (debe salir `updates/dkms` y `alcor-fix-0.1`):
+Comprobación (debe salir `updates/dkms` y `alcor-fix-0.2`):
 
 ```
 modinfo -n alcor alcor_pci
@@ -51,15 +51,15 @@ cat /sys/module/alcor/version
 journalctl -k -b | grep -i 'alcor-fix: CHIP'
 ```
 
-Con la configuración actual no hace falta ningún parámetro. Los parámetros (`pwr_off_ms`, `pwr_settle_ms`,
+Para el DMA (`use_dma=1`) ver `modprobe-alcor-fix.conf` y el `README.md` principal. Sin parámetros el módulo usa PIO. Los parámetros (`pwr_off_ms`, `pwr_settle_ms`,
 `cmd_delay_us`, `detect_delay_ms`, `force_pio`) pueden fijarse en `/etc/modprobe.d/alcor-au6625.conf`, por
 ejemplo `options alcor pwr_off_ms=100`.
 
 ## Desinstalación / vuelta atrás
 
 ```
-sudo dkms remove alcor-au6625/0.1 --all      # borra los .ko de updates/dkms y ejecuta depmod
-sudo rm -rf /usr/src/alcor-au6625-0.1        # solo si dkms add dejó ahí una copia
+sudo dkms remove alcor-au6625/0.2 --all      # borra los .ko de updates/dkms y ejecuta depmod
+sudo rm -rf /usr/src/alcor-au6625-0.2        # solo si dkms add dejó ahí una copia
 sudo rmmod alcor alcor_pci
 sudo modprobe alcor                          # vuelve a cargar los del kernel
 modinfo -n alcor                             # debe salir .../kernel/drivers/mmc/host/alcor.ko.zst
@@ -75,4 +75,4 @@ sistema levantado.
 ## Actualizar a una versión nueva
 
 Cambia `PACKAGE_VERSION` en `dkms.conf` (y el nombre del directorio, p. ej. `alcor-au6625-0.2`), ejecuta
-`./sincronizar.sh` adaptado, y haz `dkms remove alcor-au6625/0.1 --all` antes de `add/build/install` de la nueva.
+`./sincronizar.sh` adaptado, y haz `dkms remove alcor-au6625/<versión vieja> --all` antes de `add/build/install` de la nueva.
