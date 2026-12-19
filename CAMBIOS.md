@@ -199,3 +199,6 @@ Ver el análisis en la conversación: aparece solo en logs con el `rmmod` durant
 - `stat_dma_armed_done` (0444, siempre activo, no depende de `pio_stats`): peticiones armadas que terminaron habiendo hecho DMA.
 - Dos `dev_info` por petición armada: al programar (`DMA armado: CMDn arg=… IOVA … contador … direccion leida …`, antes de arrancar, para que llegue al log aunque el chip se reinicie) y al terminar (`DMA armado terminado: … cmd_err data_err bytes dma_hecho`). Se usan desde `dma_prueba.sh`.
 **Límite.** Un TLP mal formado (como el de 130229) lo descarta el puerto raíz antes de la IOMMU: la IOMMU protege la RAM de un DMA válido a una dirección equivocada, no evita el DPC ni el reinicio del chip.
+
+### 12.2 `probar.sh`: exigir que el grupo IOMMU traduzca (tipo DMA o DMA-FQ)
+Con `use_dma != 0`, además de `iommu_group`, se lee `iommu_group/type` y se aborta si no es `DMA` ni `DMA-FQ` (p. ej. `identity` por `iommu=pt`: hay grupo pero el dispositivo ve la RAM sin traducción). Probado en seco sustituyendo `/sys/bus/pci` por un árbol falso: DMA y DMA-FQ pasan; `identity` y tipo ausente abortan con código 1. En esta máquina el tipo real es `DMA-FQ`.

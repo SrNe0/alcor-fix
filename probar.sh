@@ -67,7 +67,17 @@ if [ -n "$USE_DMA" ] && [ "$USE_DMA" != 0 ]; then
         echo "        Sin IOMMU, un DMA con direccion equivocada escribiria en memoria del sistema." >&2
         exit 1
     fi
-    echo "IOMMU: 0000:$DEV en iommu_group $(basename "$(readlink -f "/sys/bus/pci/devices/0000:$DEV/iommu_group")")"
+    # El grupo debe TRADUCIR (DMA / DMA-FQ). Con 'identity' (iommu=pt, passthrough) hay
+    # iommu_group pero el dispositivo ve la RAM sin traduccion ni proteccion.
+    TIPO_IOMMU="$(cat "/sys/bus/pci/devices/0000:$DEV/iommu_group/type" 2>/dev/null)"
+    case "$TIPO_IOMMU" in
+        DMA|DMA-FQ) ;;
+        *)
+            echo "ABORTO: use_dma=$USE_DMA pero el grupo IOMMU de 0000:$DEV es de tipo '${TIPO_IOMMU:-desconocido}' (se exige DMA o DMA-FQ)." >&2
+            echo "        Con 'identity' el dispositivo accede a la RAM sin traduccion: quita iommu=pt / iommu.passthrough=1." >&2
+            exit 1 ;;
+    esac
+    echo "IOMMU: 0000:$DEV en iommu_group $(basename "$(readlink -f "/sys/bus/pci/devices/0000:$DEV/iommu_group")") (tipo $TIPO_IOMMU)"
 fi
 
 # 1. Nada de mmcblk montado (la tarjeta puede llevar el sistema de archivos
