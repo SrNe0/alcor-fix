@@ -60,7 +60,8 @@ echo "tarjeta: $SRC_DEV ($FSTYPE) en $MNT; libre $((LIBRE / 1048576)) MiB"
 echo "alcor: version $(cat /sys/module/alcor/version 2>/dev/null || echo ?)  use_dma=$(p use_dma) force_pio=$(p force_pio) pio_stats=$(p pio_stats)" \
      "pwr_off_ms=$(p pwr_off_ms) pwr_settle_ms=$(p pwr_settle_ms) cmd_delay_us=$(p cmd_delay_us)"
 if [ "$(p use_dma)" != 0 ] && [ "$(p use_dma)" != "?" ]; then
-    echo "DMA: dma_solo_armado=$(p dma_solo_armado) dma_ptr_strict=$(p dma_ptr_strict) dma_sin_iommu=$(p dma_sin_iommu) (lecturas por DMA; las escrituras siguen por PIO)"
+    if [ "$(p use_dma)" = 1 ]; then DMA_TXT="lecturas y escrituras por DMA"; else DMA_TXT="lecturas por DMA; las escrituras siguen por PIO"; fi
+    echo "DMA: dma_solo_armado=$(p dma_solo_armado) dma_ptr_strict=$(p dma_ptr_strict) dma_sin_iommu=$(p dma_sin_iommu) ($DMA_TXT)"
     [ "$(p dma_solo_armado)" = Y ] && echo "AVISO: dma_solo_armado=Y: solo la peticion armada hace DMA; para medir la velocidad carga sin dma_solo_armado."
 fi
 if [ ! -d "$PAR" ] || [ ! -e "$PAR/use_dma" ]; then
@@ -93,11 +94,12 @@ informe() {
 }
 
 # contadores DMA (siempre activos, no dependen de pio_stats): $1 etiqueta, $2 snapshot antes, $3 despues
+# Con use_dma != 0 se imprime siempre (tambien "0 reqs": esa fase fue por PIO).
 informe_dma() {
-    awk -v lab="$1" -v names="$NAMES" -v a="$2" -v b="$3" 'BEGIN{
+    awk -v lab="$1" -v names="$NAMES" -v a="$2" -v b="$3" -v ud="$(p use_dma)" 'BEGIN{
         n=split(names,N," "); split(a,A," "); split(b,B," ");
         for(i=1;i<=n;i++) d[N[i]]=B[i]-A[i];
-        if (d["dma_reqs"]>0 || d["dma_pages"]>0 || d["dma_fallbacks"]>0 || d["dma_ptr_mismatch"]>0 || d["dma_cnt_mismatch"]>0 || d["dma_eio"]>0)
+        if ((ud!="0" && ud!="?") || d["dma_reqs"]>0 || d["dma_pages"]>0 || d["dma_fallbacks"]>0 || d["dma_ptr_mismatch"]>0 || d["dma_cnt_mismatch"]>0 || d["dma_eio"]>0)
             printf "    [%s] DMA: %d reqs, %d paginas, fallbacks a PIO %d, puntero!=esperado %d, contador!=1 %d, EIO %d%s\n", lab, d["dma_reqs"], d["dma_pages"], d["dma_fallbacks"], d["dma_ptr_mismatch"], d["dma_cnt_mismatch"], d["dma_eio"], (d["dma_ptr_mismatch"]+d["dma_cnt_mismatch"]+d["dma_eio"]>0 ? "   <-- REVISAR" : "");
     }'
 }
