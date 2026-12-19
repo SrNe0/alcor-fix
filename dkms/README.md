@@ -1,0 +1,78 @@
+# alcor-au6625 (DKMS)
+
+Módulos `alcor_pci` y `alcor` modificados (versión interna `alcor-fix-0.1`, paquete DKMS `alcor-au6625` 0.1)
+para el lector SD Alcor AU6625 (1aea:6625). Se recompilan solos con cada kernel nuevo y sustituyen
+a los del kernel.
+
+Contenido de `alcor-au6625-0.1/`: `dkms.conf`, `Kbuild`, `Makefile` (solo para compilar a mano) y las
+fuentes `alcor.c`, `alcor_pci.c`, `alcor_pci.h`. Si cambias algo en `../src/`, ejecuta antes
+`./sincronizar.sh` (copia las fuentes al árbol DKMS) y sube la versión si ya está instalada (ver al final).
+
+## Cómo se priorizan sobre los módulos del kernel
+
+- Los módulos del kernel están en `/usr/lib/modules/<kernel>/kernel/drivers/{misc/cardreader/alcor_pci,mmc/host/alcor}.ko.zst`.
+  DKMS instala los suyos en `/usr/lib/modules/<kernel>/updates/dkms/` y **no toca ni borra** los del kernel.
+- `depmod` decide cuál usar por nombre de módulo según el orden de búsqueda de `/usr/lib/depmod.d/search.conf`
+  (verificado en este equipo): `search updates extramodules built-in`. Con dos módulos del mismo nombre
+  (`alcor`, `alcor_pci`), gana el de `updates/`; en `modules.dep` y `modules.alias` solo queda ese. `modprobe`
+  y udev (que cargan el módulo por el alias PCI al arrancar) usan por tanto los de DKMS.
+- DKMS ejecuta `depmod` solo al instalar y desinstalar; el hook de pacman (`70-dkms-install`) reconstruye
+  los módulos para el kernel nuevo tras cada actualización.
+- Si la compilación falla con un kernel nuevo (cambio de API), DKMS no instala nada para ese kernel y este
+  arranca con los módulos de serie: el fallo no deja el equipo sin lector sin avisar, simplemente vuelve al
+  comportamiento original.
+- El kernel de Arch no exige firma de módulos (`CONFIG_MODULE_SIG=y`, sin `SIG_FORCE`; ya cargas los tuyos con
+  `insmod`). Con Secure Boot en modo estricto no se cargarían.
+
+## Instalación (con sudo, la ejecutas tú)
+
+Requiere `dkms` y `linux-headers` del kernel en uso (ambos instalados).
+
+```
+sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.1
+sudo dkms build alcor-au6625/0.1
+sudo dkms install alcor-au6625/0.1
+dkms status
+```
+
+Para que se usen sin reiniciar (con la tarjeta desmontada: `umount` y sin `mmcblk*` montado):
+
+```
+sudo rmmod alcor alcor_pci      # si estaban cargados (también los de probar.sh)
+sudo modprobe alcor
+```
+
+Comprobación (debe salir `updates/dkms` y `alcor-fix-0.1`):
+
+```
+modinfo -n alcor alcor_pci
+modinfo -F version alcor alcor_pci
+cat /sys/module/alcor/version
+journalctl -k -b | grep -i 'alcor-fix: CHIP'
+```
+
+Con la configuración actual no hace falta ningún parámetro. Los parámetros (`pwr_off_ms`, `pwr_settle_ms`,
+`cmd_delay_us`, `detect_delay_ms`, `force_pio`) pueden fijarse en `/etc/modprobe.d/alcor-au6625.conf`, por
+ejemplo `options alcor pwr_off_ms=100`.
+
+## Desinstalación / vuelta atrás
+
+```
+sudo dkms remove alcor-au6625/0.1 --all      # borra los .ko de updates/dkms y ejecuta depmod
+sudo rm -rf /usr/src/alcor-au6625-0.1        # solo si dkms add dejó ahí una copia
+sudo rmmod alcor alcor_pci
+sudo modprobe alcor                          # vuelve a cargar los del kernel
+modinfo -n alcor                             # debe salir .../kernel/drivers/mmc/host/alcor.ko.zst
+```
+
+Sin DKMS, equivalente manual para el kernel en uso:
+`sudo rm /usr/lib/modules/$(uname -r)/updates/dkms/alcor*.ko* && sudo depmod -a $(uname -r)`.
+
+Si un módulo malo impide arrancar o cuelga el sistema al cargarse: en GRUB/systemd-boot añade a la línea del
+kernel `module_blacklist=alcor,alcor_pci` (el lector no hace falta para arrancar), y desinstala ya con el
+sistema levantado.
+
+## Actualizar a una versión nueva
+
+Cambia `PACKAGE_VERSION` en `dkms.conf` (y el nombre del directorio, p. ej. `alcor-au6625-0.2`), ejecuta
+`./sincronizar.sh` adaptado, y haz `dkms remove alcor-au6625/0.1 --all` antes de `add/build/install` de la nueva.

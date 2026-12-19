@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Prueba de los modulos alcor_pci/alcor modificados (alcor-fix).
+# Uso:  sudo ./probar.sh [segundos_de_espera]      (por defecto 15)
+# Parametros opcionales de los modulos (sin recompilar), por variable de entorno:
+#   sudo PARAMS_ALCOR="pwr_off_ms=100 cmd_delay_us=0" ./probar.sh 20
+#
+# VERBOSE=1 activa TODOS los dev_dbg (tambien los originales por comando y por bloque):
+#   sudo VERBOSE=1 ./probar.sh
+#
+# Hace: comprueba que no hay nada de mmcblk montado -> guarda la hora de inicio ->
+# descarga alcor y alcor_pci -> carga los de src/ con dynamic debug -> espera ->
+# extrae el log del kernel con journalctl -k --since y guarda:
+#   logs/AAAAMMDD-HHMMSS.txt            COMMAND/BAR0/LnkCtl (setpci), log filtrado
+#                                        (alcor|mmc|aer), lsblk y un resumen
+#   logs/AAAAMMDD-HHMMSS.journal.txt    log completo del kernel desde el inicio
+# NO monta ni lee ningun dispositivo de bloque.
+# Para volver a los modulos del kernel: rmmod alcor; rmmod alcor_pci; modprobe alcor
+set -u
+
+DIR="$(dirname "$(readlink -f "$0")")"
+DEV=02:00.0          # lector AU6625 (1aea:6625)
+RP=00:1b.0           # root port
+ESPERA="${1:-15}"
+PARAMS_ALCOR_PCI="${PARAMS_ALCOR_PCI:-}"
+PARAMS_ALCOR="${PARAMS_ALCOR:-}"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+LOG="$DIR/logs/$STAMP.txt"
+RAW="$DIR/logs/$STAMP.journal.txt"
+CTL=/sys/kernel/debug/dynamic_debug/control
+# Dynamic debug de alcor. Por defecto se apagan los dev_dbg originales que salen
+# por bloque o por comando ("PIO, read block size", "send CMD", "xfer ctrl",
+# "RSP0", "prepare DATA"); quedan los alcor-fix, "CMDn done", set_ios, etc.
+VERBOSE="${VERBOSE:-0}"
+FUNCS_RUIDOSAS="alcor_trf_block_pio alcor_send_cmd alcor_prepare_data alcor_cmd_irq_done"
+if [ "$VERBOSE" = 1 ]; then
+    DYN_ALCOR='dyndbg=+p'
+else
+    DYN_ALCOR='dyndbg="+p'
+    for f in $FUNCS_RUIDOSAS; do DYN_ALCOR+=";func $f -p"; done
+    DYN_ALCOR+='"'
+fi
+
+[ "$(id -u)" -eq 0 ] || { echo "Ejecuta con sudo." >&2; exit 1; }
+for f in alcor_pci.ko alcor.ko; do
+    [ -f "$DIR/src/$f" ] || { echo "Falta src/$f: ejecuta make en src/." >&2; exit 1; }
+done
+mkdir -p "$DIR/logs"
+
+# 1. Nada de mmcblk montado (la tarjeta puede llevar el sistema de archivos
+#    directamente en /dev/mmcblk0, sin particiones).
+MONTADO="$(grep -E '^/dev/mmcblk[0-9]+(p[0-9]+)? ' /proc/mounts || true)"
+if [ -n "$MONTADO" ]; then
+    echo "ABORTO: hay dispositivos mmcblk montados; desmontalos antes (umount):" >&2
+    echo "$MONTADO" >&2
+    exit 1
+fi
+
+pci() {   # setpci de un dispositivo: pci <dev> <registro...>
+    local d="$1"; shift
+    local r; r="$(setpci -s "$d" "$@" 2>&1)" || r="ERROR: $r"
+    echo "$r"
+}
+estado() {  # $1 = etiqueta
+    echo "--- $1 ---"
+    echo "$DEV COMMAND         = $(pci $DEV COMMAND)"
+    echo "$DEV BASE_ADDRESS_0  = $(pci $DEV BASE_ADDRESS_0)"
+    echo "$DEV LnkCtl          = $(pci $DEV CAP_EXP+10.w)"
+    echo "$RP  LnkCtl          = $(pci $RP CAP_EXP+10.w)"
+}
+
+# El chip ya reiniciado (BAR0 distinto del asignado por el BIOS) invalida la prueba.
+BAR0_ESPERADO=b4400004
+BAR0_ACTUAL="$(pci $DEV BASE_ADDRESS_0)"
+if [ "$BAR0_ACTUAL" != "$BAR0_ESPERADO" ]; then
+    echo "ABORTO: BASE_ADDRESS_0 de $DEV es '$BAR0_ACTUAL', se esperaba $BAR0_ESPERADO." >&2
+    echo "El chip ya esta reiniciado y la prueba no vale. Apaga del todo y arranca en frio." >&2
+    exit 1
+fi
+
+INICIO="$(date '+%Y-%m-%d %H:%M:%S')"
+
+{
+    echo "# probar.sh $(date -Is)  kernel $(uname -r)  espera ${ESPERA}s"
+    echo "# inicio (journalctl --since): $INICIO   VERBOSE=$VERBOSE"
+    echo "# modulos: $(modinfo -F version "$DIR/src/alcor_pci.ko") / $(modinfo -F version "$DIR/src/alcor.ko")"
+    estado "ANTES de descargar"
+
+    echo "--- descarga ---"
+    rmmod alcor 2>&1 || echo "(rmmod alcor: no cargado o en uso)"
+    rmmod alcor_pci 2>&1 || echo "(rmmod alcor_pci: no cargado o en uso)"
+    if lsmod | grep -qE '^(alcor|alcor_pci) '; then
+        echo "ABORTO: sigue cargado alcor/alcor_pci (en uso). No cargo los nuevos."
+        lsmod | grep -E '^(alcor|alcor_pci) '
+        exit 1
+    fi
+    estado "tras descargar"
+
+    echo "--- carga ---"
+    echo "params alcor_pci: dyndbg=+p trace=1 $PARAMS_ALCOR_PCI"
+    echo "params alcor:     $DYN_ALCOR $PARAMS_ALCOR"
+    insmod "$DIR/src/alcor_pci.ko" dyndbg=+p trace=1 $PARAMS_ALCOR_PCI 2>&1 || echo "ERROR insmod alcor_pci"
+    insmod "$DIR/src/alcor.ko" "$DYN_ALCOR" $PARAMS_ALCOR 2>&1 || echo "ERROR insmod alcor"
+    # Refuerzo (si hay debugfs) y comprobacion de que el mensaje por bloque esta apagado
+    if [ -e "$CTL" ]; then
+        if [ "$VERBOSE" != 1 ]; then
+            for f in $FUNCS_RUIDOSAS; do echo "module alcor func $f -p" > "$CTL" 2>/dev/null; done
+        fi
+        echo "dynamic debug (estado de las funciones ruidosas):"
+        for f in $FUNCS_RUIDOSAS; do echo "    $(grep -m1 " $f" "$CTL" | cut -c1-110)"; done
+    else
+        echo "(sin $CTL: no puedo comprobar el estado de dynamic debug)"
+    fi
+    echo "Esperando ${ESPERA}s (inserta la tarjeta ahora si no esta puesta)..." >&2
+    sleep "$ESPERA"
+    estado "DESPUES de cargar y esperar"
+
+    # Log del kernel desde el inicio, via journalctl (no depende del buffer circular)
+    journalctl --sync >/dev/null 2>&1 || true
+    sleep 1
+    journalctl -k --since "$INICIO" -o short-monotonic --no-pager > "$RAW" 2>&1
+
+    FILTRADO="$(mktemp)"
+    if [ "$(grep -c . "$RAW")" -gt 1 ]; then
+        grep -Ei 'alcor|mmc|aer' "$RAW" > "$FILTRADO"
+        echo
+        echo "--- journalctl -k (alcor|mmc|aer): $(wc -l < "$FILTRADO") lineas ---"
+    else
+        dmesg | grep -Ei 'alcor|mmc|aer' | tail -n 300 > "$FILTRADO"
+        echo
+        echo "--- JOURNAL VACIO: ultimas 300 lineas de dmesg (alcor|mmc|aer) ---"
+    fi
+    cat "$FILTRADO"
+
+    echo
+    echo "--- lsblk | grep mmc ---"
+    lsblk | grep mmc || echo "(ningun dispositivo mmc)"
+
+    # 4. Resumen
+    echo
+    echo "=================== RESUMEN ==================="
+    echo "error -110 (inicializacion): $(grep -c 'error -110' "$FILTRADO")"
+    echo "comandos terminados (CMDn done): $(grep -c 'CMD[0-9]* done: err=' "$FILTRADO")"
+    echo "CMDn done con err != 0 (veces, comando, error):"
+    grep -oE 'CMD[0-9]+ done: err=-?[0-9]+' "$FILTRADO" | grep -vE 'err=0$' | sort | uniq -c | sort -rn \
+        | sed 's/^/    /' | grep . || echo "    (ninguno)"
+    echo "tarjeta detectada por el nucleo:"
+    grep -E 'new .*card at address|card .* removed' "$FILTRADO" | sed 's/^/    /' | grep . || echo "    (ningun 'new ... card')"
+    echo "reinicio del chip detectado: $(grep -c 'REINICIO DEL CHIP' "$FILTRADO")"
+    echo "mmcblk0 segun lsblk: $(lsblk -dno NAME,SIZE /dev/mmcblk0 2>/dev/null || echo 'no existe')"
+    rm -f "$FILTRADO"
+} 2>&1 | tee "$LOG"
+
+echo "Log guardado en $LOG (journal completo: $RAW)" >&2

@@ -1,0 +1,88 @@
+# CAMBIOS (fase 2, versión `alcor-fix-0.1`)
+
+Fuentes originales intactas en `linux-7.3.9/`. Los modificados están en `src/`
+(`make` en `src/`; salen `alcor_pci.ko` y `alcor.ko`, `modinfo -F version` → `alcor-fix-0.1`;
+al cargar, el dmesg dice «alcor-fix: ... probe (modulos modificados)»).
+Los includes pasan de `<linux/alcor_pci.h>` a `"alcor_pci.h"` para usar el header local.
+Todos los registros y valores salen de NOTAS.md; los números son las secciones de ese archivo.
+
+## Diagnóstico del reinicio (sin sección de NOTAS: es nuevo)
+- `alcor_trace()` (alcor_pci.c): lee BAR0 y COMMAND con `pci_read_config` y los imprime en cada paso de
+  probe, chip_init, hw_init, set_ios, cada comando (`request: CMDn`) y cada paso de `power_on`.
+- Tras **cada escritura MMIO** (`alcor_write8/16/32/32be`) se lee BAR0 y se compara con el inicial.
+  Si cambia: mensaje `*** REINICIO DEL CHIP` con las últimas 4 escrituras (registro, ancho, valor, hace cuántos µs).
+  Se avisa una sola vez. El criterio es **BAR0**, no el bit Mem (que se lee siempre 0).
+- Estado compartido en `struct alcor_dbg` (puntero en `priv`), porque `mfd_add_devices` copia `priv` al hijo.
+- Parámetro `trace=0` en alcor_pci lo desactiva.
+
+## alcor_pci.c
+| Cambio | NOTAS |
+|---|---|
+| ASPM: `alcor_aspm_off()`. Llama a `pci_disable_link_state`, relee LnkCtl y, si quedan bits 1:0, los borra a mano (primero dispositivo, luego root port). Se ejecuta **al inicio del probe** (antes de tocar MMIO), en resume y antes del encendido de la tarjeta. Antes se llamaba al final del probe. Log de LnkCtl antes y después. | 3.1, 7.A.1 |
+| Identificación: 0x7f=0 → REV, 0x7f=1 → CHIP; log de REV, CHIP, 0x77, 0xeb, 0xf3. CHIP=0x25 y REV=0x28 → variante A; CHIP=0x25 y otro REV → B (se anota B2 si REV≠0xA8). Otro CHIP → sin ajustes de 6625. Parámetro `force_variant` (1=A, 2=B) solo para pruebas. | 1, 7.A.3 |
+| `alcor_chip_init()` (probe y resume, antes de DETECT_EN): PLL 0x1a5=0x03 y 0x1a8=0x2de4. **A**: 0x5a bit7=0, bit6=1; 0x52 \|= 0x04. **B**: 0xf1 calculado desde 0xeb; 0x52 = 0x04. 0x74 = 0x30. | 2.3, 2.1, 2.10, 7.A.4, 7.B.11-12 |
+
+## alcor.c
+| Cambio | NOTAS |
+|---|---|
+| Encendido de la familia 6625 (`alcor_power_on_6625`): apagado previo (0x7a, 0x70, 0x85) + 10 ms; 0x75=1; 0x85=0; 0x86 = 0x10 (A) / 0x00 (B) en vez de 0x20; 0x82=0; 0x86 &= 0x3f; reloj de identificación; 0x70 \|= 1; 20 ms; 0x7a \|= 1; 0x83=0x80; 20 ms; 0x69=0x7d. Se quitan la doble programación del reloj y los 100 ms. | 2.6, 7.B.9 |
+| Reloj (`alcor_set_clock_6625`): tabla por MHz (identificación 0x72=0xC701), 0x88, bit X2 con ≥60 MHz, pad drive por banda (0x01/0x00/0x00, 0x22/0x02/0x00, 0x43/0x04/0x00), PLL 0x1a6/0x1aa en cada cambio (0x5e35 o 0x6e98 con ≥208 MHz; 0x1aa=0x40). Orden elegido: pads → PLL → 0x72 → 0x88 (el orden de 0x88 es hipótesis). Reloj 0 sigue escribiendo 0x72=0. | 2.2, 2.3, 2.4, 7.B.10-11 |
+| `hw_init`: 0x74=0x30 y pads 0x01/0x00/0x00 (en vez de 0 y 0x44/0x44/0x00); DETECT_STATUS 0x00 y luego 0x80. | 2.10, 7.A.5, 7.B.12 |
+| `MMC_CAP2_NO_MMC`. | 7.B.8 |
+| Sin UHS: **se quitan todos los caps UHS, incluidos SDR12 y SDR25**, no solo SDR50/SDR104/DDR50. Motivo: `mmc_host_can_uhs()` es cierto con cualquiera de ellos, y el núcleo pediría S18R en ACMD41 y negociaría 1,8 V. Es una desviación de lo que pediste; se revierte en una línea. | 7.B.13 |
+| PIO forzado (`force_pio=1` por defecto; `pre_req` no mapea DMA). | 7.C.18 |
+
+Todo lo anterior solo se aplica si `variant != NONE`; con otro CHIP el comportamiento es el original.
+
+## No incluido todavía
+Orden de armado de datos (7.C.15), CMD_XFER_CTRL 0x10 solo en CMD12 (7.C.16), polaridad de WP en A (7.C.17),
+CLK_DELAY por frecuencia (7.C.19), espera de 20 µs tras cada comando (2.6 punto 13), CMD11/`card_busy`,
+MSI (7.A.6), AER (7.A.7), L1SS/LTR/RTD3, 0x0c=0x10, MMC según 0xf3.
+
+## Mejoras (0.1, segunda tanda)
+- probar.sh: aborta si BASE_ADDRESS_0 de 02:00.0 ≠ b4400004 antes de cargar; añade `lsblk | grep mmc` al final del log.
+- alcor_pci probe: si BAR0 ≠ `pci_resource_start(pdev,0)` lo reescribe (BAR0 y BAR1 si es 64 bits) y lo registra; el BAR0 restaurado pasa a ser la referencia de la detección de reinicio. Si CHIP lee 0xff, el probe falla con -ENODEV.
+- alcor_irq: INT_STATUS = 0xffffffff se trata como «dispositivo desaparecido»: IRQ_NONE y un solo mensaje (`gone_logged` en `alcor_dbg`).
+
+## Tercera tanda (0.1)
+**Logs → dev_dbg.** Todos los logs de depuración (trazas BAR0/COMMAND, pasos del encendido, ASPM, set_ios, request, etc.) son `dev_dbg`: se ven con dynamic debug. Queda un solo `dev_info`, en el probe de alcor_pci: `CHIP=0x25 REV=0xb8 variante B (B2)`. Siguen como `dev_err/dev_warn` los avisos de error reales (reinicio detectado, BAR0 restaurado, CHIP 0xff, INT_STATUS 0xffffffff). El parámetro `trace` de alcor_pci pasa a 0 por defecto (el detector de reinicio hace una lectura de configuración por escritura MMIO); `probar.sh` carga con `dyndbg=+p trace=1`.
+
+**ASPM (3.1).** `alcor_aspm_off()` borra primero LnkCtl[1:0] directamente (dispositivo y luego root port) y solo si queda algún bit llama a `pci_disable_link_state`, una sola vez por dispositivo. Ya no sale «can't disable ASPM».
+
+**Inicialización a 400/300/200 kHz (2.3, 2.4, 2.6 p.13).**
+- Comparación con 2.6: apagado previo 10 ms, POWER→20 ms→OUTPUT→0x83=0x80→20 ms, 0x69=0x7d y CLK_DELAY B = 0x00 ya coincidían (confirmado en el log: 8a→8b = 21 ms, 8c→9 = 21 ms).
+- Diferencia real encontrada: el núcleo llama a `set_ios()` entre comandos (20 veces en el log; p. ej. justo tras CMD0) y `alcor_set_clock_6625` reescribía cada vez pads, PLL (0x1a6/0x1aa) y 0x72 con el mismo reloj. Windows lo hace solo en un cambio de reloj. Ahora se guarda el último 0x72 (`last_sel`) y no se reprograma si no cambia; se fuerza en el encendido y en `hw_init`.
+- Añadidos los 20 µs antes de cada comando a reloj de identificación (`cmd_delay_us`, def. 20). Es la única espera de 2.6 que faltaba, pero el hueco real entre comandos ya es ~0,8 ms, así que por sí sola no debería cambiar nada.
+- Parámetros para probar sin recompilar (alcor): `pwr_off_ms` (def. 10), `pwr_settle_ms` (def. 0), `cmd_delay_us`.
+- Diagnóstico: cada comando registra al terminar `CMDn done: err=… resp0=…`.
+
+## Cuarta tanda: probar.sh (sin cambios en el driver)
+- Aborta si hay algún `/dev/mmcblk*` (con o sin particiones) en `/proc/mounts`.
+- Captura el kernel con `dmesg --follow-new` en segundo plano desde antes de descargar los módulos, a `logs/<fecha>.dmesg-raw.txt`; espera a ver la marca antes de seguir. Se detiene al final (y en cualquier salida por `exit`, con `trap`).
+- El dmesg filtrado (alcor|mmc|aer) sale de esa captura; si está vacía, las últimas 300 líneas del `dmesg` filtrado.
+- Resumen final: nº de «error -110», nº de `CMDn done`, los que tienen err≠0 (con recuento), líneas «new … card»/«removed», avisos de reinicio y tamaño de mmcblk0 según lsblk.
+- `alcor.ko` se carga con `dyndbg="+p;func alcor_trf_block_pio -p"`: todo activo salvo el mensaje «PIO, … block size» (uno por bloque). Además se escribe `module alcor func alcor_trf_block_pio -p` en `/sys/kernel/debug/dynamic_debug/control` y se imprime su estado en el log. Siguen activos, una vez por comando, «send CMD», «xfer ctrl», «RSP0», «prepare DATA», `request:` y `CMDn done`.
+
+## Quinta tanda
+**Tiempos de encendido por defecto (2.6 p.1, p.8–9; medido).** `pwr_off_ms` pasa de 10 a **100** y `pwr_settle_ms` de 0 a **50** (siguen siendo parámetros de alcor.ko). Prueba en el hardware con `pwr_off_ms=100 pwr_settle_ms=50`: la tarjeta se inicializa al primer intento, sin ningún `error -110`, en 3 de 3 pruebas (comprobado con journalctl). Sin ellos fallaba el primer intento: ACMD41 devolvía busy (0x00ff8000) dos veces y luego CMD55 daba -110 cuatro veces, como si la tarjeta perdiera alimentación durante su inicialización interna. NOTAS.md dice 10 ms de apagado previo (valor de Windows); el núcleo Linux apaga la tarjeta solo ~1 ms antes de llamar a `set_ios`, y estos valores mayores compensan, sin que sepamos aún cuál de los dos pesa más. Pendiente: probar cada uno por separado.
+
+**probar.sh**
+- Log del kernel con `journalctl -k --since "<inicio>" -o short-monotonic` (se guarda la hora de inicio antes de descargar los módulos); el resumen sale de ahí. Se elimina la captura con `dmesg --follow-new` y la marca. El journal completo queda en `logs/<fecha>.journal.txt`; si está vacío, se usan las últimas 300 líneas de dmesg.
+- Por defecto se apagan por dynamic debug los dev_dbg originales «PIO, … block size», «send CMD»/«xfer ctrl» (`alcor_send_cmd`), «prepare DATA» (`alcor_prepare_data`) y «RSP0/RSP1,2,3» (`alcor_cmd_irq_done`). `VERBOSE=1` los activa todos. El log muestra el estado de esas funciones en el control de dynamic debug.
+- La comprobación de `/dev/mmcblk*` montado ya existía (se ejecuta antes de tocar nada); se verificó el patrón contra `/proc/mounts` de ejemplo (mmcblk0 y mmcblk0p1).
+
+## Sexta tanda: debounce de la detección de tarjeta (sin sección de NOTAS)
+**Síntoma** (`logs/20261219-120752.journal.txt`): justo tras `mmc0: new high speed SDHC card`, a los ~20 ms, llega `card removed` (CMD18 y seis CMD13 con err=-123), unos 13 ms después `card inserted`, y reinicialización completa. Antes ya salían tres `card inserted` seguidos. Es rebote del pin de detección mientras la tarjeta termina de asentarse. Los seis CMD13 fallaban porque `alcor_get_cd()` leía el pin en crudo (ausente) durante el rebote, y el IRQ cancelaba la petición en curso.
+
+**Cambio** (alcor.c, parámetro `detect_delay_ms`, def. 200, 0644):
+- `alcor_cd_irq()` ya no cancela nada ni avisa al núcleo: reinicia con `mod_delayed_work` una ventana de `detect_delay_ms` (cada flanco la reinicia, así solo cuenta el estado final).
+- `alcor_cd_work()`, al vencer la ventana, lee DETECT_STATUS. Si coincide con el estado ya confirmado, el cambio se revirtió y se ignora (`deteccion: cambio revertido, ignorado`). Si no, lo confirma, cancela la petición en curso solo si la tarjeta ya no está (-ENOMEDIUM, como antes) y llama a `mmc_detect_change(mmc, 0)`.
+- `alcor_get_cd()` devuelve el estado confirmado (`cd_state`), no el pin en crudo; así los comandos durante un rebote no fallan por -ENOMEDIUM.
+- `hw_init` fija `cd_state` y programa una comprobación tras la ventana (también en resume). Los trabajos se cancelan en remove y suspend.
+
+**Limitaciones.** Una extracción real tarda ahora hasta `detect_delay_ms` en notificarse, y una transferencia en curso con la tarjeta ya fuera acaba por error del propio chip (timeout), no por -ENOMEDIUM inmediato. Con `detect_delay_ms=0` se acerca al comportamiento anterior (la comprobación va por el workqueue, no en el hilo de la IRQ).
+
+## Séptima tanda
+**Workqueue obsoleta.** `queue_delayed_work(system_dfl_wq, …)` / `mod_delayed_work(system_dfl_wq, …)` en lugar de `schedule_delayed_work` y `system_wq` para `cd_work` (debounce) y también para `timeout_work` (original, usaba `schedule_delayed_work` y habría dado el mismo aviso). `system_dfl_wq` existe en las cabeceras 7.3.9 (`workqueue.h`). Compila sin avisos.
+
+**DKMS (`dkms/`).** Paquete `alcor-au6625`, versión 0.1: `dkms/alcor-au6625-0.1/{dkms.conf,Kbuild,Makefile,alcor.c,alcor_pci.c,alcor_pci.h}`, `dkms/sincronizar.sh` (copia `src/` al árbol DKMS) y `dkms/README.md` con instalación, comprobación, prioridad de módulos (`depmod`: `updates` antes que `kernel`) y desinstalación. Instala en `updates/dkms`, `AUTOINSTALL=yes`. Se comprobó la compilación como lo hará DKMS (`make -C <build> M=<copia> modules`, en una copia del scratchpad). No se ha ejecutado `dkms`.
