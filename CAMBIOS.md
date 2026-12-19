@@ -422,3 +422,15 @@ Reposo `0x84=0x80ff` (mapeo correcto: descarta C); tras CMD11 `0x00f0` (correcto
 
 ### 24.3 Diferencias que quedan sin tocar
 Orden 0x72/0x88 (Linux escribe 0x72 y luego 0x88; Windows al revés; mismo valor en 400 kHz y 100 MHz) y 0x83=0x80 antes de cada comando sin datos (Linux no). `uhs_aux18v` sin probar, a petición.
+
+## Vigesimoquinta tanda (rama `uhs`): volcado de Windows en SDR104, 0xF1 y diff automático
+
+### 25.1 Dato nuevo (volcado de BAR0 con el driver de Windows, tarjeta en SDR104, 85/76 MB/s)
+Guardado en `docs/windows-mmio-sdr104-20261219.txt`. Confirma 0x72=0x01B3, 0x88=0x01, pads 43/04/00, 0x86=0xCB. En Windows `0x84/0x85 = FF 81` (líneas en alto, 0x85 bit 0 = 1,8 V), `0x83 = 0x00` en reposo, `0x52 = 0x10`, **`0xF1 = 0x07` (Linux 0x05)**, `0xF8 = 0xEC`.
+
+### 25.2 Análisis de 0xF0/0xF1/0xF8 (NOTAS 8.10)
+Una única escritura a 0xF1 en todo el driver, en la rutina de ajuste inicial de 0xF1, en el arranque y la reanudación (antes de tocar la tarjeta; nunca más). El bit 1 sale de las claves RTD3 `NewDevUseNewPolling`/`OldPolling` (def. OldPolling=1), las mismas que deciden 0xF8=0xEC al entrar en D3: **PROBABLE** que sea la política de RTD3 y no una opción de UHS; que haga falta para UHS es HIPÓTESIS. 0xF0 no se escribe nunca.
+
+### 25.3 Cambios (`dkms/` sin tocar; por defecto nada cambia)
+- **`uhs_f1`** (uint, 0444, def. 0; ej. `0x02`): máscara OR para 0xF1 (solo variante B, nunca otros registros), aplicada en `hw_init` (arranque/reanudación = el punto de Windows). Se restaura el valor original al descargar y cuando `uhs_tries` agota los intentos de 1,8 V; se vuelve a aplicar al quitar la tarjeta. Aviso: Windows nunca lo restaura (el cambio es estático); la restauración la pidió el usuario.
+- **`uhs_diag`**: tras el intento de cambio (o el primer fallo) vuelca 0x10-0xFF con el formato del volcado de Windows y un **diff automático** (`UHS diff 0xNN: linux=… windows=… (xor …)`). **0x00-0x0F no se leen** (punteros/estado de DMA y el FIFO de datos en 0x08). **Nunca se escribe 0x0C**. Comprobado en seco con un programa de prueba que contiene la misma función: formato idéntico, 4 diferencias detectadas en un caso simulado. Diferencias esperables aun sin fallo: 0x52 (Linux 0x04, Windows 0x10), 0xF1, y todo lo que dependa del estado de la tarjeta.
