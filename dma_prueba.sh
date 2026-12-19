@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# dma_prueba.sh: prueba controlada de UN DMA de lectura (necesita sudo).
+# dma_prueba.sh: prueba controlada de UN DMA de lectura de 1 a N paginas (necesita sudo).
 #
-# Uso:   sudo ./dma_prueba.sh [N]          (N = bloque de 4096 B a leer; def. 2048; tambien SKIP=N)
+# Uso:   sudo ./dma_prueba.sh [TAMANO [N]]
+#          TAMANO = bytes a leer, multiplo de 4096 y <= 122880 (def. 4096; tambien SIZE=...), p. ej. 4096, 8192, 65536
+#          N      = posicion inicial en unidades de 4096 B (def. 2048 = sector 16384; tambien SKIP=N)
+#        Si dma_max_pages < TAMANO/4096 el script lo sube durante la prueba y lo restaura al salir.
 #
 # Antes: sudo PARAMS_ALCOR="use_dma=2 dma_verify_addr=0 pio_stats=1" ./probar.sh 20
 #        (la IOMMU debe estar activa; probar.sh ya lo exige para use_dma != 0)
@@ -9,8 +12,8 @@
 # Que hace (NO escribe nada en la tarjeta: solo 'dd if=/dev/mmcblk0', nunca 'of=' a ella):
 #   1. Comprueba que los modulos cargados son los de src/, use_dma=2, dma_verify_addr=0,
 #      dma_arm=0 y que el grupo IOMMU de 02:00.0 es DMA o DMA-FQ. Si no, NO EJECUTADO.
-#   2. Lee el bloque N por PIO (dd iflag=direct bs=4096 count=1) dos veces y guarda el sha256
-#      (si difieren, o si el bloque es todo ceros, NO EJECUTADO: la prueba no valdria).
+#   2. Lee TAMANO bytes desde la posicion N por PIO (dd iflag=direct) dos veces y guarda el sha256
+#      de cada pagina de 4 KiB (si difieren, o si alguna pagina es todo ceros, NO EJECUTADO).
 #   3. Arma dma_arm=1, repite la lectura (esta vez por DMA) y compara el sha256.
 #   4. Muestra stat_dma_armed_done y las lineas nuevas de journalctl -k con DMAR, AER, DPC,
 #      fallos de pagina de la IOMMU o "alcor-fix".
@@ -32,7 +35,8 @@ SYSMOD="${SYSMOD:-/sys/module}"
 SYSPCI="${SYSPCI:-/sys/bus/pci/devices}"
 DEV="${DEV:-/dev/mmcblk0}"
 P="$SYSMOD/alcor/parameters"
-N="${1:-${SKIP:-2048}}"
+SIZE="${1:-${SIZE:-4096}}"
+N="${2:-${SKIP:-2048}}"
 
 # ---------------------------------------------------------------- funciones de analisis
 # (aparte para poder probarlas en seco: DMA_PRUEBA_LIB=1 source ./dma_prueba.sh)
@@ -142,13 +146,16 @@ CODIGO=2
 fin() { RES="$1"; CODIGO="$2"; }
 
 principal() {
-    [ "$(id -u)" -eq 0 ] && trap 'echo 0 > "$P/dma_arm" 2>/dev/null' EXIT
+    MP_RESTAURAR=""
+    [ "$(id -u)" -eq 0 ] && trap 'echo 0 > "$P/dma_arm" 2>/dev/null; [ -n "$MP_RESTAURAR" ] && echo "$MP_RESTAURAR" > "$P/dma_max_pages" 2>/dev/null' EXIT
 
-    echo "# dma_prueba.sh $(date -Is)  kernel $(uname -r)  bloque N=$N (4096 B, sector $(( N * 8 )))"
+    echo "# dma_prueba.sh $(date -Is)  kernel $(uname -r)  tamano=$SIZE B ($(( SIZE / 4096 )) paginas) desde N=$N (sector $(( N * 8 )))"
 
     # ---- 1. comprobaciones previas
     [ "$(id -u)" -eq 0 ] || { echo "NO EJECUTADO: ejecuta con sudo (hace falta escribir dma_arm y leer $DEV)."; return; }
     case "$N" in ''|*[!0-9]*) echo "NO EJECUTADO: N debe ser un entero (recibido '$N')."; return;; esac
+    case "$SIZE" in ''|*[!0-9]*) echo "NO EJECUTADO: TAMANO debe ser un entero (recibido '$SIZE')."; return;; esac
+    { [ "$SIZE" -ge 4096 ] && [ $(( SIZE % 4096 )) -eq 0 ] && [ "$SIZE" -le 122880 ]; } || { echo "NO EJECUTADO: TAMANO debe ser multiplo de 4096 entre 4096 y 122880 (max_req_size de una peticion; recibido $SIZE)."; return; }
     [ -d "$SYSMOD/alcor" ] && [ -d "$SYSMOD/alcor_pci" ] || { echo "NO EJECUTADO: alcor/alcor_pci no estan cargados (usa probar.sh antes)."; return; }
     local m ko sv_ko sv_cargado
     for m in alcor_pci alcor; do
@@ -168,6 +175,16 @@ principal() {
     [ "$ud" = 2 ]  || { echo "NO EJECUTADO: hace falta use_dma=2 (es $ud)."; return; }
     [ "$va" = N ]  || { echo "NO EJECUTADO: hace falta dma_verify_addr=0 (es $va)."; return; }
     [ "$ar" = 0 ]  || { echo "NO EJECUTADO: dma_arm ya vale $ar (armado previo sin consumir); reinicia el modulo."; return; }
+    local paginas mp mp_orig
+    paginas=$(( SIZE / 4096 ))
+    [ -e "$P/dma_max_pages" ] || { echo "NO EJECUTADO: este alcor no tiene dma_max_pages (modulo antiguo)."; return; }
+    mp_orig="$(cat $P/dma_max_pages)"
+    if [ "$mp_orig" -lt "$paginas" ]; then
+        echo "dma_max_pages=$mp_orig < $paginas: lo subo a $paginas durante la prueba (se restaura al salir)"
+        MP_RESTAURAR="$mp_orig"
+        echo "$paginas" > "$P/dma_max_pages"
+    fi
+    echo "dma_max_pages=$(cat $P/dma_max_pages)"
     local ig tipo
     ig="$SYSPCI/$PCI/iommu_group"
     [ -e "$ig" ] || { echo "NO EJECUTADO: $PCI no tiene iommu_group (IOMMU desactivada)."; return; }
@@ -185,24 +202,33 @@ principal() {
     local cur
     cur="$(journalctl -k -n 0 --show-cursor --no-pager 2>/dev/null | sed -n 's/^-- cursor: //p')"
 
-    # ---- 2. lectura por PIO (dos veces) y hash
+    # ---- 2. lectura por PIO (dos veces) y hash por pagina
     local cero h1 h1b h2 rc
     cero="$(head -c 4096 /dev/zero | sha256sum | cut -d' ' -f1)"
-    # solo LEE: dd if=$DEV hacia una tuberia; con pipefail, $? del $(...) es el fallo de dd/timeout
-    lee() { set -o pipefail; timeout 60 dd if="$DEV" bs=4096 skip="$N" count=1 iflag=direct status=none | sha256sum | cut -d' ' -f1; }
+    # solo LEE: dd if=$DEV hacia una tuberia; un sha256 por pagina de 4 KiB (split --filter).
+    # Con pipefail, $? del $(...) es el fallo de dd/timeout.
+    lee() {
+        set -o pipefail
+        timeout 60 dd if="$DEV" bs="$SIZE" count=1 skip="$(( N * 4096 ))" iflag=direct,skip_bytes status=none \
+            | split -b 4096 --filter='sha256sum | cut -c1-64' -
+    }
     h1="$(lee)"; rc=$?
     [ "$rc" = 0 ] || { echo "NO EJECUTADO: la lectura PIO de referencia fallo (rc=$rc)."; return; }
     h1b="$(lee)"
-    echo "PIO  sha256 (1): $h1"
-    echo "PIO  sha256 (2): $h1b"
+    echo "PIO  sha256 por pagina (1): $(head -c 16 <<<"$h1")... ($(wc -l <<<"$h1") paginas)"
+    echo "PIO  sha256 global     (1): $(sha256sum <<<"$h1" | cut -c1-64)"
+    echo "PIO  sha256 global     (2): $(sha256sum <<<"$h1b" | cut -c1-64)"
     [ "$h1" = "$h1b" ] || { echo "NO EJECUTADO: la lectura PIO no es estable (¿sistema de archivos escribiendo?); sin referencia fiable."; return; }
-    [ "$h1" != "$cero" ] || { echo "NO EJECUTADO: el bloque $N es todo ceros: un DMA que no escribiese nada pasaria por bueno. Usa otro N (./dma_prueba.sh 4096)."; return; }
+    if grep -qx "$cero" <<<"$h1"; then
+        echo "NO EJECUTADO: hay paginas de ceros en el bloque ($(grep -cx "$cero" <<<"$h1")): un DMA que no escribiese esa pagina pasaria por bueno. Usa otra posicion (./dma_prueba.sh $SIZE 4096)."
+        return
+    fi
 
     # ---- 3. armado y lectura por DMA
     local antes despues
     antes="$(cat $P/stat_dma_armed_done)"
     echo 1 > "$P/dma_arm"
-    echo "dma_arm=1; leyendo el mismo bloque ..."
+    echo "dma_arm=1; leyendo el mismo bloque por DMA ($paginas paginas) ..."
     h2="$(lee)"; rc=$?
     local ar2
     ar2="$(cat $P/dma_arm 2>/dev/null)"
@@ -211,7 +237,7 @@ principal() {
     bar0_f="$(setpci -s $BDF BASE_ADDRESS_0 2>/dev/null)"
     journalctl --sync >/dev/null 2>&1 || true
     sleep 1
-    echo "DMA  sha256    : $h2   (dd rc=$rc)"
+    echo "DMA  sha256 global     : $(sha256sum <<<"$h2" | cut -c1-64)   (dd rc=$rc)"
 
     # ---- 4. journal
     local jl
@@ -239,7 +265,9 @@ principal() {
     if [ "$n_t" -gt 0 ]; then
         printf 'Tiempos CMD18 (request -> done) del sector %d:' $(( N * 8 ))
         for (( i = 0; i < n_t; i++ )); do
-            if [ "$i" -eq $(( n_t - 1 )) ] && [ "$n_t" -ge 3 ]; then printf ' %s ms (armada/DMA)' "${tms[$i]}"; else printf ' %s ms (PIO)' "${tms[$i]}"; fi
+            local mbs
+            mbs="$(awk -v b="$SIZE" -v ms="${tms[$i]}" 'BEGIN { if (ms > 0) printf "%.1f", b / (ms / 1000) / 1e6; else print "?" }')"
+            if [ "$i" -eq $(( n_t - 1 )) ] && [ "$n_t" -ge 3 ]; then printf ' %s ms = %s MB/s (armada/DMA)' "${tms[$i]}" "$mbs"; else printf ' %s ms = %s MB/s (PIO)' "${tms[$i]}" "$mbs"; fi
         done
         echo
         echo
@@ -275,7 +303,7 @@ principal() {
         echo "el DMA armado no termino (no consta 'DMA armado terminado' en el journal)."
         fin "DMA FALLO" 1; return
     fi
-    if ! grep -q 'cmd_err=0 data_err=0 bytes=4096' <<<"$fin_l"; then
+    if ! grep -q "cmd_err=0 data_err=0 bytes=$SIZE " <<<"$fin_l"; then
         echo "el DMA armado termino con error: $fin_l"
         fin "DMA FALLO" 1; return
     fi
@@ -283,7 +311,14 @@ principal() {
         echo "BAR0 cambio ($bar0 -> $bar0_f): el chip se reinicio."
         fin "DMA FALLO" 1; return
     fi
-    local irqbuf
+    local irqbuf irqdma pg_fin fallo_dma
+    pg_fin="$(sed -n 's/.*paginas=\([0-9]*\) rearmadas.*/\1/p' <<<"$fin_l" | head -n1)"
+    fallo_dma="$(sed -n 's/.*dma_fallo=\([0-9]*\).*/\1/p' <<<"$fin_l" | head -n1)"
+    irqdma="$(sed -n 's/.*irq_dma_end=\([0-9]*\).*/\1/p' <<<"$fin_l" | head -n1)"
+    if [ "$fallo_dma" = 1 ]; then
+        echo "el DMA fallo al re-armar una pagina (dma_fallo=1; -EIO inmediato): $fin_l"
+        fin "DMA FALLO" 1; return
+    fi
     grep -q 'dma_hecho=1' <<<"$fin_l" || echo "aviso: el dev_info dice dma_hecho=0 (inconsistente con un DMA)."
     irqbuf="$(sed -n 's/.*irq_buf_pio=\([0-9]*\).*/\1/p' <<<"$fin_l" | head -n1)"
     if [ "$h2" = "$h1" ]; then
@@ -295,14 +330,19 @@ principal() {
             echo "el contenido coincide pero hubo $irqbuf IRQ de buffer PIO: los datos llegaron por PIO, no se prueba el DMA."
             fin "DMA FALLO" 1; return
         fi
-        echo "el contenido leido por DMA es identico al leido por PIO (sha256 $h2), sin IRQ de buffer PIO, sin DMAR/AER/DPC."
+        echo "el contenido leido por DMA ($paginas paginas) es identico al leido por PIO, sin IRQ de buffer PIO, sin DMAR/AER/DPC."
+        [ "$pg_fin" = "$paginas" ] || echo "aviso: el modulo informa paginas=${pg_fin:-?}, se esperaban $paginas."
+        [ "$irqdma" = "$paginas" ] || echo "aviso: irq_dma_end=${irqdma:-?}, se esperaban $paginas (una por pagina)."
         [ "$despues" != "$antes" ] || echo "aviso: stat_dma_armed_done no subio ($antes -> $despues)."
         fin "DMA OK" 0
-    elif [ "$h2" = "$cero" ]; then
-        echo "el DMA termino sin error pero NO escribio datos (buffer a cero)."
-        fin "DMA FALLO" 1
     else
-        echo "el DMA termino sin error pero el contenido DIFIERE del de PIO."
+        local dif
+        dif="$(paste -d' ' <(printf '%s\n' "$h1") <(printf '%s\n' "$h2") | awk '$1 != $2 { printf " %d", NR - 1 }')"
+        if [ -z "$(grep -vx "$cero" <<<"$h2")" ]; then
+            echo "el DMA termino sin error pero NO escribio datos (todas las paginas a cero)."
+        else
+            echo "el DMA termino sin error pero el contenido DIFIERE del de PIO; paginas distintas (desde 0):$dif"
+        fi
         fin "DMA FALLO" 1
     fi
 }
