@@ -181,10 +181,11 @@ MODULE_PARM_DESC(uhs_tries, "alcor-fix: UHS: fallos del cambio a 1,8 V tras los 
  *             Windows nunca pone 0x72 a 0: "parar SDCLK" es solo 0x83=0 y, al reanudar,
  *             el reloj de identificacion se reescribe a continuacion. El nucleo en cambio
  *             deja 0x72=0 y no lo reprograma hasta ~10 ms despues.
+ *  bit 1 (2): pads Sdr100 (0x43/0x04/0x00) ANTES de enviar CMD11, no durante el cambio.
  */
 static unsigned int uhs_win;
 module_param(uhs_win, uint, 0644);
-MODULE_PARM_DESC(uhs_win, "alcor-fix: UHS: imitar a Windows: bit0=reloj de identificacion justo tras 0x83=0x80 (def. 0)");
+MODULE_PARM_DESC(uhs_win, "alcor-fix: UHS: imitar a Windows: bit0=reloj de identificacion justo tras 0x83=0x80, bit1=pads Sdr100 antes de CMD11 (def. 0)");
 
 static bool force_pio = true;
 module_param(force_pio, bool, 0444);
@@ -701,6 +702,13 @@ static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 		host->req_t0 = ktime_get_ns();
 	if (cmd->opcode == SD_SWITCH_VOLTAGE) {
 		alcor_uhs_dump(host, "reposo antes de CMD11");
+		if (uhs_win & 2) {
+			/* NOTAS 8.1 paso 3 / 8.9: Windows pone los pads Sdr100 ANTES de CMD11 */
+			alcor_write8(priv, 0x43, AU6601_PAD_DRIVE0);
+			alcor_write8(priv, 0x04, AU6601_PAD_DRIVE1);
+			alcor_write8(priv, 0x00, AU6601_PAD_DRIVE2);
+			host->last_sel = 0;
+		}
 		if (uhs_diag)
 			alcor_mmio_rec_start();	/* se vuelca en card_busy(), tras la comprobacion final */
 		host->vchk = ALCOR_VCHK_LOW;	/* NOTAS 8.1 paso 3: lo comprobara card_busy() */
