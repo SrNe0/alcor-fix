@@ -1,0 +1,32 @@
+# Referencia: BAR0 MMIO 0x00-0xFF del AU6625 con el driver oficial de Windows (AmPeStorU.sys)
+#
+# Fecha de captura:  2026-12-19 (dato aportado por el usuario)
+# Herramienta:       RW-Everything, SOLO LECTURA (memoria BAR0 de 02:00.0, 1aea:6625)
+# Equipo:            HP (portatil), el mismo en el que se prueba Linux
+# Tarjeta:           Samsung EVO Select U3 (SDXC UHS-I)
+# Estado:            tarjeta montada en UHS, en reposo (sin E/S en curso), SDR104 funcionando
+#                    en Windows a 85/76 MB/s (lectura/escritura)
+# Confirma (NOTAS 8.3): 0x72=0x01B3, 0x88=0x01, pads 0x7B/7C/7D = 43/04/00, 0x86=0xCB.
+# Otras lecturas: 0x84/0x85 = FF 81 (lineas en alto; 0x85 bit 7 = CMD alto, bit 0 = 1,8 V),
+#                 0x82=0x20 (4 bits), 0x83=0x00 en reposo, 0x74=0x30, 0x77=0x71, 0x7f=0x25,
+#                 0x52=0x10, 0xF0=0x01, 0xF1=0x07, 0xF8=0xEC, 0xEB=0x00.
+# 0x00-0x0F son punteros/estado de DMA y el buffer (0x08 es el FIFO de datos): no compararlos
+# ni leerlos desde Linux. NUNCA escribir 0x0C=0x10.
+#
+# Formato: offset, 16 bytes en hexadecimal (el que usa 'uhs_diag' del modulo alcor).
+00: 00 00 00 00 00 00 00 00 00 00 00 00 10 00 00 00
+10: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+20: 00 00 00 53 00 00 00 00 00 00 00 00 00 00 00 00
+30: 00 00 09 00 BF 00 00 00 00 00 00 00 00 00 00 00
+40: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+50: 20 03 10 00 08 90 05 90 00 72 00 03 78 84 3C 10
+60: 00 02 00 00 FF FD 00 06 0B 7D 00 00 40 00 00 00
+70: 01 00 B3 01 30 01 81 71 FF 00 01 43 04 00 00 25
+80: 28 40 20 00 FF 81 CB 00 01 00 00 00 00 00 00 00
+90: 00 00 00 00 3B 01 7F 00 00 00 00 00 00 00 00 00
+A0: 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00
+B0: 00 00 00 00 3A 00 3D 00 00 00 00 00 00 00 00 00
+C0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+D0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+E0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+F0: 01 07 00 00 00 00 00 00 EC 00 00 00 00 00 00 00
