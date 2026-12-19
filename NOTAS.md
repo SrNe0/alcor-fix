@@ -217,7 +217,7 @@ Diferencias con Linux (`alcor_set_power_mode`, MMC_POWER_ON):
 ### 2.7 Cambio de tensión (CMD11)
 
 Windows, después de la respuesta de CMD11:
-1. Comprueba que MMIO 0x84 (DATA_PIN_STATE) & 0x800F ≠ 0; si no, error.
+1. Comprueba que MMIO 0x84 (DATA_PIN_STATE) & 0x800F **== 0** (CMD y DAT0–3 en bajo tras la R1 de CMD11); si no, error. **(Corregido: este punto decía «≠ 0»; ver el ensamblador en §8.1.)**
 2. **MMIO 0x83 = 0** (para SDCLK) → 1 ms → **MMIO 0x85 = 0x01** (1,8 V) → 1 ms → MMIO 0x83 = 0x80 (reanuda) → reloj de identificación → 10 ms.
 3. Exige **(MMIO 0x84 & 0x800F) == 0x800F**, es decir, CMD y DAT0–3 en alto.
 
@@ -452,7 +452,230 @@ Ordenada por probabilidad de arreglar cada síntoma. En cada uno, el criterio de
 
 ---
 
-## 8. Dudas abiertas
+## 8. UHS-I (SDR50, SDR104, DDR50): análisis de AmPeStorU.sys
+
+Alcance: solo lectura del binario (descompilación de Ghidra de `análisis local, no incluido` y, donde se indica,
+desensamblado con `objdump`). Todo está descrito con mis palabras; no se copia código. Direcciones = VA de la imagen
+(base 0x140000000). Nivel de confianza en cada punto: **[SEGURO]** (leído directamente, y comprobado en el
+ensamblador cuando se dice), **[PROBABLE]** (la lectura es clara pero el significado de algún campo es
+deducido), **[HIPÓTESIS]** (inferencia sin comprobar), **[NO DETERMINADO]**.
+
+### 8.0 Mapa de funciones (módulo `sd.c` salvo indicación; la rutina de programación del reloj de SD, la rutina de selección del perfil de PLL 400/416 y la rutina de ajuste inicial de 0xF1 no tienen cadenas que revelen su módulo)
+
+| VA | Qué hace | Conf. |
+|---|---|---|
+| la rutina de enumeración completa de la tarjeta SD | Enumeración/reinicio completo de la tarjeta SD: apagado, encendido, CMD8, ACMD41, CMD11, CMD2/3/9/7, SCR, ancho de bus, modo de velocidad, tuning y reintentos con reloj reducido | seguro |
+| la rutina de CMD8 | CMD8 (arg 0x1AA; espera eco 0xAA) | seguro |
+| el bucle de ACMD41 / el bucle de CMD55/ACMD con RCA | Bucle de ACMD41 / CMD55 con RCA | seguro |
+| la rutina de CMD11 y cambio a 1,8 V | **CMD11 y conmutación a 1,8 V** | seguro |
+| la rutina «poner reloj de SD» | «Poner reloj de SD» (kHz): elige pads por banda y llama a la rutina de programación del reloj de SD | seguro |
+| la rutina de programación del reloj de SD | Codifica 0x72 / 0x88 y el bit X2 a partir de los MHz | seguro |
+| la rutina de selección del perfil de PLL 400/416 | Elige el perfil de PLL 400/416: escribe 0x1a6 y 0x1aa | seguro |
+| la rutina de CMD6 genérico | CMD6 genérico (consulta o conmutación de un grupo de funciones) | seguro |
+| la rutina de selección del modo de velocidad | Selección del modo de velocidad (CMD6 grupo 1), reloj elegido y 0x86 \|= 0xC0 | seguro |
+| la rutina de CMD6 del grupo 3 / la rutina de CMD6 del grupo 4 | CMD6 grupo 3 (intensidad de excitación, opcional) / grupo 4 (límite de corriente) | probable |
+| la rutina de tuning | **Tuning**: barrido de 16 fases en MMIO 0x86 | seguro |
+| la prueba de tuning por CMD19 | Una prueba de tuning por CMD19 (bloque de 64 B, comparado con el patrón) | seguro |
+| la prueba alternativa de tuning (ACMD13) | Prueba alternativa de tuning: CMD55 + comando 13 (ACMD13, estado SD de 64 B) | probable |
+| la rutina de reducción de reloj tras error | Reduce el reloj según tabla y vuelve a llamar a la rutina de enumeración completa de la tarjeta SD tras un error de E/S | seguro |
+| la rutina de apagado de la tarjeta / la rutina de encendido de la tarjeta | Apagado (0x7a, 0x70, 0x85=0 + espera) / encendido (0x70, 20 ms, 0x7a, 0x83=0x80, espera) | seguro |
+| la rutina de envío de comando con espera / la rutina de elección del temporizador de comando | Envío de un comando con su espera / elección del temporizador de comando | seguro |
+| la rutina de lectura de la configuración (`ext.c`) | Lee de la clave de registro los parámetros `claves de configuración de SD` y fija sus valores por defecto | seguro |
+
+### 8.1 Cambio de tensión (CMD11): secuencia exacta
+
+Precondiciones, en orden (la rutina de enumeración completa de la tarjeta SD):
+1. **CMD8** con argumento 0x1AA. Si la tarjeta contesta con el eco correcto, ACMD41 se manda con el argumento
+   **0x51FC0000** = HCS (bit 30) + XPC (bit 28) + **S18R (bit 24)** + ventana de tensión 0xFC0000. Si CMD8 falla (tarjeta
+   v1 o no SD), el argumento es 0x00FC0000: **sin S18R, no hay UHS**. [SEGURO] (no hay ninguna otra condición
+   para pedir S18R: ni el registro `sin modo UHS` ni los bits del chip lo impiden en este punto).
+2. Con la respuesta de ACMD41, Windows intenta 1,8 V solo si **CCS (bit 30) = 1 y S18A (bit 24) = 1**, y además
+   `sin modo UHS` = 0 y el indicador interno de reintento está a 0 (ver «Qué hace si falla»). [SEGURO]
+3. **Pads** de la banda Sdr100 en MMIO 0x7b/0x7c/0x7d (con el INF **0x43 / 0x04 / 0x00**) *antes* de CMD11, con el reloj
+   todavía de identificación. Marca internamente «UHS activo». [SEGURO]
+
+Secuencia de la rutina de CMD11 y cambio a 1,8 V:
+1. Envía **CMD11** (índice 0x0B, argumento 0, respuesta R1) con el reloj de identificación. Si la orden falla → error. [SEGURO]
+2. Tras la respuesta espera 20 µs (`retardo entre comandos de inicialización (µs)`) porque el reloj es de identificación; el resto de
+   comandos siempre esperan, y solo CMD11 depende de `retardo en el cambio de tensión` (= 1 por defecto, así que espera). [SEGURO]
+3. Lee **MMIO 0x84 (16 bits)** y exige **(0x84 & 0x800F) == 0**: CMD (bit 15) y DAT0–3 (bits 3:0) **en bajo**, que es lo que
+   hace la tarjeta tras la R1 de CMD11. Si no, error. **[SEGURO, comprobado en ensamblador, la comprobación de la R1 de CMD11: `test` + `je`]**.
+   **Corrección:** el §2.7 original decía «≠ 0»; es al revés.
+4. **MMIO 0x83 = 0** (parar SDCLK) → espera **1 ms** → **MMIO 0x85 = 0x01** (escritura del byte completo, sin
+   lectura-modificación; 1,8 V) → espera **1 ms** → **MMIO 0x83 = 0x80** (reanuda SDCLK). [SEGURO]
+5. Vuelve a poner el **reloj de identificación** (la rutina «poner reloj de SD» con 1 kHz): pads de la banda ≤ 50 MHz (0x01/0x00/0x00; es decir,
+   los pads Sdr100 del paso 3 solo duran durante el CMD11), PLL perfil 400, 0x72 = 0xC701, 0x88 = 0. Espera **10 ms**. [SEGURO]
+6. Lee 0x84 y exige **(0x84 & 0x800F) == 0x800F** (CMD y DAT0–3 en alto). Si no, error. [SEGURO]
+7. Sigue la enumeración a 1,8 V y reloj de identificación: CMD2, CMD3, CMD9, CMD7, SCR, ACMD6 (4 bits; 0x82 = 0x20), etc.
+
+Cómo se para y reanuda el reloj: **solo con MMIO 0x83** (0 = parado, 0x80 = en marcha); en la rampa de tensión no se toca
+0x72 hasta el paso 5. [SEGURO] Windows no mide la rampa: confía en los 1 ms + 1 ms + 10 ms.
+
+Qué hace si falla (cualquier error de CMD11 o de las dos comprobaciones de 0x84) [SEGURO en la lógica, PROBABLE en los
+límites exactos]:
+- Anota el error y pone el indicador de reintento a 2.
+- **Ciclo de alimentación completo:** 0x7a &= ~1, 0x70 &= ~1, **0x85 = 0** (vuelta a 3,3 V) y espera `retardo de apagado de SD`
+  (10 ms por defecto) (la rutina de apagado de la tarjeta).
+- Si `reducir el reloj tras un error de inicialización` = 1 (por defecto) y la tarjeta sigue presente, pone el indicador a 1 («sin UHS») y repite
+  toda la inicialización desde el encendido (§2.6): ACMD41 sigue pidiendo S18R, pero ya **no se envía CMD11**, así que la
+  tarjeta queda a 3,3 V y acaba en High Speed (50 MHz). Hasta 3 a 10 reintentos según la banda de la tabla de reducción
+  (8.3).
+
+### 8.2 ¿Quién genera el 1,8 V? ¿Cuándo desactiva Windows UHS?
+
+- **No hay en el driver ninguna interfaz de placa:** el binario no importa nada de ACPI, no llama a `_DSM`/`_PS0`, no usa
+  GPIO ni reguladores; las únicas llamadas al sistema son IRP de configuración PCI, de energía (`PoCallDriver`,
+  `PoRequestPowerIrp`) y el registro. El único mando de tensión es **MMIO 0x85 bit 0** (todo el byte: solo se escribe 0 o 1;
+  nunca los bits 1, 2, 3, 4 ni 7). [SEGURO]
+- **[PROBABLE]** El nivel de señal de 1,8 V lo genera el propio chip (regulador interno) y el driver no tiene forma de saber
+  si la placa lo soporta; **no existe una consulta previa**. La forma de «descubrirlo» es probar CMD11 y, si las líneas no
+  responden como se espera, volver a 3,3 V con ciclo de alimentación (8.1). No he encontrado ningún registro, fusible,
+  campo ACPI ni `_DSM` que lo indique.
+- **Opción de chip `opción de chip: 1,8 V auxiliar`** (clave de registro; no está en el INF): en la rutina la rutina de ajuste inicial de 0xF1 (escribe 0xf1 y 0x52) los bits de configuración **MMIO 0xeb** se copian a **MMIO 0xf1** (variante B): 0xeb bit 3 →
+  0xf1 bit 4; la clave puede forzar ese bit si su bit 7 está puesto. El nombre sugiere «1,8 V auxiliar habilitado»
+  [HIPÓTESIS sobre el significado]. **No se usa para decidir UHS.** En este equipo 0xeb = 0x00 (log de arranque), así que
+  0xf1 bit 4 = 0 (0xf1 = 0x05) y aun así la lógica de Windows pediría UHS.
+- **Cuándo Windows no usa UHS** [SEGURO salvo indicación]:
+  1. `sin modo UHS` ≠ 0 (clave; no está en el INF).
+  2. CMD8 no válido (tarjeta v1/MMC): no se pide S18R.
+  3. La tarjeta no contesta S18A o CCS en ACMD41 (tarjetas no UHS-I).
+  4. Un fallo de CMD11/tensión (8.1) deja el modo «sin UHS» durante esa inicialización; se reevalúa en la siguiente.
+  5. `desactivar 200 MHz` ≠ 0 (clave; no está en el INF) quita SDR104 pero mantiene SDR50.
+  6. `forzar 50 MHz en CPRM` ≠ 0 limita el reloj a ~50–60 MHz en las órdenes CPRM (por defecto 0; irrelevante para datos normales).
+  7. `forzar PIO` ≠ 0 apaga el DMA, no UHS.
+  Con el INF de este equipo ninguna de esas claves está presente: **Windows usaría SDR104 con una tarjeta que lo soporte**.
+
+### 8.3 Relojes (SDR50, SDR104, DDR50)
+
+Selección del modo (la rutina de selección del modo de velocidad, tras CMD6 de consulta del grupo 1; los bits de soporte son los del estado de CMD6):
+- Si hay UHS activo y la tarjeta soporta SDR50 → modo 2 (**100 000 kHz**, `reloj de SDR50`).
+- Si además `desactivar 200 MHz` = 0 y soporta SDR104 → modo 3 (**208 000 kHz**, `reloj de SDR100` 0x32C80).
+- Si `desactivar 200 MHz` ≠ 0 y `habilitar DDR50` ≠ 0 y soporta DDR50 → modo 4. Por defecto `EnableDdr50` = 0. 
+- High Speed (SDR25) → modo 1 (**50 000 kHz**, `reloj de SDR25`).
+- Después de CMD6 comprueba en el estado devuelto que el modo conmutado es el pedido (byte 16, nibble bajo).
+Preferencia: SDR104 > SDR50 > High Speed. [SEGURO]
+
+Valores de registro resultantes con el INF (recalculados con la tabla de la rutina de programación del reloj de SD y las bandas de la rutina «poner reloj de SD»; supongo la
+familia 6625 con X2 activo, §2.4):
+
+| Modo | MHz | MMIO 0x72 | MMIO 0x88 | PLL 0x1a6 / 0x1aa | MMIO 0x86 bits 7:6 | Pads 0x7b / 0x7c / 0x7d | Tuning |
+|---|---|---|---|---|---|---|---|
+| High Speed (SDR25) | 50 | 0x0011 | 0 | 0x5e35 / 0x40 (perfil 400) | 11 (25 < f ≤ 130 MHz) | 0x01 / 0x00 / 0x00 | no |
+| **SDR50** | 100 | **0x0333** (0x0331 sin X2) | 0 | 0x5e35 / 0x40 | 11 | **0x22 / 0x02 / 0x00** (banda 50–100 MHz, 100 000 incluido) | **sí** |
+| **SDR104** | 208 | **0x01B3** (0x01B1 sin X2) | **1** | **0x6e98 / 0x40** (perfil 416) | 11 con `modo de temporización de 200 MHz`=1 (INF); si no, 00 | **0x43 / 0x04 / 0x00** | **sí** |
+| DDR50 | (ver nota) | — | — | — | — | — | no |
+
+Notas:
+- Byte bajo de 0x72 = fuente | 0x01 (enable) | 0x02 (X2 si f ≥ 60 MHz y la familia lo permite); byte alto = divisor − 1. Fuente
+  0x30 = PLL (400 MHz): 400/4 = 100 MHz; fuente 0xB0 (OVER_CLK + PLL) con el PLL a 416 MHz: 416/2 = 208 MHz. [SEGURO la
+  codificación; PROBABLE la interpretación física]
+- Perfil de PLL (la rutina de selección del perfil de PLL 400/416): se elige por frecuencia: **< 208 MHz → 400** (0x1a6 = `contador inicial del PLL (perfil 400)` 0x5e35, 0x1aa =
+  `selección SDM del PLL (perfil 400)` 0x40); **≥ 208 MHz → 416** (0x1a6 = `contador inicial del PLL (perfil 416)` = **0x6e98** con el INF, 0x1aa =
+  `selección SDM del PLL (perfil 416)` = **0x40**). Se escriben **inmediatamente antes** de 0x72 y en cada cambio de reloj. [SEGURO]
+- `SSC del PLL habilitado` (INF = 1) → **0x1a5 = 0x03** (0x06 si está a 0) y `paso del contador del PLL` (INF 0x2de4) → **0x1a8**: se
+  escriben **una vez** en START y RESUME, no por frecuencia. No cambian al ir a UHS. [SEGURO]
+- Un reloj pedido de 194 a 207 MHz (escalón «194 000» de la tabla de 8.3.1) usa fuente 0x30, divisor 2 y 0x88 = 1 con el PLL
+  en perfil 400: 200 MHz reales. [SEGURO]
+- **DDR50:** Windows lo trata como modo 4 con el reloj de `reloj de SDR50` (100 MHz, que no es el de DDR50, 50 MHz), nunca
+  escribe el bit DDR de MMIO 0x85 (bit 1) ni cambia nada más, y está desactivado por defecto. **[HIPÓTESIS]** que el DDR50
+  de este driver está sin terminar o sin validar en este chip; **no hay una receta fiable** para DDR50 en estos datos.
+- **8.3.1 Reducción de reloj tras un error** (la rutina de reducción de reloj tras error, tablas en .rdata la primera tabla de reducción de reloj y la segunda tabla de reducción de reloj): se baja al siguiente valor
+  menor de la lista **208 000 → 194 000 → 130 000 → 100 000 → 80 000 → 60 000 → 50 000 → 40 000 → 25 000 → 20 000 → 10 000 → 0**,
+  se apagan y vuelven a inicializar y se vuelve a hacer tuning si procede. Con `reducir el reloj tras un error de E/S` = 1 (por defecto)
+  también en errores de E/S. Los topes por arriba (`modo SDR25/50/100Clock`) pasan al límite impuesto. [SEGURO]
+
+### 8.4 Pads
+
+- Valores: `pad drive 0/1/2 de SD por banda` por banda (Sdr25, Sdr50, Sdr100) → **0x7b, 0x7c, 0x7d** (byte completo). Con el INF: Sdr50 =
+  0x22/0x02/0x00; Sdr100 = 0x43/0x04/0x00; Sdr25 = 0x01/0x00/0x00. [SEGURO]
+- Cuándo se aplican (la rutina «poner reloj de SD»): **en cada cambio de reloj**, *antes* de escribir PLL, 0x88 y 0x72, según la banda del reloj
+  pedido: ≤ 50 000 kHz → Sdr25; 50 001–100 000 → Sdr50; > 100 000 → Sdr100. Además, Sdr100 se escribe **una vez por separado antes de
+  CMD11** (8.1 paso 3) y se revierte al poner el reloj de identificación. [SEGURO]
+- Significado de los nibbles: [NO DETERMINADO] (§2.2).
+
+### 8.5 Tuning (CMD19)
+
+Solo se hace si el reloj elegido es **> 50 000 kHz** (SDR50 y SDR104; no en High Speed a 50 MHz). Lo hace la rutina de enumeración completa de la tarjeta SD, y
+**solo ahí** (ver re-tuning). [SEGURO]
+
+Procedimiento (la rutina de tuning):
+1. Marca «tuning en curso» (afecta al temporizador de comandos: **1 s** por comando, `timeout del tuning`, en vez de 5 s / 20 s) y
+   escribe **MMIO 0x69 = 0x0C** (contador de timeout hardware reducido; el valor normal es 0x7d). [SEGURO]
+2. Para **cada una de las 16 fases (0 a 15)**: escribe **MMIO 0x86** conservando el nibble alto y con el nibble bajo = fase,
+   y hace **una** prueba: **CMD19** (bloque de 64 bytes, 1 bloque, ancho 4 bits) y compara los 64 bytes recibidos con el
+   patrón de tuning estándar de SD (los dos grupos de 32 bytes `FF0FFF00 FFCCC3CC C33CCCFF FEFFFEEF FFDFFFDD FFFBFFFB BFFF7FFF
+   77F7BDEF`, guardado en la constante de tuning). Si hay error de comando, reinicia (CMD12 + 0x83 = 0, la rutina de reinicio de comando) y cuenta la fase como mala;
+   si los datos no coinciden, mala. Una sola prueba por fase, sin repeticiones. [SEGURO]
+3. Si ninguna de las 16 pasa con CMD19, **repite las 16 fases con un método alternativo**: CMD55 + el comando 13 (ACMD13,
+   estado SD de 64 bytes) y vale cualquier respuesta sin error. [PROBABLE: cuál es el comando exacto]
+4. Con el mapa de fases buenas/malas elige el **tramo más largo de fases consecutivas buenas** (si hay un tramo abierto
+   al llegar a la fase 15 lo cierra en 15; **no considera que el tramo dé la vuelta** de la 15 a la 0) y escribe como nibble
+   bajo de 0x86 la **fase central** `(inicio + fin) >> 1`. [SEGURO]
+5. Restaura **MMIO 0x69** al valor normal (`contador de timeout de hardware` = 0x7d). Si no hubo ninguna fase buena, error («fallo de tuning»,
+   indicador propio) y se aplica la reducción de reloj de 8.3.1. [SEGURO]
+- **Registro de fase:** MMIO 0x86 bits 3:0 (`AU6601_CLK_DELAY`). Los bits 7:6 son el modo de flanco (§2.5) y se fijan
+  antes: tras CMD6, `|= 0xC0` si `ajustes de alta velocidad a 50/100/200 MHz` (todas 1); y antes de cambiar el reloj final, f > 130 MHz →
+  `modo de temporización de 200 MHz`=1 ? `|= 0xC0` : `&= 0x3F`; 25 < f ≤ 130 MHz → `|= 0xC0`; f ≤ 25 MHz → `&= 0x3F`. [SEGURO]
+- **Re-tuning periódico: no existe.** El tuning solo se hace dentro de la inicialización completa. Un error de E/S (con
+  `reducir el reloj tras un error de E/S`) dispara la rutina de reducción de reloj tras error → reduce el reloj y reinicia la tarjeta, lo que repite el tuning. No hay
+  temporizador de re-tuning ni re-tuning por CRC/temperatura. [SEGURO que no hay otro llamador; PROBABLE que no exista otro
+  mecanismo en otro módulo]
+
+### 8.6 Otras cosas que cambian con UHS
+
+Orden completo de «subir a UHS» en la rutina de enumeración completa de la tarjeta SD (tras CMD11 y la enumeración) [SEGURO]: ACMD6 (4 bits, 0x82 = 0x20) → CMD6
+grupo 3 (intensidad, solo si `intensidad de excitación` ≠ 0, por defecto no se hace) → CMD6 grupo 4 (límite de corriente: elige
+la función más alta que la tarjeta declara entre 1 y 3; solo si la tarjeta es SDHC/SDXC) → CMD6 grupo 1 (modo) →
+normalizar 0x86 (bits 7:6) → **pads → PLL → 0x88 → 0x72** (la rutina «poner reloj de SD») → si f > 50 MHz: 0x69 = 0x0C, tuning, 0x69 = 0x7D → CMD16
+(bloque de 512) solo si no es SDHC/SDXC.
+- **Temporizadores de comando** (la rutina de elección del temporizador de comando): 5 s (`timeout de E/S corta`), 20 s para transferencias largas (`timeout de E/S larga`; el umbral es
+  `sectores de transferencia larga` = 256 sectores [PROBABLE]), 1 s durante el tuning. Retardo de 20 µs tras comando solo al reloj de identificación. [SEGURO]
+- **0x74:** no cambia con UHS (es la lectura de protección contra escritura). **DMA e interrupciones:** no he encontrado
+  nada específico de UHS en el camino de datos; el modo de página/ADMA es el mismo. [PROBABLE; no he revisado el ISR a fondo]
+- **X2 (bit 0x02 de 0x72, f ≥ 60 MHz):** en una familia de chips distinta (la que no activa 0xeba) Windows lo activa/desactiva por
+  petición según la dirección de la transferencia (la rutina de ajuste de la petición según la dirección); en la familia que nos ocupa se fija al programar el reloj.
+  [PROBABLE]
+- **Tamaño máximo de petición de Windows** (relevante para la fase de peticiones): `longitud máxima de transferencia de disco` por defecto
+  **0x80000 (512 KiB)**, recortado a ese máximo y alineado a 512; se entrega como `MaximumTransferLength` del descriptor de adaptador
+  de almacenamiento junto con `MaximumPhysicalPages` = (longitud >> 12) + 1 = 129 (la rutina de ioctl de transferencia directa, `ioctl.c`). Es decir, **Windows nunca manda
+  más de 512 KiB por petición**; Linux con `max_blk_count` = 2048 (1 MiB) supera lo que Windows demuestra. [SEGURO]
+
+### 8.7 Lista priorizada para Linux y lo que no se pudo determinar
+
+Orden propuesto, SDR50 primero (cada paso se puede probar aislado; el bloque de 8.1 es el de más riesgo):
+1. **Señalar el soporte UHS al núcleo solo para SDR12/SDR25/SDR50** (`MMC_CAP_UHS_SDR12|SDR25|SDR50`, y `MMC_CAP2_` que
+   proceda) manteniendo SDR104 y DDR50 fuera. Hoy están todos desactivados.
+2. **Conmutación de tensión como Windows** (`start_signal_voltage_switch` y `card_busy`): leer **MMIO 0x84 de 16 bits**
+   (incluir el bit 15 de CMD), pads Sdr100 antes de CMD11, parar SDCLK con **0x83 = 0**, 1 ms, escribir **0x85 = 0x01**, 1 ms,
+   0x83 = 0x80, reloj de identificación con pads Sdr25, 10 ms, y comprobar «todo alto». En Linux el núcleo ya sondea con
+   `card_busy` y, si falla, hace el ciclo de alimentación y reinicia sin 1,8 V (equivalente al «sin UHS» de Windows). Hay que
+   asegurarse de que `set_ios` en el apagado deja 0x85 = 0 (ya lo hace el encendido de la familia 6625).
+3. **Reloj de SDR50** (100 MHz): 0x72 = 0x0333, 0x88 = 0, PLL 400, pads 0x22/0x02/0x00 y 0x86 bits 7:6 = 11. Probable que ya
+   salga de las tablas actuales de `alcor_set_clock_6625` (comprobarlo, sin código nuevo).
+4. **`execute_tuning`** (CMD19, 16 fases en 0x86[3:0], 0x69 = 0x0C durante el tuning, tramo central más largo, restaurar 0x69).
+   Linux no tiene ningún `execute_tuning` en `alcor.c` (7.3.9), y `mmc_execute_tuning()` del núcleo da por bueno el tuning si
+   el anfitrión no lo implementa: **sin este paso SDR50/SDR104 funcionarían a ciegas con la fase por defecto**. El núcleo
+   ofrece `mmc_send_tuning()` para la parte de CMD19 y decide por sí mismo en qué modos pide tuning.
+   Hay que comprobar que la ruta PIO de 64 bytes funciona (bloques < 512 B).
+5. **Reintentos**: si el tuning falla o hay errores CRC, bajar a High Speed (equivale a la tabla de reducción de 8.3.1;
+   el núcleo de SD no lo hace solo).
+6. **SDR104 después**: 208 MHz (0x72 = 0x01B3, 0x88 = 1, PLL 416 con 0x1a6 = 0x6e98 y 0x1aa = 0x40, pads 0x43/0x04/0x00),
+   0x86 bits 7:6 = 11 (con `modo de temporización de 200 MHz` = 1), mismo tuning, ya con más margen de error por ser 208 MHz. Probar primero con un `max_blk_count` bajo.
+7. **DDR50**: no hay datos suficientes (ver arriba); dejarlo fuera.
+
+**No se pudo determinar:**
+- La fuente real del 1,8 V (chip o placa) y el significado exacto de `opción de chip: 1,8 V auxiliar` / MMIO 0xeb bit 3 / 0xf1 bit 4.
+- El significado fino de MMIO 0x86 bits 3:0 (se usa como fase de muestreo por el barrido de 16 valores; no está claro si 0 es
+  adelanto o retraso, ni la unidad), de 0x86 bits 7:6 por separado, y de los nibbles de los pads.
+- El significado de 0x88 y de 0x1a6 / 0x1aa más allá de los valores que usa Windows.
+- Cómo se completa DDR50 (si es que funciona en este chip).
+- Si algún otro módulo (ISR, gestión de energía, DMA) cambia algo según el modo UHS; no lo he buscado exhaustivamente.
+- El efecto de 0x69 = 0x0C en el tiempo de espera de datos (solo se ve que se reduce durante el tuning).
+- El límite real del hardware para la longitud de transferencia (nada en este binario lo acota más allá de los 512 KiB de Windows).
+
+---
+
+## 9. Dudas abiertas
 
 - [NO CLARO] Qué valor de `REV` (MMIO 0x7f con función 0) da tu chip, y por tanto si es la variante A o la B. Todo el §1 depende de ello.
 - [NO CLARO] La frecuencia real de las fuentes de reloj 0x00, 0x10, 0x20 y 0x30 en el 6625.
