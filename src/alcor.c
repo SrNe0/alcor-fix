@@ -36,7 +36,7 @@
  */
 static int use_dma;
 module_param(use_dma, int, 0444);
-MODULE_PARM_DESC(use_dma, "alcor-fix: 0=PIO (def.), 2=DMA en lecturas elegibles (NOTAS 4); 1 (escrituras) aun no habilitado");
+MODULE_PARM_DESC(use_dma, "alcor-fix: 0=PIO (def.), 1=DMA en lecturas Y escrituras elegibles (CMD18/CMD25), 2=DMA solo en lecturas (NOTAS 4)");
 
 /*
  * Prueba controlada del DMA (solo con use_dma=2, lecturas). Con
@@ -55,7 +55,7 @@ MODULE_PARM_DESC(dma_verify_addr, "alcor-fix: OBSOLETO (la direccion ya no se co
  * Escrituras por DMA (SOLO diagnostico, solo con dma_solo_armado=1 y use_dma=2):
  * escribir 1 en dma_arm_write arma la siguiente escritura CMD25 de 1 a
  * dma_max_pages paginas completas (se desarma sola; no la gasta una lectura).
- * use_dma=1 (escrituras en produccion) sigue sin estar habilitado. Ver
+ * use_dma=1 (lecturas y escrituras en produccion) no usa este armado. Ver
  * dma_prueba_escritura.sh (escribe en la tarjeta: hace copia y restaura).
  */
 static int dma_arm_write;
@@ -397,6 +397,20 @@ static bool alcor_dma_solo_armado(void)
 
 /* si el chip no vuelve a dar IRQ a mitad de una peticion DMA, no esperar los 10 s de send_cmd */
 #define ALCOR_DMA_WATCHDOG_MS	1000
+/*
+ * Escrituras: la tarjeta puede estar ocupada (borrado/programacion) entre paginas y
+ * antes del DATA_END final; medido: 720 ms la primera escritura en una zona y pausas
+ * de 33 ms entre paginas. mmc_core limita el timeout de datos de una escritura SD a
+ * 3 s (mmc_set_data_timeout), asi que se usa el mismo valor y se re-arma en cada
+ * pagina: el limite es "sin progreso durante 3 s", no "toda la peticion en 3 s".
+ */
+#define ALCOR_DMA_WATCHDOG_WRITE_MS	3000
+
+static unsigned int alcor_dma_watchdog_ms(struct mmc_data *data)
+{
+	return (data->flags & MMC_DATA_WRITE) ? ALCOR_DMA_WATCHDOG_WRITE_MS :
+						ALCOR_DMA_WATCHDOG_MS;
+}
 
 /*
  * Decide si una peticion ya mapeada hace DMA. En ambos modos: los bytes deben
@@ -451,7 +465,7 @@ static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
 			host->dma_on = 1;
 			host->dma_used = 1;
 			mod_delayed_work(system_dfl_wq, &host->timeout_work,
-					 msecs_to_jiffies(ALCOR_DMA_WATCHDOG_MS));
+					 msecs_to_jiffies(alcor_dma_watchdog_ms(data)));
 			alcor_write32(priv, data->sg_count * 0x1000,
 				       AU6601_REG_BLOCK_SIZE);
 			goto start;
@@ -874,6 +888,10 @@ static int alcor_data_irq_done(struct alcor_sdmmc_host *host, u32 intmask)
 				host->sg_count);
 			return 0;
 		}
+		/* escrituras: hubo progreso, el limite vuelve a empezar */
+		if (host->data->flags & MMC_DATA_WRITE)
+			mod_delayed_work(system_dfl_wq, &host->timeout_work,
+					 msecs_to_jiffies(ALCOR_DMA_WATCHDOG_WRITE_MS));
 		break;
 	default:
 		dev_err(host->dev, "Got READ_BUF_RDY and WRITE_BUF_RDY at same time\n");
@@ -1770,9 +1788,9 @@ static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
 	struct alcor_sdmmc_host *host;
 	int ret;
 
-	/* DMA en escrituras (use_dma=1) todavia no esta habilitado: solo lecturas (2) */
-	if (use_dma == 1 || use_dma < 0 || use_dma > 2) {
-		dev_warn(&pdev->dev, "alcor-fix: use_dma=%d no esta habilitado (solo 0=PIO o 2=DMA en lecturas); uso use_dma=0\n", use_dma);
+	/* use_dma: 0=PIO, 1=DMA lecturas y escrituras, 2=DMA solo lecturas */
+	if (use_dma < 0 || use_dma > 2) {
+		dev_warn(&pdev->dev, "alcor-fix: use_dma=%d no valido (0=PIO, 1=DMA lectura y escritura, 2=DMA solo lectura); uso use_dma=0\n", use_dma);
 		use_dma = 0;
 	}
 	if (use_dma) {
