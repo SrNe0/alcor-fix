@@ -138,9 +138,9 @@ MODULE_PARM_DESC(uhs, "alcor-fix: UHS-I: 0=desactivado (def.), 50=SDR12/25/50 (e
  * despues de CMD11, a 1, 5, 10 y 20 ms tras el cambio, y en la comprobacion final.
  * Anade ~20 ms al cambio. Solo tiene efecto con uhs=50.
  */
-static bool uhs_diag;
-module_param(uhs_diag, bool, 0644);
-MODULE_PARM_DESC(uhs_diag, "alcor-fix: UHS: volcar 0x84/0x85/0xf1/0xeb en cada fase del cambio a 1,8 V (def. 0)");
+static int uhs_diag;
+module_param(uhs_diag, int, 0644);
+MODULE_PARM_DESC(uhs_diag, "alcor-fix: UHS: diagnostico del cambio a 1,8 V (def. 0 = apagado; 1 = traza, volcado 0x10-0xFF y bloque PLL 0x1A0-0x1AF; 2 = ademas el resto de 0x100-0x1FF, SIN VERIFICAR que leerlo sea inocuo)");
 
 /*
  * Espera antes de la comprobacion "todo en alto" tras el cambio a 1,8 V. Windows
@@ -1734,6 +1734,36 @@ static void alcor_uhs_fulldump(struct alcor_sdmmc_host *host, const char *tag)
 	dev_info(host->dev, "alcor-fix: UHS diff [%s]: %d bytes distintos de Windows en 0x10-0xFF\n", tag, ndiff);
 }
 
+/*
+ * Volcado de 0x100-0x1FF (NOTAS 8.12). El analisis de AmPeStorU.sys no encuentra NINGUN acceso
+ * (ni lectura ni escritura) de Windows a MMIO > 0xFF salvo escrituras al bloque del PLL
+ * 0x1a5/0x1a6/0x1a8/0x1aa; no hay informacion sobre los demas: podrian ser de prueba o
+ * borrarse al leer. Por defecto solo se lee 0x1A0-0x1AF (el bloque del PLL, que se escribe en
+ * cada cambio de reloj); el resto se muestra como xx salvo con uhs_diag=2. Solo lecturas.
+ */
+static void alcor_uhs_hidump(struct alcor_sdmmc_host *host, const char *tag)
+{
+	struct alcor_pci_priv *priv = host->alcor_pci;
+	int i, j;
+
+	if (!uhs_diag)
+		return;
+	dev_info(host->dev, "alcor-fix: UHS volcado BAR0 0x100-0x1FF [%s] (xx = no leido; uhs_diag=2 lee todo)\n", tag);
+	for (i = 0x100; i < 0x200; i += 16) {
+		char line[64];
+		int n = 0;
+		bool safe = uhs_diag >= 2 || i == 0x1a0;
+
+		for (j = 0; j < 16; j++) {
+			if (safe)
+				n += scnprintf(line + n, sizeof(line) - n, "%02X ", alcor_read8(priv, i + j));
+			else
+				n += scnprintf(line + n, sizeof(line) - n, "xx ");
+		}
+		dev_info(host->dev, "alcor-fix: UHS %03X: %s\n", i, line);
+	}
+}
+
 static bool alcor_lines_all(struct alcor_sdmmc_host *host, bool high)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
@@ -1777,6 +1807,7 @@ static int alcor_card_busy(struct mmc_host *mmc)
 					    "CMD11 -> comprobacion final");
 			alcor_uhs_clkdump(host, "comprobacion final");
 			alcor_uhs_fulldump(host, vchk == ALCOR_VCHK_LOW ? "fallo tras CMD11" : "tras el cambio de tension");
+			alcor_uhs_hidump(host, vchk == ALCOR_VCHK_LOW ? "fallo tras CMD11" : "tras el cambio de tension");
 		}
 		dev_info(host->dev, "alcor-fix: UHS: lineas CMD/DAT0-3 %s tras %s: %s\n",
 			 vchk == ALCOR_VCHK_LOW ? "en bajo" : "en alto",
