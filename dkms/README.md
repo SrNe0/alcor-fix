@@ -32,8 +32,20 @@ Requiere `dkms` y `linux-headers` del kernel en uso (ambos instalados).
 sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.3
 sudo dkms build alcor-au6625/0.3
 sudo dkms install alcor-au6625/0.3
+sudo dracut-rebuild         # OBLIGATORIO: el arranque carga los módulos del initramfs, no los de /usr/lib/modules
 dkms status
 ```
+
+**`sudo dracut-rebuild` es obligatorio** después de `dkms install` (y de `dkms remove`) y cada vez que cambies
+`/etc/modprobe.d/alcor-fix.conf`: dracut copia a `/boot/initramfs-linux.img` los `alcor*.ko` de `updates/dkms` y el
+`modprobe.d`, y si no se regenera el reinicio sigue cargando la versión y las opciones antiguas (comprobado al pasar
+de la 0.2 a la 0.3). Verificarlo (con sudo; sin él `lsinitrd` da «Permission denied» y no muestra nada):
+
+```
+sudo lsinitrd /boot/initramfs-linux.img | grep alcor    # updates/dkms/alcor*.ko.zst y etc/modprobe.d/alcor-fix.conf
+```
+Un kernel nuevo reconstruye el initramfs con su propio hook, pero tras instalar o quitar el paquete DKMS a mano
+hay que hacerlo tú.
 
 Para que se usen sin reiniciar (con la tarjeta desmontada: `umount` y sin `mmcblk*` montado):
 
@@ -60,6 +72,7 @@ ejemplo `options alcor pwr_off_ms=100`.
 ```
 sudo dkms remove alcor-au6625/0.3 --all      # borra los .ko de updates/dkms y ejecuta depmod
 sudo rm -rf /usr/src/alcor-au6625-0.3        # solo si dkms add dejó ahí una copia
+sudo dracut-rebuild                          # obligatorio: quita los módulos del initramfs
 sudo rmmod alcor alcor_pci
 sudo modprobe alcor                          # vuelve a cargar los del kernel
 modinfo -n alcor                             # debe salir .../kernel/drivers/mmc/host/alcor.ko.zst
@@ -75,4 +88,5 @@ sistema levantado.
 ## Actualizar a una versión nueva
 
 Cambia `PACKAGE_VERSION` en `dkms.conf` (y el nombre del directorio, p. ej. `alcor-au6625-0.4`), ejecuta
-`./sincronizar.sh` adaptado, y haz `dkms remove alcor-au6625/<versión vieja> --all` antes de `add/build/install` de la nueva.
+`./sincronizar.sh` adaptado, y haz `dkms remove alcor-au6625/<versión vieja> --all` antes de `add/build/install` de la nueva y termina con
+`sudo dracut-rebuild` + `sudo lsinitrd /boot/initramfs-linux.img | grep alcor`.

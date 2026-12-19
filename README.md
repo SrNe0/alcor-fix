@@ -56,18 +56,27 @@ sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.3
 sudo dkms build alcor-au6625/0.3
 sudo dkms install alcor-au6625/0.3
 sudo install -m 644 ~/alcor-fix/dkms/modprobe-alcor-fix.conf /etc/modprobe.d/alcor-fix.conf
+sudo dracut-rebuild                              # OBLIGATORIO (ver abajo)
+sudo lsinitrd /boot/initramfs-linux.img | grep alcor
 ```
 Aplicar sin reiniciar (con la tarjeta desmontada: `umount` y ningún `mmcblk*` montado):
 ```
 sudo rmmod alcor alcor_pci
 sudo modprobe alcor
 ```
-No hace falta regenerar el initramfs (`dracut`): `alcor` no está en él. Solo habría que hacerlo
-(`sudo dracut --force`) si algún día lo añades a `force_drivers`.
+**Regenerar el initramfs es obligatorio** (`sudo dracut-rebuild`) después de `dkms install` y cada vez que cambies
+`/etc/modprobe.d/alcor-fix.conf`. Este sistema (dracut) mete en el initramfs los módulos `alcor*.ko` de
+`updates/dkms` y el `modprobe.d`, y el arranque carga **esos**: si no se regenera, tras el reinicio sigue cargando la
+versión y las opciones antiguas (comprobado: tras instalar la 0.3 arrancó la 0.2 hasta ejecutar `dracut-rebuild`).
+Para verlo (necesita sudo; sin él `lsinitrd` da «Permission denied» sobre `/boot/initramfs-linux.img` y no muestra nada):
+```
+sudo lsinitrd /boot/initramfs-linux.img | grep alcor    # debe salir updates/dkms/alcor*.ko.zst y etc/modprobe.d/alcor-fix.conf
+```
 
 ## Verificar
 
 ```
+sudo lsinitrd /boot/initramfs-linux.img | grep alcor    # updates/dkms/alcor*.ko.zst y etc/modprobe.d/alcor-fix.conf (sin sudo no muestra nada)
 dkms status                                          # alcor-au6625/0.3 ... installed
 modinfo -n alcor alcor_pci                           # .../updates/dkms/...
 cat /sys/module/alcor/version                        # alcor-fix-0.3
@@ -85,6 +94,7 @@ Prueba de velocidad e integridad (sin sudo, tarjeta montada, escribe y borra un 
 ```
 sudo sed -i 's/use_dma=1/use_dma=0/' /etc/modprobe.d/alcor-fix.conf     # o: sudo rm /etc/modprobe.d/alcor-fix.conf
 # solo volver a peticiones de 240 bloques (sin tocar el DMA): quitar "max_blk_count=2048" del mismo archivo
+sudo dracut-rebuild                                                    # obligatorio: el initramfs lleva copia del modprobe.d
 sudo rmmod alcor alcor_pci && sudo modprobe alcor                      # con la tarjeta desmontada
 cat /sys/module/alcor/parameters/use_dma                               # 0
 ```
@@ -95,6 +105,7 @@ Con `use_dma=2` se hace DMA solo en lecturas (escrituras por PIO).
 ```
 sudo dkms remove alcor-au6625/0.3 --all
 sudo rm -f /etc/modprobe.d/alcor-fix.conf
+sudo dracut-rebuild                                  # obligatorio: si no, el initramfs sigue llevando los módulos y el conf
 sudo rmmod alcor alcor_pci; sudo modprobe alcor      # vuelven los del kernel
 modinfo -n alcor                                     # .../kernel/drivers/mmc/host/alcor.ko.zst
 ```
