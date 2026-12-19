@@ -217,6 +217,10 @@ struct alcor_sdmmc_host {
 	unsigned char		cur_power_mode;
 	unsigned char		vchk;		/* VCHK_*: comprobacion de lineas pendiente (CMD11) */
 	bool			tuning;		/* barrido de tuning en curso (timeout de comando de 1 s) */
+	bool			uhs_mode;	/* SDR50 con reloj > 50 MHz activo */
+	bool			uhs_off;	/* UHS desactivado tras un fallo hasta quitar la tarjeta */
+	bool			clk_cap;	/* reloj limitado a 50 MHz tras errores de E/S en SDR50 */
+	u32			uhs_caps;	/* caps UHS que pide el parametro uhs */
 };
 
 /*
@@ -677,6 +681,31 @@ static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 				 AU6601_CMD_XFER_CTRL);
 }
 
+/*
+ * alcor-fix, NOTAS.md 8.3.1 / 8.5: Windows baja el reloj y reinicia la tarjeta
+ * ante un fallo de tuning o un error de E/S en UHS. Aqui:
+ *  - tuning fallido: se quitan los caps UHS y el nucleo, que apaga y reintenta
+ *    la inicializacion, ya no pide S18R/1,8 V: la tarjeta acaba en High Speed.
+ *  - error de E/S en SDR50: ademas se limita el reloj a 50 MHz sin reiniciar la
+ *    tarjeta (SDR50 a 50 MHz es valido; evita desmontar un sistema de ficheros
+ *    en uso, y mmc_claim_host/mmc_hw_reset no son accesibles a un driver de host).
+ *    Al siguiente encendido la tarjeta se inicia sin UHS.
+ * Se vuelve a permitir UHS al quitar la tarjeta (alcor_cd_work).
+ */
+#define ALCOR_UHS_CAPS_ALL	(MMC_CAP_UHS_SDR12 | MMC_CAP_UHS_SDR25 | MMC_CAP_UHS_SDR50)
+#define ALCOR_UHS_FALLBACK_HZ	50000000
+
+static void alcor_uhs_disable(struct alcor_sdmmc_host *host, const char *why)
+{
+	if (host->uhs_off)
+		return;
+	host->uhs_off = true;
+	mmc_from_priv(host)->caps &= ~ALCOR_UHS_CAPS_ALL;
+	dev_warn(host->dev, "alcor-fix: UHS desactivado (%s)\n", why);
+}
+
+static void alcor_set_clock(struct alcor_sdmmc_host *host, unsigned int clock);
+
 static void alcor_request_complete(struct alcor_sdmmc_host *host,
 				   bool cancel_timeout)
 {
@@ -714,6 +743,17 @@ static void alcor_request_complete(struct alcor_sdmmc_host *host,
 			 host->aq_buf, host->aq_dend, host->aq_dmaend, host->aq_cmd, host->aq_other,
 			 host->aq_pages, host->aq_pages ? host->aq_pages - 1 : 0, host->dma_failed);
 		host->dma_armed_req = 0;
+	}
+
+	if (host->uhs_mode && !host->tuning && !host->clk_cap && mrq->data &&
+	    ((mrq->cmd->error && mrq->cmd->error != -ENOMEDIUM) ||
+	     (mrq->data->error && mrq->data->error != -ENOMEDIUM))) {
+		alcor_uhs_disable(host, "error de E/S en SDR50");
+		host->clk_cap = true;
+		host->uhs_mode = false;
+		dev_warn(host->dev, "alcor-fix: UHS: error de E/S en SDR50 (cmd=%d data=%d): reloj limitado a 50 MHz\n",
+			 mrq->cmd->error, mrq->data->error);
+		alcor_set_clock(host, ALCOR_UHS_FALLBACK_HZ);
 	}
 
 	host->mrq = NULL;
@@ -1016,6 +1056,12 @@ static void alcor_cd_work(struct work_struct *work)
 
 	mutex_lock(&host->cmd_mutex);
 	WRITE_ONCE(host->cd_state, raw);
+	if (!raw && host->uhs_off) {
+		/* tarjeta fuera: la siguiente puede volver a intentar UHS */
+		host->uhs_off = false;
+		host->clk_cap = false;
+		mmc_from_priv(host)->caps |= host->uhs_caps;
+	}
 
 	if (!raw && host->mrq) {
 		dev_dbg(host->dev, "cancel all pending tasks.\n");
@@ -1183,9 +1229,14 @@ static void alcor_set_clock_6625(struct alcor_sdmmc_host *host,
 				 unsigned int clock)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
-	unsigned int khz = clock / 1000, mhz = clock / 1000000;
+	unsigned int khz, mhz;
 	u8 src, div, ext = 0, pd0, pd1;
 	u16 sel;
+
+	if (host->clk_cap && clock > ALCOR_UHS_FALLBACK_HZ)
+		clock = ALCOR_UHS_FALLBACK_HZ;
+	khz = clock / 1000;
+	mhz = clock / 1000000;
 
 	if (khz <= 50000) {
 		pd0 = 0x01; pd1 = 0x00;
@@ -1438,7 +1489,8 @@ static int alcor_execute_tuning(struct mmc_host *mmc, u32 opcode)
 		alcor_write8(priv, base, AU6601_CLK_DELAY);
 		dev_err(host->dev, "alcor-fix: UHS: tuning CMD%u FALLIDO: ninguna de las 16 fases es buena\n",
 			opcode);
-		ret = -EIO;
+		alcor_uhs_disable(host, "tuning fallido");
+		ret = -EIO;	/* el nucleo apaga y reintenta; ya sin caps UHS */
 	}
 	mutex_unlock(&host->cmd_mutex);
 
@@ -1611,6 +1663,7 @@ static void alcor_power_on_6625(struct alcor_sdmmc_host *host,
 	struct alcor_pci_priv *priv = host->alcor_pci;
 
 	host->vchk = ALCOR_VCHK_NONE;
+	host->clk_cap = false;	/* un encendido nuevo reinicia la tarjeta: sin limite */
 	alcor_aspm_off(priv, "power on");
 	alcor_trace(priv, "power_on: inicio (clock=%u)", ios->clock);
 
@@ -1731,6 +1784,8 @@ static void alcor_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 
 	mutex_lock(&host->cmd_mutex);
 
+	host->uhs_mode = !host->clk_cap && ios->timing == MMC_TIMING_UHS_SDR50 &&
+			 ios->clock > ALCOR_UHS_FALLBACK_HZ;
 	dev_dbg(host->dev, "set ios. bus width: %x, power mode: %x\n",
 		ios->bus_width, ios->power_mode);
 	alcor_trace(host->alcor_pci, "set_ios: power=%u clock=%u bus=%u timing=%u",
