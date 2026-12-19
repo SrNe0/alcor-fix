@@ -30,8 +30,8 @@
 
 /*
  * DMA de la familia 6625 en modo de estilo 6621 por paginas (NOTAS 4):
- * 0 = PIO (def.), 2 = DMA en las lecturas elegibles (produccion). 1 (DMA en
- * lecturas y escrituras) todavia NO esta habilitado: se fuerza a 0 al cargar.
+ * 0 = PIO (def.), 1 = DMA en lecturas y escrituras elegibles, 2 = DMA solo en
+ * lecturas (produccion). Se fuerza a 0 al cargar si no hay IOMMU de traduccion.
  * Se fija al cargar el modulo. Con 0 rige force_pio como antes.
  */
 static int use_dma;

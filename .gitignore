@@ -1,0 +1,14 @@
+# artefactos de compilacion (src/ y dkms/)
+*.ko
+*.o
+*.mod
+*.mod.c
+*.mod.o
+.*.cmd
+.tmp_versions/
+Module.symvers
+modules.order
+.module-common.o
+..module-common.o.cmd
+# registros de las pruebas (se conservan en local; se pueden anadir a mano con git add -f)
+logs/
