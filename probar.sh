@@ -236,6 +236,12 @@ printf '%s\n' '# creado por probar.sh; se borra al terminar' 'blacklist alcor' '
         | sed 's/^/    /' | grep . || echo "    (ninguno)"
     echo "tarjeta detectada por el nucleo:"
     grep -E 'new .*card at address|card .* removed' "$FILTRADO" | sed 's/^/    /' | grep . || echo "    (ningun 'new ... card')"
+    echo "modo de bus final (UHS-I; parametro uhs=$(cat /sys/module/alcor/parameters/uhs 2>/dev/null || echo ?)):"
+    grep -E 'new .*(speed|card)|alcor-fix: UHS' "$FILTRADO" | sed 's/^/    /' | grep . || echo "    (sin mensajes de modo ni de UHS)"
+    for ios in /sys/kernel/debug/mmc*/ios; do
+        [ -r "$ios" ] || continue
+        echo "    $ios: $(grep -E 'clock:|timing spec:|signal voltage:|bus width:' "$ios" | tr -s '\t ' ' ' | tr '\n' ';')"
+    done
     echo "modulos cargados:"
     verificar_modulos | sed 's/^/    /'
     echo "reinicio del chip detectado: $(grep -c 'REINICIO DEL CHIP' "$FILTRADO")"

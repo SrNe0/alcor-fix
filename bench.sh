@@ -55,8 +55,20 @@ LIBRE=$(df --output=avail -B1 "$MNT" | tail -1)
 TMPD="$(mktemp -d)" || die "no puedo crear directorio temporal"
 
 p() { cat "$PAR/$1" 2>/dev/null || echo "?"; }
+# Modo de bus final: mensaje del nucleo ("new ultra high speed SDR50 SDXC card") y, si se puede
+# leer (normalmente solo root), /sys/kernel/debug/mmc*/ios.
+modo_bus() {
+    echo "modo de bus (uhs=$(p uhs)):"
+    journalctl -k --no-pager -o short-monotonic 2>/dev/null | grep -E 'mmc[0-9]+: new .*card|alcor-fix: UHS' | tail -n 6 | sed 's/^/    /' | grep . \
+        || echo "    (journalctl no legible sin sudo: ejecuta 'journalctl -k | grep \"new .* card\"')"
+    for ios in /sys/kernel/debug/mmc*/ios; do
+        [ -r "$ios" ] || continue
+        echo "    $ios: $(grep -E 'clock:|timing spec:|signal voltage:|bus width:' "$ios" | tr -s '\t ' ' ' | tr '\n' ';')"
+    done
+}
 echo "=== bench.sh $(date -Is)  kernel $(uname -r) ==="
 echo "tarjeta: $SRC_DEV ($FSTYPE) en $MNT; libre $((LIBRE / 1048576)) MiB"
+modo_bus
 echo "alcor: version $(cat /sys/module/alcor/version 2>/dev/null || echo ?)  use_dma=$(p use_dma) force_pio=$(p force_pio) pio_stats=$(p pio_stats) max_blk_count=$(p max_blk_count)" \
      "pwr_off_ms=$(p pwr_off_ms) pwr_settle_ms=$(p pwr_settle_ms) cmd_delay_us=$(p cmd_delay_us)"
 if [ "$(p use_dma)" != 0 ] && [ "$(p use_dma)" != "?" ]; then
@@ -188,11 +200,12 @@ done
 
 echo
 echo "=================== RESUMEN ==================="
+modo_bus
 printf '%12s  %6s  %12s  %12s  %s\n' "bytes" "rep" "escr. MB/s" "lect. MB/s" "sha256"
 printf '%s' "$RES"
 # errores del kernel durante la prueba (si journalctl lo permite sin sudo)
 if J="$(journalctl -k --since "$INICIO" --no-pager -o short-monotonic 2>/dev/null)"; then
-    E="$(echo "$J" | grep -Ei 'alcor|mmc' | grep -Ei 'timeout|error|I/O|-110|-84|-5\b|stuck' || true)"
+    E="$(echo "$J" | grep -Ei 'alcor|mmc' | grep -Ei 'timeout|error|I/O|-110|-84|-5\b|stuck|UHS desactivado|FALLO' || true)"
     echo "mensajes de error del kernel durante la prueba: $(echo -n "$E" | grep -c . || true)"
     [ -n "$E" ] && echo "$E" | head -10
 fi
