@@ -131,6 +131,17 @@ static int uhs;
 module_param(uhs, int, 0444);
 MODULE_PARM_DESC(uhs, "alcor-fix: UHS-I: 0=desactivado (def.), 50=SDR12/25/50 (experimental), 104=como 50 (SDR104 pendiente)");
 
+/*
+ * Diagnostico del cambio a 1,8 V (NOTAS 8.1; log 160734: "en alto" fallaba en los
+ * 12 intentos). 1 = en cada intento, dev_info con el valor crudo de 0x84 (16 bits:
+ * bits 15 y 3:0 = CMD y DAT3-0), 0x85, 0xf1 y 0xeb en reposo antes de CMD11, justo
+ * despues de CMD11, a 1, 5, 10 y 20 ms tras el cambio, y en la comprobacion final.
+ * Anade ~20 ms al cambio. Solo tiene efecto con uhs=50.
+ */
+static bool uhs_diag;
+module_param(uhs_diag, bool, 0644);
+MODULE_PARM_DESC(uhs_diag, "alcor-fix: UHS: volcar 0x84/0x85/0xf1/0xeb en cada fase del cambio a 1,8 V (def. 0)");
+
 static bool force_pio = true;
 module_param(force_pio, bool, 0444);
 MODULE_PARM_DESC(force_pio, "alcor-fix: no usar nunca DMA, solo PIO (def. 1)");
@@ -629,6 +640,8 @@ static void alcor_prepare_data(struct alcor_sdmmc_host *host,
 	alcor_write8(priv, 0, AU6601_DATA_XFER_CTRL);
 }
 
+static void alcor_uhs_dump(struct alcor_sdmmc_host *host, const char *tag);
+
 static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 			   struct mmc_command *cmd, bool set_timeout)
 {
@@ -639,8 +652,10 @@ static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 	host->cmd = cmd;
 	if (pio_stats && cmd->data)
 		host->req_t0 = ktime_get_ns();
-	if (cmd->opcode == SD_SWITCH_VOLTAGE)
+	if (cmd->opcode == SD_SWITCH_VOLTAGE) {
+		alcor_uhs_dump(host, "reposo antes de CMD11");
 		host->vchk = ALCOR_VCHK_LOW;	/* NOTAS 8.1 paso 3: lo comprobara card_busy() */
+	}
 	/* NOTAS 2.6 p.13: 20 us entre comandos a reloj de identificacion */
 	if (cmd_delay_us && host->ident_clk)
 		udelay(cmd_delay_us);
@@ -1388,6 +1403,21 @@ static void alcor_set_bus_width(struct mmc_host *mmc, struct mmc_ios *ios)
  * byte 0x85 (AU6601_OPT_CMD_LINE_LEVEL al leerlo); no hay lectura de 16 bits en
  * alcor_pci, asi que se leen los dos bytes.
  */
+static void alcor_uhs_dump(struct alcor_sdmmc_host *host, const char *tag)
+{
+	struct alcor_pci_priv *priv = host->alcor_pci;
+	u8 lo, hi;
+
+	if (!uhs_diag)
+		return;
+	lo = alcor_read8(priv, AU6601_DATA_PIN_STATE);
+	hi = alcor_read8(priv, AU6601_OPT);	/* 0x85 = byte alto de 0x84 en lectura de 16 bits */
+	dev_info(host->dev,
+		 "alcor-fix: UHS diag [%s]: 0x84=0x%04x (CMD=%u DAT3-0=0x%x) 0x85=0x%02x 0xf1=0x%02x 0xeb=0x%02x\n",
+		 tag, hi << 8 | lo, hi >> 7, lo & ALCOR_VLINES_MASK, hi,
+		 alcor_read8(priv, AU6625_REG_OPT_F1), alcor_read8(priv, AU6625_REG_CFG_EB));
+}
+
 static bool alcor_lines_all(struct alcor_sdmmc_host *host, bool high)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
@@ -1414,6 +1444,7 @@ static int alcor_card_busy(struct mmc_host *mmc)
 		bool busy;
 
 		host->vchk = ALCOR_VCHK_NONE;
+		alcor_uhs_dump(host, vchk == ALCOR_VCHK_LOW ? "tras CMD11" : "comprobacion en alto");
 		if (vchk == ALCOR_VCHK_LOW)
 			busy = alcor_lines_all(host, false);
 		else
@@ -1850,6 +1881,17 @@ static int alcor_signal_voltage_switch(struct mmc_host *mmc,
 		msleep(1);
 		alcor_write8(priv, AU6601_DATA_WRITE, AU6601_DATA_XFER_CTRL);
 		host->last_sel = 0;	/* los pads cambiaron: forzar la reprogramacion del reloj */
+		if (uhs_diag) {
+			/* tiempos desde la reanudacion de 0x83: 1, 5, 10 y 20 ms */
+			msleep(1);
+			alcor_uhs_dump(host, "+1 ms del cambio");
+			msleep(4);
+			alcor_uhs_dump(host, "+5 ms del cambio");
+			msleep(5);
+			alcor_uhs_dump(host, "+10 ms del cambio");
+			msleep(10);
+			alcor_uhs_dump(host, "+20 ms del cambio");
+		}
 		host->vchk = ALCOR_VCHK_HIGH;
 		if (!(alcor_read8(priv, AU6601_OPT) & AU6601_OPT_SD_18V)) {
 			dev_err(host->dev, "alcor-fix: UHS: OPT no quedo en 1,8 V\n");
