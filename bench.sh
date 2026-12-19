@@ -57,7 +57,7 @@ TMPD="$(mktemp -d)" || die "no puedo crear directorio temporal"
 p() { cat "$PAR/$1" 2>/dev/null || echo "?"; }
 echo "=== bench.sh $(date -Is)  kernel $(uname -r) ==="
 echo "tarjeta: $SRC_DEV ($FSTYPE) en $MNT; libre $((LIBRE / 1048576)) MiB"
-echo "alcor: version $(cat /sys/module/alcor/version 2>/dev/null || echo ?)  use_dma=$(p use_dma) force_pio=$(p force_pio) pio_stats=$(p pio_stats)" \
+echo "alcor: version $(cat /sys/module/alcor/version 2>/dev/null || echo ?)  use_dma=$(p use_dma) force_pio=$(p force_pio) pio_stats=$(p pio_stats) max_blk_count=$(p max_blk_count)" \
      "pwr_off_ms=$(p pwr_off_ms) pwr_settle_ms=$(p pwr_settle_ms) cmd_delay_us=$(p cmd_delay_us)"
 if [ "$(p use_dma)" != 0 ] && [ "$(p use_dma)" != "?" ]; then
     if [ "$(p use_dma)" = 1 ]; then DMA_TXT="lecturas y escrituras por DMA"; else DMA_TXT="lecturas por DMA; las escrituras siguen por PIO"; fi
@@ -104,6 +104,21 @@ informe_dma() {
     }'
 }
 
+# Media de bytes por peticion de una fase (para ver que las peticiones crecen con max_blk_count).
+# Con DMA: paginas*4096/reqs (siempre disponible). Con pio_stats=1 tambien: data_blocks*512/data_reqs
+# (todas las peticiones con datos, DMA o PIO). $1 etiqueta, $2 snapshot antes, $3 despues.
+informe_bytes_req() {
+    awk -v lab="$1" -v names="$NAMES" -v a="$2" -v b="$3" 'BEGIN{
+        n=split(names,N," "); split(a,A," "); split(b,B," ");
+        for(i=1;i<=n;i++) d[N[i]]=B[i]-A[i];
+        out="";
+        if (d["data_reqs"]>0) out=sprintf("%.0f B/peticion (%d peticiones con datos, %.1f KiB)", d["data_blocks"]*512/d["data_reqs"], d["data_reqs"], d["data_blocks"]*512/d["data_reqs"]/1024);
+        if (d["dma_reqs"]>0) out=out sprintf("%sDMA: %.0f B/peticion (%d pet., %d paginas, %.1f KiB)", (out=="" ? "" : "; "), d["dma_pages"]*4096/d["dma_reqs"], d["dma_reqs"], d["dma_pages"], d["dma_pages"]*4/d["dma_reqs"]);
+        if (out=="") out="n/d (sin peticiones DMA; con pio_stats=1 tambien se cuentan las PIO)";
+        printf "    [%s] bytes por peticion: %s\n", lab, out;
+    }'
+}
+
 mbs() { awk -v b="$1" -v us="$2" 'BEGIN{ if(us<=0) us=1; printf "%.2f", b/us }'; }   # B/us = MB/s
 
 RES=""
@@ -135,7 +150,7 @@ for size in $SIZES; do
     wus=$((t1 - t0)); [ "$wus" -gt 0 ] || { fallo "tiempo de escritura invalido ($wus us)"; break 2; }
     wmb=$(mbs "$size" "$wus")
     echo "    escritura: ${wmb} MB/s  ($((wus / 1000)) ms)"
-    informe escritura "$s0" "$s1" "$wus"; informe_dma escritura "$s0" "$s1"
+    informe escritura "$s0" "$s1" "$wus"; informe_dma escritura "$s0" "$s1"; informe_bytes_req escritura "$s0" "$s1"
     sync -f "$MNT" 2>/dev/null || sync
 
     # lectura + hash (iflag=direct: lee de la tarjeta, no de la cache)
@@ -151,7 +166,7 @@ for size in $SIZES; do
     rus=$((t1 - t0)); [ "$rus" -gt 0 ] || { fallo "tiempo de lectura invalido ($rus us)"; break 2; }
     rmb=$(mbs "$size" "$rus")
     echo "    lectura:   ${rmb} MB/s  ($((rus / 1000)) ms)"
-    informe lectura "$s0" "$s1" "$rus"; informe_dma lectura "$s0" "$s1"
+    informe lectura "$s0" "$s1" "$rus"; informe_dma lectura "$s0" "$s1"; informe_bytes_req lectura "$s0" "$s1"
 
     if [ "$h0" = "$h1" ]; then
         echo "    sha256 OK  ${h0:0:16}…"
