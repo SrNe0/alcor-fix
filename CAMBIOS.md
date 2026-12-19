@@ -86,3 +86,8 @@ MSI (7.A.6), AER (7.A.7), L1SS/LTR/RTD3, 0x0c=0x10, MMC según 0xf3.
 **Workqueue obsoleta.** `queue_delayed_work(system_dfl_wq, …)` / `mod_delayed_work(system_dfl_wq, …)` en lugar de `schedule_delayed_work` y `system_wq` para `cd_work` (debounce) y también para `timeout_work` (original, usaba `schedule_delayed_work` y habría dado el mismo aviso). `system_dfl_wq` existe en las cabeceras 7.3.9 (`workqueue.h`). Compila sin avisos.
 
 **DKMS (`dkms/`).** Paquete `alcor-au6625`, versión 0.1: `dkms/alcor-au6625-0.1/{dkms.conf,Kbuild,Makefile,alcor.c,alcor_pci.c,alcor_pci.h}`, `dkms/sincronizar.sh` (copia `src/` al árbol DKMS) y `dkms/README.md` con instalación, comprobación, prioridad de módulos (`depmod`: `updates` antes que `kernel`) y desinstalación. Instala en `updates/dkms`, `AUTOINSTALL=yes`. Se comprobó la compilación como lo hará DKMS (`make -C <build> M=<copia> modules`, en una copia del scratchpad). No se ha ejecutado `dkms`.
+
+## Fase de velocidad (rama `velocidad`, partiendo de f2736fc)
+
+### 8.1 `alcor_after_write`: sin coste con `trace=0`
+Cada `alcor_write8/16/32` tomaba un spinlock con irqs desactivadas y llamaba a `ktime_get_ns()` para anotar la escritura en el anillo de depuración **incluso con `trace=0`**, aunque el anillo solo se lee al detectar un reinicio (que solo se comprueba con `trace=1`). Ahora `alcor_after_write` sale antes si `trace=0`. No cambia ningún valor escrito. Efecto esperado: pequeño (unas 6 escrituras por bloque × decenas de ns), pero es gratis.

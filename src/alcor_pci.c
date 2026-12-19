@@ -102,7 +102,8 @@ static void alcor_after_write(struct alcor_pci_priv *priv, unsigned int addr,
 	unsigned long flags;
 	u32 bar0;
 
-	if (!d)
+	/* sin trace nadie lee el anillo: no pagar spinlock + ktime en cada escritura */
+	if (!d || !trace)
 		return;
 
 	raw_spin_lock_irqsave(&d->lock, flags);
@@ -113,7 +114,7 @@ static void alcor_after_write(struct alcor_pci_priv *priv, unsigned int addr,
 	d->head++;
 	raw_spin_unlock_irqrestore(&d->lock, flags);
 
-	if (!trace || d->reset_seen)
+	if (d->reset_seen)
 		return;
 
 	pci_read_config_dword(priv->pdev, PCI_BASE_ADDRESS_0, &bar0);
