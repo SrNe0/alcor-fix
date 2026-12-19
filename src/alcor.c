@@ -182,10 +182,14 @@ MODULE_PARM_DESC(uhs_tries, "alcor-fix: UHS: fallos del cambio a 1,8 V tras los 
  *             el reloj de identificacion se reescribe a continuacion. El nucleo en cambio
  *             deja 0x72=0 y no lo reprograma hasta ~10 ms despues.
  *  bit 1 (2): pads Sdr100 (0x43/0x04/0x00) ANTES de enviar CMD11, no durante el cambio.
+ *  bit 2 (4): 0x52 |= 0x10 en el arranque (NOTAS 8.11: Windows escribe 0x14; el bit 2 es un
+ *             pulso que se borra solo, Linux ya lo escribe; el 0x10 es lo que queda).
+ * Los bits 2 en adelante son configuracion de arranque (se aplican en hw_init, el punto de
+ * Windows) y se restauran como uhs_f1: al descargar y cuando uhs_tries agota el 1,8 V.
  */
 static unsigned int uhs_win;
 module_param(uhs_win, uint, 0644);
-MODULE_PARM_DESC(uhs_win, "alcor-fix: UHS: imitar a Windows: bit0=reloj de identificacion justo tras 0x83=0x80, bit1=pads Sdr100 antes de CMD11 (def. 0)");
+MODULE_PARM_DESC(uhs_win, "alcor-fix: UHS: imitar a Windows: bit0=reloj de identificacion justo tras 0x83=0x80, bit1=pads Sdr100 antes de CMD11, bit2=0x52|=0x10 en el arranque (def. 0)");
 
 /*
  * EXPERIMENTAL (NOTAS 8.10). Mascara OR para MMIO 0xf1 (variante B). Windows
@@ -299,6 +303,8 @@ struct alcor_sdmmc_host {
 	bool			aux18_set;	/* uhs_aux18v puso 0xf1 bit 4 (hay que deshacerlo) */
 	unsigned int		uhs_fails;	/* cambios a 1,8 V fallidos desde que se inserto la tarjeta */
 	unsigned int		last_clock;	/* ultimo reloj no nulo pedido (el de identificacion en CMD11) */
+	u8			w52_orig;	/* uhs_win bit 2: 0x52 original */
+	bool			wregs_on;	/* uhs_win bits 2-4 aplicados */
 	u8			f1_orig;	/* 0xf1 antes de aplicar uhs_f1 */
 	bool			f1_on;		/* uhs_f1 aplicado */
 	bool			tuning;		/* barrido de tuning en curso (timeout de comando de 1 s) */
@@ -705,7 +711,7 @@ static void alcor_prepare_data(struct alcor_sdmmc_host *host,
 }
 
 static void alcor_uhs_dump(struct alcor_sdmmc_host *host, const char *tag);
-static void alcor_f1_apply(struct alcor_sdmmc_host *host, bool on, const char *why);
+static void alcor_cfg_apply(struct alcor_sdmmc_host *host, bool on, const char *why);
 
 static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 			   struct mmc_command *cmd, bool set_timeout)
@@ -1157,7 +1163,7 @@ static void alcor_cd_work(struct work_struct *work)
 	WRITE_ONCE(host->cd_state, raw);
 	if (!raw) {
 		host->uhs_fails = 0;	/* otra tarjeta: UHS vuelve a tener todos sus intentos */
-		alcor_f1_apply(host, true, "tarjeta quitada");
+		alcor_cfg_apply(host, true, "tarjeta quitada");
 	}
 	if (!raw && host->uhs_off) {
 		/* tarjeta fuera: la siguiente puede volver a intentar UHS */
@@ -1529,6 +1535,44 @@ static void alcor_f1_apply(struct alcor_sdmmc_host *host, bool on, const char *w
 		 alcor_read8(priv, AU6625_REG_OPT_F1));
 }
 
+/*
+ * uhs_win bits 2 en adelante: registros de configuracion que Windows escribe al arrancar y
+ * Linux no (NOTAS 8.11). Solo variante B. Restaura los valores originales con on=false.
+ */
+static void alcor_winregs_apply(struct alcor_sdmmc_host *host, bool on, const char *why)
+{
+	struct alcor_pci_priv *priv = host->alcor_pci;
+
+	if (!(uhs_win & ~3u) || priv->variant != ALCOR_VAR_B)
+		return;
+	if (on == host->wregs_on)
+		return;
+	if (on) {
+		if (uhs_win & 4) {
+			u8 v = alcor_read8(priv, AU6625_REG_UNK52);
+
+			host->w52_orig = v;
+			alcor_write8(priv, v | 0x10, AU6625_REG_UNK52);
+			dev_info(host->dev, "alcor-fix: UHS: uhs_win bit2 (%s): 0x52 0x%02x -> 0x%02x\n", why, v,
+				 alcor_read8(priv, AU6625_REG_UNK52));
+		}
+	} else {
+		if (uhs_win & 4) {
+			alcor_write8(priv, host->w52_orig, AU6625_REG_UNK52);
+			dev_info(host->dev, "alcor-fix: UHS: uhs_win bit2 (%s): 0x52 restaurado a 0x%02x\n", why,
+				 host->w52_orig);
+		}
+	}
+	host->wregs_on = on;
+}
+
+/* uhs_f1 y uhs_win >= 4 juntos: mismos puntos de aplicacion y restauracion */
+static void alcor_cfg_apply(struct alcor_sdmmc_host *host, bool on, const char *why)
+{
+	alcor_f1_apply(host, on, why);
+	alcor_winregs_apply(host, on, why);
+}
+
 static void alcor_uhs_dump(struct alcor_sdmmc_host *host, const char *tag)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
@@ -1818,7 +1862,7 @@ static void alcor_request(struct mmc_host *mmc, struct mmc_request *mrq)
 		dev_warn(host->dev, "alcor-fix: UHS: %u cambios a 1,8 V fallidos (uhs_tries): no se envia CMD11, la tarjeta sigue en High Speed a 3,3 V\n",
 			 host->uhs_fails);
 		mrq->cmd->error = -EOPNOTSUPP;
-		alcor_f1_apply(host, false, "se rinde el 1,8 V: 3,3 V definitivo");
+		alcor_cfg_apply(host, false, "se rinde el 1,8 V: 3,3 V definitivo");
 		alcor_request_complete(host, 1);
 	} else if (alcor_get_cd(mmc)) {
 		/* check if card is present then send command and data */
@@ -2246,7 +2290,8 @@ static void alcor_hw_init(struct alcor_sdmmc_host *host)
 
 	/* alcor_pci acaba de reescribir 0xf1 (probe/reanudacion): aplicar uhs_f1 de nuevo */
 	host->f1_on = false;
-	alcor_f1_apply(host, true, "arranque");
+	host->wregs_on = false;
+	alcor_cfg_apply(host, true, "arranque");
 
 	/* NOTAS.md 7.A.5: DETECT_STATUS 0x00 y luego 0x80 (solo familia 6625) */
 	if (priv->variant != ALCOR_VAR_NONE) {
@@ -2279,7 +2324,7 @@ static void alcor_hw_uninit(struct alcor_sdmmc_host *host)
 
 	alcor_write8(priv, 0, AU6601_OPT);
 	alcor_aux18v_set(host, false);
-	alcor_f1_apply(host, false, "descarga");
+	alcor_cfg_apply(host, false, "descarga");
 }
 
 static void alcor_init_mmc(struct alcor_sdmmc_host *host)
