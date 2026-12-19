@@ -675,6 +675,42 @@ Orden propuesto, SDR50 primero (cada paso se puede probar aislado; el bloque de 
 
 ---
 
+### 8.9 Secuencia de CMD11: Windows frente a Linux (tras el log 161156)
+
+Resultado en hardware con `uhs=50`: en reposo 0x84 = 0x80FF (CMD y DAT en alto: el mapeo del bit 15 y de los bits 3:0 es correcto); tras CMD11
+0x00F0 (bajo, correcto); tras el cambio (+1, +5, +10, +20 ms **y** en la comprobación final) 0x01F0 = CMD y DAT0-3 **siguen bajos**. Hay que tener
+en cuenta que las muestras de +N ms se toman con el reloj parado por el núcleo (0x72 = 0), y que 0x85 **es** el byte alto de la lectura de 16 bits
+de 0x84 (su bit 0 es el propio bit de 1,8 V, no una línea).
+
+Orden de accesos MMIO, de CMD11 a la comprobación final. Windows: desensamblado de la rutina de CMD11 y cambio a 1,8 V, la rutina de envío de comando (envío de comando), la rutina «poner reloj de SD» y la rutina de programación del reloj de SD
+[SEGURO]. Linux: código de `alcor.c` de esta rama.
+
+| # | Windows | Linux (uhs=50, uhs_win=0) | Diferencia |
+|---|---|---|---|
+| 0 | **Antes** de CMD11 (en la rutina de enumeración completa de la tarjeta SD): pads Sdr100 0x7b/0x7c/0x7d = 0x43/0x04/0x00 (8 bits), reloj de identificación en marcha | Pads Sdr25 (0x01/0x00/0x00) | **Pads distintos durante CMD11** → `uhs_win` bit 1 |
+| 1 | Comando sin datos: `0x83 = 0x80` (8), `0x23 = 0x4B` (8), `0x24 = arg` (32, big-endian), `0x81 = 0x60` (8) | `0x23 = 0x4B`, `0x24 = arg` (32 BE), `0x81 = 0x60`; **no** escribe 0x83 | Windows escribe 0x83 = 0x80 antes de cada comando sin datos; Linux lo deja como esté (0 tras una transferencia de datos). Es el mismo valor que el cambio escribe después, así que probablemente irrelevante aquí |
+| 2 | Tras la R1: espera 20 µs (`retardo entre comandos de inicialización (µs)`; CMD11 solo si `SwitchVoltageHaveDelay` = 1, por defecto sí) | `cmd_delay_us` = 20 µs **antes** de cada comando a reloj de identificación; nada después | Irrelevante (20 µs) |
+| 3 | Lee 0x84 **en 16 bits** y exige `& 0x800F == 0` | `card_busy`: dos lecturas de 8 bits (0x84 y 0x85) y el mismo criterio | Ancho distinto; el resultado es el mismo (comprobado en el log) |
+| 4 | `0x83 = 0` (8 bits). **No** toca 0x72: el reloj de identificación sigue programado | El núcleo hace `set_ios(clock=0)` = **`0x72 = 0`** (16 bits) antes de llamar al driver; después `0x83 = 0` | **Linux pone a 0 el registro del reloj, Windows no.** |
+| 5 | espera **1 ms** (`KeDelayExecutionThread`) | `msleep(1)` | igual |
+| 6 | **`0x85 = 0x01`** (8 bits, byte completo) | igual (8 bits, byte completo) | igual. Ninguno de los dos lee 0x85 después de escribirlo, salvo el diagnóstico de Linux (que lo lee y vale 0x01) |
+| 7 | espera **1 ms** | `msleep(1)` | igual |
+| 8 | `0x83 = 0x80` (8 bits) | igual | igual |
+| 9 | **Inmediatamente** `la rutina «poner reloj de SD»(1)`: pads Sdr25 (0x7b-0x7d, 8 bits), PLL perfil 400 (0x1a6 16 bits = 0x5e35, 0x1aa 8 bits = 0x40), **0x88 = 0** (8 bits) y **0x72 = 0xC701** (16 bits) | No hace nada más dentro de la llamada; el núcleo espera 10 ms con el reloj parado, luego `set_ios(400 kHz)`: pads Sdr25, PLL 0x1a6/0x1aa, **0x72 = 0xC701 y después 0x88 = 0** | **(a)** Linux reanuda el reloj ~10 ms más tarde que Windows (→ `uhs_win` bit 0). **(b)** El orden de 0x72 y 0x88 está invertido en Linux (no afecta a 400 kHz ni a 100 MHz, donde 0x88 vale 0 en ambos) |
+| 10 | espera **10 ms** con el reloj ya en marcha | núcleo: 1 ms con el reloj en marcha + `uhs_check_ms` (def. 10) dentro de `card_busy` | Equivalente con `uhs_check_ms` ≥ 10 |
+| 11 | Lee 0x84 (16 bits), exige `== 0x800F`. **No lee nada más** (ni 0x85, 0x83, 0x72) | igual, con lecturas de 8 bits | igual |
+| — | Interrupciones: el comando se completa por IRQ + DPC | igual (hilo de IRQ) | — |
+
+Preguntas concretas:
+- **¿Hay algún registro legible que confirme el 1,8 V del host?** En NOTAS y en el binario **no**: el único registro de tensión es 0x85 bit 0, y
+  Windows nunca lo relee. Que Linux lo lea a 1 solo demuestra que el bit se guardó. No hay bit de estado de regulador, de «PG» ni de nivel de
+  señal. [SEGURO que Windows no lo lee; NO DETERMINADO si el chip tiene alguno]
+- **¿Windows escribe 0x85 con acceso de 8 bits?** Sí: `mov byte [mmio+0x85]` (la escritura de 0x85 de esa rutina). Linux también (`writeb`). No se pisa 0x84 ni 0x86. [SEGURO]
+- **Diferencias reales que quedan:** 4/9(a) (0x72 a 0 y reanudación tardía) y 0 (pads durante CMD11) y 9(b) (orden 0x88/0x72). Las dos
+  primeras se pueden probar con `uhs_win` (bits 0 y 1); 9(b) no se ha tocado porque no cambia ningún valor en estos modos.
+- Diagnóstico para comparar: `uhs_diag=1` vuelca en el log todos los accesos MMIO (con ancho y tiempo) desde CMD11 hasta la comprobación final y el
+  estado de 0x83, 0x72, 0x88, 0x86, 0x69, 0x70, 0x7a, 0x82, pads y PLL.
+
 ## 9. Dudas abiertas
 
 - [NO CLARO] Qué valor de `REV` (MMIO 0x7f con función 0) da tu chip, y por tanto si es la variante A o la B. Todo el §1 depende de ello.
