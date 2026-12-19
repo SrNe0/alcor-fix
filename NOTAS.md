@@ -732,6 +732,34 @@ relación temporal con ACMD41, CMD11 o 0x85 en el código. Que sea necesario par
 la escribe siempre, también con la tarjeta en 3,3 V). Como no hay otro momento en el que Windows escriba 0xF1, la prueba equivalente es poner el bit **en el
 arranque (hw_init, antes de la primera inicialización de tarjeta)** y no alrededor de CMD11.
 
+### 8.11 Registros que difieren en el diff Linux/Windows (log 164512): todas las escrituras de Windows
+
+Búsqueda de **escrituras MMIO** a 0x50-0x57, 0x6C, 0x6E, 0x80, 0x82, 0xB4 y 0xB6 en el descompilado de `AmPeStorU.sys` (los accesos a esos desplazamientos
+sobre estructuras de contexto, p. ej. en una rutina sobre estructuras de contexto o otra rutina sobre estructuras de contexto, se descartaron a mano). `uhs_win` = parámetro de Linux que lo replica (restaura al
+descargar y al agotar `uhs_tries`; se vuelve a aplicar al quitar la tarjeta).
+
+| Reg. | Windows lo escribe en | Valor / condición (claves) | Momento | ¿Qué dice el diff? | Réplica |
+|---|---|---|---|---|---|
+| **0x50** | nadie | — | — | iguales (0x20) | — |
+| **0x51** | la rutina de LED (encendido/apagado) (`3` si el argumento ≠ 0, si no 0) y la rutina de LED (con argumento) (`(arg<<2)\|1`); los llaman el hilo del LED el hilo del LED y el arranque/reanudación la rutina de reanudación, y la rutina de entrada en D3 (a 0 en D3). Solo si `LED desactivado` = 0 y el chip es de la clase 0xee4 | `LED sin tarjeta` / `LED sin E/S` | Continuo (hilo del LED, según actividad), y arranque | Win 0x03, Linux 0x00 | `uhs_win` bit 4 (0x51 = 0x03). **[PROBABLE]** es el LED de actividad (el header de Linux ya lo llama «LED ctrl?»); sin relación eléctrica con UHS |
+| **0x52** | **la rutina de ajuste inicial de 0xF1** (arranque y reanudación): `0x52 = 0x04`, o **`0x14`** si chip clase 0xebd+0xebe y `RTD3: política de dispositivo nuevo{New,Old}Polling` ≠ 0 (OldPolling = 1 por defecto: **sí**); si el chip es el 0x21 (0xeb9) lo pisa con 0 ó 0x10 según `control de apagado`. la rutina de ajuste inicial del PLL (`\|= 4`, solo variante A). la rutina de entrada en D3 en D3: bits 1:0 solo si ambos polling = 0 (con el valor por defecto escribe 0xF8 = 0xEC y **no** toca 0x52) | **0x14** en este equipo | Arranque/reanudación | Win 0x10, Linux 0x00 | Ver «Por qué 0x52 se lee 0x00» abajo. `uhs_win` bit 2 |
+| **0x53** | **la rutina de latencia LTR** (arranque/reanudación, tras las latencias LTR, solo si `DevCtl2.LTR_EN` del dispositivo y `ajustes LTR...` ≠ por defecto) y la rutina de entrada en D3 (D3): **0x01** en variante B (0x10 en A) | — | Arranque, D3 | Win 0x00, Linux 0x10 (valor de reset del chip) | `uhs_win` bit 3. 0x01 parece un *disparador* que se borra solo (Windows lo lee a 0); Linux nunca lo escribe y deja el 0x10 de fábrica |
+| **0x54 / 0x56** (16 bits; 0x55 y 0x57 son sus bytes altos) | la rutina de latencia LTR | **0x9008** (snoop) y **0x9005** (no-snoop) = (req<<15)\|(escala<<10)\|valor, y config PCIe 0x104 = 0x90059008 | Arranque/reanudación, solo si `LTR_EN` | Win 90xx, Linux 10xx (falta el bit «requerido», bit 15) | `uhs_win` bit 3. **[PROBABLE]** gestión de energía (LTR); sin relación con UHS |
+| **0x6C / 0x6E** | la rutina de longitud de transferencia (la rutina de longitud de transferencia) y la rutina de longitud de transferencia de Memory Stick | longitud en bytes de la transferencia en curso (32 bits) | Por petición | Win 0x40 (64 B: última transferencia = bloque de 64 B), Linux 0x00020000 (128 KiB) | **Estado**, no configuración. Sin réplica |
+| **0x80** | **nadie** (los «0x80» del descompilado son campos del contexto, comprobado en una rutina sobre estructuras de contexto y otra rutina sobre estructuras de contexto) | — | — | Win 0x28, Linux 0x20 | Registro de solo estado, no escribible por Windows; el bit 3 (0x08) solo lo tiene Windows en SDR104. **[HIPÓTESIS]** indicador de modo UHS/reloj de alta velocidad; sin réplica posible |
+| **0x82** | la rutina de enumeración completa de la tarjeta SD: **0** al comenzar la inicialización (antes del encendido) y en la ruta de error; **0x20 solo tras ACMD6** (bus de 4 bits, con la tarjeta ya a 1,8 V); la rutina de bus de 8 bits (MMC): 0x10 (bus de 8 bits, solo MMC; no aplica); la rutina de restauración del contexto tras un reinicio: restaura la copia del contexto tras un reinicio | — | **No se escribe en el cambio a 1,8 V** | Win 0x20, Linux 0x00 | **Sin discrepancia**: el volcado de Linux se hizo con el bus aún en 1 bit (antes de ACMD6); Linux también escribe 0 mientras el núcleo no pide 4 bits. `set_ios` durante el cambio escribe 0x82 = 0 igual que el estado previo de Windows. **No hace falta ningún bit** |
+| **0xB4 / 0xB6** (0xB4 es de 32 bits) | la rutina de máscara de interrupciones de Memory Stick (0x003D00FA), llamado desde la rutina de arranque de Memory Stick (arranque y camino de Memory Stick) / la rutina de máscara de interrupciones de Memory Stick (a 0) y la rutina de entrada en D3 (a 0) | máscara de interrupciones del lado **Memory Stick** | Arranque | Win 0x003D003A, Linux 0 | **No se replica**: no hay controlador de MS en Linux y habilitar sus interrupciones sin manejador puede dejar una IRQ compartida sin atender. [PROBABLE] sin relación con SD/UHS |
+
+**Por qué 0x52 se lee 0x00 en Linux** (pregunta del usuario) [SEGURO el código, PROBABLE la semántica]: es un registro de **8 bits** (Windows lo escribe con `mov byte`). Windows escribe
+**0x14** y lo lee de vuelta como **0x10**: el **bit 2 (0x04) no es de estado**, es un pulso que se borra solo. Linux (`chip_init B`) escribe 0x04 y lo lee como 0x00, el mismo
+comportamiento. Lo que Linux no tiene es el **bit 4 (0x10)**: NOTAS 2.10 decía «0x52 = 0x04 (sin RTD3)» pero en la rutina real el 0x10 se suma cuando el chip es de la
+clase 0xebd+0xebe y alguna de las claves `RTD3: política de dispositivo nuevo*Polling` es ≠ 0, que es el caso por defecto (OldPolling = 1). **Nada lo pisa después** en este equipo (la ruta de D3 con
+el valor por defecto escribe 0xF8, no 0x52). Es el mismo grupo de opciones que el bit 1 de 0xF1 (§8.10): configuración de la política RTD3 «polling antiguo».
+
+**Resumen**: de todas las diferencias, **ninguna es un registro de señalización de UHS**. Las únicas escrituras de Windows que Linux no hace son configuración de
+energía/LED/Memory Stick (0x51, 0x52 bit 4, 0x53, 0x54/0x56, 0xB4). Lo que sí falta en el cambio a 1,8 V es el reloj (§8.9: 0x72 a 0 durante unos 40 ms en Linux, con
+`uhs_diag` +20 ms; Windows ~2 ms), que se prueba con `uhs_win` bit 0.
+
 ## 9. Dudas abiertas
 
 - [NO CLARO] Qué valor de `REV` (MMIO 0x7f con función 0) da tu chip, y por tanto si es la variante A o la B. Todo el §1 depende de ello.
