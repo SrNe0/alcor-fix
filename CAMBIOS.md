@@ -291,3 +291,30 @@ Cuatro pruebas `DMA OK` (1, 2, 16 y 30 páginas): `irq_buf_pio=0`, `irq_dma_end=
 Con 1 s total, la primera escritura en una zona (720 ms por el borrado) quedaba al borde y una tarjeta más lenta daría un `-ETIMEDOUT` espurio que el reintento del núcleo repetiría. `mmc_set_data_timeout()` limita el timeout de datos de una escritura SD a 3 s, así que las escrituras usan `ALCOR_DMA_WATCHDOG_WRITE_MS = 3000` y además el watchdog **se re-arma tras cada página** re-armada con éxito: el límite es «3 s sin progreso», no «3 s la petición entera» (una de 60 páginas con pausas de la tarjeta no tiene por qué caber en 3 s). Las lecturas conservan 1 s sin cambios. Coste: un fallo real de escritura se detecta en ≤ 3 s en lugar de 1 s. No se usa `data->timeout_ns` (el valor del núcleo es el máximo 3 s de todos modos y depende de la tarjeta).
 ### 17.4 `bench.sh`
 El encabezado indica si hay DMA en escrituras (`use_dma=1`) o solo en lecturas, y `informe_dma` imprime la línea de contadores de **cada** fase (también la de escritura) siempre que `use_dma != 0`, incluso con 0 peticiones (así se ve que esa fase fue PIO). Probado en seco con la función aislada (use_dma 0/1/2); no se ejecutó bench.sh completo (necesita la tarjeta).
+
+## Decimoctava tanda: resumen de la fase de velocidad y cierre (`alcor-fix-0.2`)
+
+### 18.1 Resumen de la fase de velocidad (de `f2736fc` a `alcor-fix-0.2`)
+| | PIO | DMA (`use_dma=1`) |
+|---|---|---|
+| Lectura 100 MB | 1,35 MB/s | **16,26 MB/s** (≈12×) |
+| Escritura 100 MB | 3,76 MB/s | **4,25 MB/s** |
+| IRQ en escritura de 100 MB | 412 233 | 28 711 |
+Medido con `bench.sh` (log `20261219-145921`): 875 peticiones y 25 600 páginas por DMA por fase, fallbacks 0, discrepancias de puntero/contador 0, EIO 0, 0 errores del kernel, sha256 correcto en las tres fases.
+Qué se hizo, en orden: contadores de diagnóstico (`pio_stats`) y `bench.sh` para medir; DMA «de estilo 6621» por páginas (contador MMIO 0x05 y luego dirección 0x00) en vez del ADMA; **no escribir MMIO 0x0c** (causó el reinicio del chip del log `130229`); pruebas armadas de una sola petición (`dma_arm`, `dma_prueba.sh`) con IRQ por tipo y comparación por hash; descubrimiento de que **MMIO 0x00 es el puntero vivo del motor** (no se compara con la dirección escrita: en cada `DMA_END` vale página+0x1000); `dma_max_pages` y re-armado por página con fallo rápido `-EIO`; modo de producción de lecturas (`use_dma=2`); seguridad (`use_dma` se fuerza a 0 sin IOMMU de traducción, `probar.sh` lo exige); escritura armada (`dma_arm_write`, `dma_prueba_escritura.sh` con copia y restauración); `use_dma=1` en producción con watchdog de escrituras de 3 s por página; correcciones de `remove` (orden), del bloqueo de udev durante las pruebas (el DKMS 0.1 cargado por udev causaba los `rmmod` colgados y los -110 aparentes) y de INTx tras `0xffffffff`.
+Lo que sigue **por hacer / abierto**: la escritura no gana mucho porque el cuello es la tarjeta (programación de la flash), no el bus; no se probó `use_dma=1` con otras tarjetas (solo la SDHC de pruebas); UHS sigue desactivado; NOTAS no dice nada del re-armado ni de `DMA_END` (todo es medido).
+
+### 18.2 `bench.sh`: métricas por bloque con DMA
+`rd_blocks`/`wr_blocks` solo cuentan bloques PIO (con DMA salían «bloques=2» y 353 182 µs/bloque en el handler). El denominador pasa a ser `data_blocks` (bloques de 512 B de todas las peticiones, PIO y DMA); `ioread32_rep`/`iowrite32_rep` por bloque siguen usando los bloques PIO, que es lo que miden. Probado en seco con la función aislada y los números del log 145921.
+
+### 18.3 Rama `velocidad` → `master`, `.gitignore` y binarios
+Se integra `velocidad` en `master`. Se deja de versionar `src/*.ko`, `*.o`, `.*.cmd`, `*.mod*`, `Module.symvers`, `modules.order` (siguen en disco, `.gitignore` nuevo; `logs/` nuevos también se ignoran, los ya versionados se conservan).
+
+### 18.4 DKMS 0.2 y modprobe.d
+`ALCOR_FIX_VERSION` = `alcor-fix-0.2` (la ABI entre los módulos no cambia: `alcor-fix-abi-2`). `dkms/alcor-au6625-0.2/` sincronizado con `src/` (idéntico: mismo `srcversion` al compilarlo como lo hará DKMS en un directorio temporal), `PACKAGE_VERSION="0.2"` y sin la línea `CLEAN=` (DKMS ya limpia por defecto; la del paquete 0.1 apuntaba a `make clean` en un directorio que DKMS gestiona). `dkms/sincronizar.sh` apunta a 0.2. Propuesta de `/etc/modprobe.d/alcor-fix.conf`: `dkms/modprobe-alcor-fix.conf` (`options alcor use_dma=1`; el módulo fuerza `use_dma=0` sin IOMMU de traducción). **No instalado**: el equipo ya arranca con `intel_iommu=on` (comprobado en `/proc/cmdline`).
+
+### 18.5 Valores por defecto para uso diario (revisión, sin cambios de código)
+`trace=0`, `pio_stats=0`, `dma_solo_armado=0`, `dma_arm=dma_arm_write=0`, `dma_ptr_strict=0`; los `dev_info` por petición («DMA armado…», «DMA armado terminado…») solo salen en la petición armada del diagnóstico; el resto de trazas son `dev_dbg`. El arranque deja: `alcor-fix: CHIP=0x25 REV=0xb8 variante B (B2)` (alcor_pci), `alcor-fix: IOMMU en traduccion (dominio tipo 0x…); DMA permitido` (alcor) y las de `mmc0` del núcleo. `pwr_off_ms=100`, `pwr_settle_ms=50`, `detect_delay_ms=200` ya eran los medidos. El `initramfs` no contiene `alcor` (`lsinitrd`), así que `modprobe.d` no exige regenerarlo.
+
+### 18.6 `README.md` y `UPSTREAM.md`
+`README.md` (instalar, verificar, volver a PIO, desinstalar, requisito `intel_iommu=on` y cómo comprobarlo) y `UPSTREAM.md` (lista de parches candidatos por separado, ordenados por madurez: orden de `remove`, workqueue, debounce, INTx, serie AU6625; nada enviado).
