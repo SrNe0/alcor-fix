@@ -318,3 +318,33 @@ Se integra `velocidad` en `master`. Se deja de versionar `src/*.ko`, `*.o`, `.*.
 
 ### 18.6 `README.md` y `UPSTREAM.md`
 `README.md` (instalar, verificar, volver a PIO, desinstalar, requisito `intel_iommu=on` y cómo comprobarlo) y `UPSTREAM.md` (lista de parches candidatos por separado, ordenados por madurez: orden de `remove`, workqueue, debounce, INTx, serie AU6625; nada enviado).
+
+## Decimonovena tanda (rama `peticiones`): tamaño de las peticiones (`max_blk_count`)
+
+### 19.1 Medición que motiva el cambio
+Samsung EVO Select U3 239 GB (SDXC, High Speed 50 MHz), dos adaptadores, `use_dma=1`, 100 MB: escritura 11,37 / 11,02 MB/s, lectura 20,08 / 20,72 MB/s, 3/3 sha256 OK, 0 fallbacks, 0 errores. La lectura está en el techo práctico de High Speed (~25 MB/s). Hipótesis para la escritura: 875 CMD25 por 100 MB (peticiones de 117 KiB), cada una con CMD12 y espera de ocupado de la tarjeta. **Es una hipótesis**: se comprobará con `bench.sh` (bytes por petición) y la escritura con peticiones mayores.
+
+### 19.2 Diagnóstico: de dónde salen los límites
+- `alcor.c` (7.3.9, `linux-7.3.9/alcor.c:1060-1077`; en `src/alcor.c` igual): `max_blk_count = 240`, `max_req_size = 240 × 512 = 122880 B`, `max_seg_size = 4096`, `max_segs = AU6601_MAX_DMA_SEGMENTS = 64`. El comentario del código original dice: «El hardware hace DMA de 4096 bytes a/desde una sola dirección… **La petición entera se limita a 240 sectores, igual que el driver original del fabricante**». Es decir: **240 es una elección del driver copiada del fabricante, no un límite medido ni documentado del chip.** `max_seg_size = 4096` sí es del modo SDMA (una página por armado) y `max_segs = 64` (256 KiB) no es el factor limitante hoy (240 bloques son 30 páginas).
+- **Lo que dice NOTAS** (§4, l.310-311 y l.324): contador de páginas en **MMIO 0x05, 16 bits** (hasta 65 535 páginas = 256 MiB por armado) y, en el ADMA, cada entrada = {nº de páginas de 4 KiB del fragmento (16 bits bajos), dirección}; MMIO 0x6c = «tamaño, como mucho 0x200 por bloque» (para PIO). **Lo que NO dice:** ningún registro de «número de bloques» (el chip no lo tiene en lo descrito: la longitud es el tamaño en 0x6c), el **ancho de 0x6c** cuando se usa para DMA (el driver ya escribe ahí `páginas × 0x1000` en 32 bits; 240 bloques = 0x1E000 son 17 bits y funcionan), ni ningún `MaxTransferLength` (INF o código de Windows): no aparece en NOTAS.md. El límite real del hardware **no está documentado en NOTAS**: se descubre por escalera de pruebas.
+- **Qué pasa si se supera el límite real.** El único candidato es el ancho de 0x6c (el contador 0x05 vale 1 en cada armado y 16 bits sobran). Hipótesis sin medir: los bits altos se pierden (la longitud se trunca). Consecuencias, por riesgo:
+  1. *Fuera de la zona o de RAM:* **no es posible** con el diseño actual. El chip solo puede mover la página que se le arma (contador = 1) y la IOMMU solo mapea esas páginas; una escritura a la tarjeta termina con el `CMD12` de la petición, así que no se alcanzan bloques posteriores a los que pide el `arg`+`blocks`. El peor caso es dentro de la zona pedida.
+  2. *Longitud truncada (el chip termina antes):* llega `DATA_END` con páginas sin armar. **Antes no se detectaba** (`bytes_xfered = blocks × blksz` sin más): una escritura habría dejado datos incompletos en la tarjeta sin error. **Ahora sí** (19.3): `-EIO`, contador `stat_dma_eio` y mensaje «el chip terminó con N de M páginas sin armar».
+  3. *Longitud no truncada pero superior (no puede ocurrir por el ancho; sería el chip esperando más páginas):* el watchdog (1 s lecturas, 3 s escrituras, ambos por página) da `-ETIMEDOUT`.
+  4. *Caso residual no detectable por el driver:* el chip termina justo tras la página N−1 con la N ya armada (queda `sg_count = 0`). Lo detecta el hash (`dma_prueba*.sh` comparan por página y `bench.sh` el sha256).
+  La escalera de prueba 256 → 512 → 1024 → 2048 bloques cruza cada vez un bit nuevo de 0x6c (bits 18, 19, 20, 21), así que un truncado aparecería en el primer valor que lo supere.
+
+### 19.3 Cambios en `alcor.c` (por defecto nada cambia)
+- Parámetro `max_blk_count` (uint, 0444, **def. 240**): bloques de 512 B por petición. Se redondea hacia abajo a múltiplo de 8 (páginas completas) y se limita a 8..**2048** (1 MiB, 256 páginas; 21 bits en 0x6c). Es un tope conservador mío, no del hardware: subirlo exige evidencia de las pruebas. Con valores > 240 sale un `dev_warn` «EXPERIMENTAL».
+- `max_segs = max(64, max_blk_count/8)` (una página por segmento; con 240 sigue siendo 64), `max_req_size = max_blk_count × 512`. El re-armado por página no cambia. `dma_max_pages` (solo modo armado) ya no tiene tope fijo de 64 sino `max_segs`.
+- **Red de seguridad nueva** en `alcor_finish_data()`: una petición que hizo DMA, sin error y con páginas sin armar termina con `-EIO` (ver 19.2, punto 2). Antes quedaba como éxito.
+- El watchdog de DMA se **re-arma en cada página también en lecturas** (antes solo en escrituras): el límite es «1 s sin progreso», no «1 s la petición entera», necesario para peticiones de 1 MiB en una tarjeta lenta. Con peticiones de 240 bloques el efecto es solo no matar una lectura lenta que avanza.
+
+### 19.4 `dma_prueba.sh` y `dma_prueba_escritura.sh`
+El tamaño máximo ya no es 122880 fijo: `tam_max_bytes()` (en `dma_prueba.sh`, compartida) = `max_blk_count/8×4096` del módulo cargado (240 si el módulo no tiene el parámetro), recortado por `/sys/block/<dev>/queue/max_sectors_kb` (si no, el bloque del nucleo partiría la E/S en varias peticiones y la «armada» no sería la de TAMANO bytes → NO EJECUTADO). **Probado en seco** (archivo de 8 MiB y mocks): 240 bloques rechaza 1 MiB y acepta 122 880 B; 2048 bloques con cola de 1280 KiB acepta 1 MiB (256 páginas, DMA OK, zona restaurada); con cola de 512 KiB lo rechaza y dice el máximo (524 288); 1024 bloques acepta 512 KiB; un módulo sin el parámetro mantiene 122 880.
+
+### 19.5 `bench.sh`
+Cada fase imprime «bytes por petición»: con DMA `páginas×4096/peticiones DMA` (siempre disponible) y, con `pio_stats=1`, `data_blocks×512/data_reqs` (todas las peticiones con datos). La cabecera incluye `max_blk_count`. Probado en seco con la función aislada (875 pet. → 119 837 B; 100 pet. → 1 MiB; sin DMA → «n/d»).
+
+### 19.6 Procedimiento de pruebas (no ejecutado: necesita hardware)
+En la Kingston Clase 4 (sin datos): `max_blk_count=240` (referencia) y luego 256, 512, 1024, 2048 con `dma_prueba.sh` (lectura) y `dma_prueba_escritura.sh` en zona libre con TAMANO = máximo; después `bench.sh` con cada valor y comparar bytes por petición y MB/s; vigilar `stat_dma_eio`, `-EIO` y el hash. Detenerse en el primer valor que falle: ese revela el ancho de 0x6c. Solo después, la EVO.
