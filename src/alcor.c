@@ -122,6 +122,9 @@ struct alcor_sdmmc_host {
 	unsigned int dma_on:1;
 	unsigned int dma_fallback:1;	/* esta peticion mapeada va por PIO */
 	unsigned int dma_armed_req:1;	/* peticion armada con dma_arm (dma_verify_addr=0) */
+	unsigned int dma_used:1;	/* esta peticion arranco un DMA (a diferencia de dma_on, no se borra en finish_data) */
+	/* IRQ de datos recibidas durante la peticion armada, por tipo (solo diagnostico) */
+	u32 aq_buf, aq_dend, aq_dmaend, aq_cmd, aq_other;
 
 	struct mutex cmd_mutex;
 
@@ -338,6 +341,7 @@ static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
 		if (alcor_data_set_dma(host)) {
 			ctrl |= AU6601_DATA_DMA_MODE;
 			host->dma_on = 1;
+			host->dma_used = 1;
 			alcor_write32(priv, data->sg_count * 0x1000,
 				       AU6601_REG_BLOCK_SIZE);
 			goto start;
@@ -442,6 +446,8 @@ static void alcor_prepare_data(struct alcor_sdmmc_host *host,
 	host->sg_count = data->sg_count;
 	host->dma_fallback = 0;
 	host->dma_armed_req = 0;
+	host->dma_used = 0;
+	host->aq_buf = host->aq_dend = host->aq_dmaend = host->aq_cmd = host->aq_other = 0;
 	dev_dbg(host->dev, "prepare DATA: sg %i, blocks: %i\n",
 			host->sg_count, host->blocks);
 
@@ -530,13 +536,19 @@ static void alcor_request_complete(struct alcor_sdmmc_host *host,
 		mrq->data ? (mrq->data->error ? " (data error)" : " (data ok)") : "");
 
 	if (host->dma_armed_req) {
-		if (host->dma_on)
+		/*
+		 * dma_used y no dma_on: alcor_finish_data() pone dma_on a 0 antes de llegar
+		 * aqui (log 142314: dma_hecho=0 con un DMA que si funciono).
+		 */
+		if (host->dma_used && !mrq->cmd->error &&
+		    !(mrq->data && mrq->data->error))
 			st.dma_armed_done++;
 		dev_info(host->dev,
-			 "alcor-fix: DMA armado terminado: CMD%u arg=0x%08x cmd_err=%d data_err=%d bytes=%u dma_hecho=%d\n",
+			 "alcor-fix: DMA armado terminado: CMD%u arg=0x%08x cmd_err=%d data_err=%d bytes=%u dma_hecho=%d irq_buf_pio=%u irq_data_end=%u irq_dma_end=%u irq_cmd_end=%u irq_otras=%u\n",
 			 mrq->cmd->opcode, mrq->cmd->arg, mrq->cmd->error,
 			 mrq->data ? mrq->data->error : 0,
-			 mrq->data ? mrq->data->bytes_xfered : 0, host->dma_on);
+			 mrq->data ? mrq->data->bytes_xfered : 0, host->dma_used,
+			 host->aq_buf, host->aq_dend, host->aq_dmaend, host->aq_cmd, host->aq_other);
 		host->dma_armed_req = 0;
 	}
 
@@ -909,6 +921,21 @@ static irqreturn_t alcor_irq(int irq, void *d)
 	}
 
 	alcor_write32(priv, status, AU6601_REG_INT_STATUS);
+
+	if (host->dma_armed_req) {
+		if (status & (AU6601_INT_READ_BUF_RDY | AU6601_INT_WRITE_BUF_RDY))
+			host->aq_buf++;
+		if (status & AU6601_INT_DATA_END)
+			host->aq_dend++;
+		if (status & AU6601_INT_DMA_END)
+			host->aq_dmaend++;
+		if (status & AU6601_INT_CMD_END)
+			host->aq_cmd++;
+		if (status & ~(AU6601_INT_READ_BUF_RDY | AU6601_INT_WRITE_BUF_RDY |
+			       AU6601_INT_DATA_END | AU6601_INT_DMA_END |
+			       AU6601_INT_CMD_END))
+			host->aq_other++;
+	}
 
 	tmp = status & (AU6601_INT_READ_BUF_RDY | AU6601_INT_WRITE_BUF_RDY
 			| AU6601_INT_DATA_END | AU6601_INT_DMA_END
