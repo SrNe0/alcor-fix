@@ -152,6 +152,17 @@ static unsigned int uhs_check_ms = 10;
 module_param(uhs_check_ms, uint, 0644);
 MODULE_PARM_DESC(uhs_check_ms, "alcor-fix: UHS: ms de espera antes de comprobar CMD/DAT0-3 en alto tras el cambio a 1,8 V (def. 10, como Windows)");
 
+/*
+ * EXPERIMENTAL. NOTAS 2.10 y 8.2: en la variante B 0xf1 bit 4 sale de 0xeb bit 3 y
+ * en Windows lo puede forzar la clave opción de chip: 1,8 V auxiliar (bit 7 de la clave =
+ * usar su valor). El nombre sugiere "1,8 V auxiliar", pero su efecto NO esta
+ * comprobado [HIPOTESIS]. Con 1: antes del cambio a 1,8 V se pone 0xf1 bit 4 y se
+ * quita al volver a 3,3 V, en el encendido y al descargar. Solo variante B.
+ */
+static bool uhs_aux18v;
+module_param(uhs_aux18v, bool, 0444);
+MODULE_PARM_DESC(uhs_aux18v, "alcor-fix: UHS: poner 0xf1 bit 4 (Aux18vEn) durante 1,8 V (experimental, def. 0)");
+
 static bool force_pio = true;
 module_param(force_pio, bool, 0444);
 MODULE_PARM_DESC(force_pio, "alcor-fix: no usar nunca DMA, solo PIO (def. 1)");
@@ -247,6 +258,7 @@ struct alcor_sdmmc_host {
 	bool			ident_clk;	/* reloj de identificacion activo */
 	unsigned char		cur_power_mode;
 	unsigned char		vchk;		/* VCHK_*: comprobacion de lineas pendiente (CMD11) */
+	bool			aux18_set;	/* uhs_aux18v puso 0xf1 bit 4 (hay que deshacerlo) */
 	bool			tuning;		/* barrido de tuning en curso (timeout de comando de 1 s) */
 	bool			uhs_mode;	/* SDR50 con reloj > 50 MHz activo */
 	bool			uhs_off;	/* UHS desactivado tras un fallo hasta quitar la tarjeta */
@@ -1413,6 +1425,29 @@ static void alcor_set_bus_width(struct mmc_host *mmc, struct mmc_ios *ios)
  * byte 0x85 (AU6601_OPT_CMD_LINE_LEVEL al leerlo); no hay lectura de 16 bits en
  * alcor_pci, asi que se leen los dos bytes.
  */
+#define ALCOR_F1_AUX18V		BIT(4)
+
+static void alcor_aux18v_set(struct alcor_sdmmc_host *host, bool on)
+{
+	struct alcor_pci_priv *priv = host->alcor_pci;
+	u8 v;
+
+	if (!uhs_aux18v || priv->variant != ALCOR_VAR_B)
+		return;
+	v = alcor_read8(priv, AU6625_REG_OPT_F1);
+	if (on && !(v & ALCOR_F1_AUX18V)) {
+		alcor_write8(priv, v | ALCOR_F1_AUX18V, AU6625_REG_OPT_F1);
+		host->aux18_set = true;
+	} else if (!on && host->aux18_set) {
+		alcor_write8(priv, v & ~ALCOR_F1_AUX18V, AU6625_REG_OPT_F1);
+		host->aux18_set = false;
+	} else {
+		return;
+	}
+	dev_info(host->dev, "alcor-fix: UHS: uhs_aux18v: 0xf1 = 0x%02x -> 0x%02x\n", v,
+		 alcor_read8(priv, AU6625_REG_OPT_F1));
+}
+
 static void alcor_uhs_dump(struct alcor_sdmmc_host *host, const char *tag)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
@@ -1718,6 +1753,7 @@ static void alcor_power_on_6625(struct alcor_sdmmc_host *host,
 	struct alcor_pci_priv *priv = host->alcor_pci;
 
 	host->vchk = ALCOR_VCHK_NONE;
+	alcor_aux18v_set(host, false);
 	host->clk_cap = false;	/* un encendido nuevo reinicia la tarjeta: sin limite */
 	alcor_aspm_off(priv, "power on");
 	alcor_trace(priv, "power_on: inicio (clock=%u)", ios->clock);
@@ -1775,6 +1811,7 @@ static void alcor_set_power_mode(struct mmc_host *mmc, struct mmc_ios *ios)
 	switch (ios->power_mode) {
 	case MMC_POWER_OFF:
 		host->vchk = ALCOR_VCHK_NONE;
+		alcor_aux18v_set(host, false);
 		alcor_set_clock(host, ios->clock);
 		/* set all pins to input */
 		alcor_write8(priv, 0, AU6601_OUTPUT_ENABLE);
@@ -1870,6 +1907,7 @@ static int alcor_signal_voltage_switch(struct mmc_host *mmc,
 	switch (ios->signal_voltage) {
 	case MMC_SIGNAL_VOLTAGE_330:
 		host->vchk = ALCOR_VCHK_NONE;
+		alcor_aux18v_set(host, false);
 		alcor_rmw8(host, AU6601_OPT, AU6601_OPT_SD_18V, 0);
 		break;
 	case MMC_SIGNAL_VOLTAGE_180:
@@ -1884,6 +1922,7 @@ static int alcor_signal_voltage_switch(struct mmc_host *mmc,
 		 * lo reanuda 10 ms antes de comprobar; el nucleo espera 10 ms parado
 		 * y 1 ms despues. [HIPOTESIS] que el chip tolera ese reparto.
 		 */
+		alcor_aux18v_set(host, true);
 		alcor_write8(priv, 0x43, AU6601_PAD_DRIVE0);
 		alcor_write8(priv, 0x04, AU6601_PAD_DRIVE1);
 		alcor_write8(priv, 0x00, AU6601_PAD_DRIVE2);
@@ -1908,6 +1947,7 @@ static int alcor_signal_voltage_switch(struct mmc_host *mmc,
 		if (!(alcor_read8(priv, AU6601_OPT) & AU6601_OPT_SD_18V)) {
 			dev_err(host->dev, "alcor-fix: UHS: OPT no quedo en 1,8 V\n");
 			host->vchk = ALCOR_VCHK_NONE;
+			alcor_aux18v_set(host, false);
 			ret = -EIO;	/* el nucleo hace el ciclo de alimentacion (3,3 V) */
 		}
 		break;
@@ -2042,6 +2082,7 @@ static void alcor_hw_uninit(struct alcor_sdmmc_host *host)
 	alcor_write8(priv, 0, AU6601_POWER_CONTROL);
 
 	alcor_write8(priv, 0, AU6601_OPT);
+	alcor_aux18v_set(host, false);
 }
 
 static void alcor_init_mmc(struct alcor_sdmmc_host *host)
