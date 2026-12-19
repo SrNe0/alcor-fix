@@ -121,6 +121,16 @@ static uint max_blk_count = ALCOR_BLK_COUNT_DEF;
 module_param(max_blk_count, uint, 0444);
 MODULE_PARM_DESC(max_blk_count, "alcor-fix: bloques de 512 B maximos por peticion (def. 240 = 30 paginas; multiplo de 8; tope 2048). Valores > 240 son experimentales: probar con dma_prueba*.sh");
 
+/*
+ * UHS-I (NOTAS.md 8). 0 = como siempre (sin UHS, la tarjeta se queda en High
+ * Speed a 3,3 V). 50 = SDR12/SDR25/SDR50 (CMD11, 1,8 V, 100 MHz con tuning).
+ * 104 = reservado para SDR104 (aun no implementado): se trata como 50.
+ * DDR50 no esta soportado (NOTAS 8.3: Windows tampoco lo completa).
+ */
+static int uhs;
+module_param(uhs, int, 0444);
+MODULE_PARM_DESC(uhs, "alcor-fix: UHS-I: 0=desactivado (def.), 50=SDR12/25/50 (experimental), 104=como 50 (SDR104 pendiente)");
+
 static bool force_pio = true;
 module_param(force_pio, bool, 0444);
 MODULE_PARM_DESC(force_pio, "alcor-fix: no usar nunca DMA, solo PIO (def. 1)");
@@ -1347,7 +1357,9 @@ static void alcor_set_timing(struct mmc_host *mmc, struct mmc_ios *ios)
 {
 	struct alcor_sdmmc_host *host = mmc_priv(mmc);
 
-	if (ios->timing == MMC_TIMING_LEGACY) {
+	/* uhs: SDR12 (y cualquier modo a <= 25 MHz) sin bits de flanco, como Windows */
+	if (ios->timing == MMC_TIMING_LEGACY ||
+	    (host->uhs_caps && ios->clock <= 25000000)) {
 		alcor_rmw8(host, AU6601_CLK_DELAY,
 			    AU6601_CLK_POSITIVE_EDGE_ALL, 0);
 	} else {
@@ -1995,6 +2007,19 @@ static void alcor_init_mmc(struct alcor_sdmmc_host *host)
 		 */
 		mmc->caps = MMC_CAP_4_BIT_DATA | MMC_CAP_SD_HIGHSPEED;
 		mmc->caps2 = MMC_CAP2_NO_SDIO | MMC_CAP2_NO_MMC;
+		/*
+		 * Con uhs=50 (o 104) se habilitan SDR12/25/50: ahora si hay
+		 * conmutacion a 1,8 V como Windows (NOTAS 8.1) y tuning (8.5).
+		 */
+		if (uhs == 50 || uhs == 104) {
+			if (uhs == 104)
+				dev_warn(host->dev, "alcor-fix: uhs=104: SDR104 aun no esta implementado, se usa SDR50\n");
+			host->uhs_caps = ALCOR_UHS_CAPS_ALL;
+			mmc->caps |= host->uhs_caps;
+			dev_info(host->dev, "alcor-fix: UHS-I habilitado (SDR12/SDR25/SDR50), experimental\n");
+		} else if (uhs) {
+			dev_warn(host->dev, "alcor-fix: uhs=%d no valido (0, 50 o 104): UHS desactivado\n", uhs);
+		}
 	} else {
 		mmc->caps = MMC_CAP_4_BIT_DATA | MMC_CAP_SD_HIGHSPEED
 			| MMC_CAP_UHS_SDR12 | MMC_CAP_UHS_SDR25 | MMC_CAP_UHS_SDR50
