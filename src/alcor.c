@@ -1563,6 +1563,12 @@ static void alcor_winregs_apply(struct alcor_sdmmc_host *host, bool on, const ch
 			dev_info(host->dev, "alcor-fix: UHS: uhs_win bit2 (%s): 0x52 0x%02x -> 0x%02x\n", why, v,
 				 alcor_read8(priv, AU6625_REG_UNK52));
 		}
+		if (uhs_win & 16) {
+			host->w51_orig = alcor_read8(priv, 0x51);
+			alcor_write8(priv, 0x03, 0x51);
+			dev_info(host->dev, "alcor-fix: UHS: uhs_win bit4 (%s): 0x51 0x%02x -> 0x%02x\n", why,
+				 host->w51_orig, alcor_read8(priv, 0x51));
+		}
 		if (uhs_win & 8) {
 			struct pci_dev *pdev = priv->pdev;
 			u16 dc2 = 0;
@@ -1593,6 +1599,11 @@ static void alcor_winregs_apply(struct alcor_sdmmc_host *host, bool on, const ch
 			}
 		}
 	} else {
+		if (uhs_win & 16) {
+			alcor_write8(priv, host->w51_orig, 0x51);
+			dev_info(host->dev, "alcor-fix: UHS: uhs_win bit4 (%s): 0x51 restaurado a 0x%02x\n", why,
+				 host->w51_orig);
+		}
 		if ((uhs_win & 8) && host->wltr_done) {
 			alcor_write8(priv, host->w53_orig, 0x53);
 			if (host->wcfg_done)
