@@ -53,6 +53,10 @@ static int dma_arm;
 module_param(dma_arm, int, 0644);
 MODULE_PARM_DESC(dma_arm, "alcor-fix: con dma_verify_addr=0, escribir 1 arma el DMA para la siguiente lectura de 4096 B y 1 pagina (se desarma sola)");
 
+static int dma_max_pages = 1;
+module_param(dma_max_pages, int, 0644);
+MODULE_PARM_DESC(dma_max_pages, "alcor-fix: con dma_verify_addr=0, paginas de 4 KiB maximas de la peticion armada (def. 1; tope 64; las siguientes se re-armaran con DMA_END)");
+
 static bool force_pio = true;
 module_param(force_pio, bool, 0444);
 MODULE_PARM_DESC(force_pio, "alcor-fix: no usar nunca DMA, solo PIO (def. 1)");
@@ -124,7 +128,8 @@ struct alcor_sdmmc_host {
 	unsigned int dma_armed_req:1;	/* peticion armada con dma_arm (dma_verify_addr=0) */
 	unsigned int dma_used:1;	/* esta peticion arranco un DMA (a diferencia de dma_on, no se borra en finish_data) */
 	/* IRQ de datos recibidas durante la peticion armada, por tipo (solo diagnostico) */
-	u32 aq_buf, aq_dend, aq_dmaend, aq_cmd, aq_other;
+	u32 aq_buf, aq_dend, aq_dmaend, aq_cmd, aq_other, aq_pages;
+	unsigned int dma_failed:1;	/* no se pudo re-armar una pagina: error de datos inmediato */
 
 	struct mutex cmd_mutex;
 
@@ -222,11 +227,16 @@ static bool alcor_dma_program(struct alcor_sdmmc_host *host, u32 addr)
 	rcnt = alcor_read8(priv, AU6601_DMA_BOUNDARY) |
 	       alcor_read8(priv, AU6601_DMA_BOUNDARY + 1) << 8;
 	raddr = alcor_read32(priv, AU6601_REG_SDMA_ADDR);
-	if (host->dma_armed_req)
+	if (host->dma_armed_req && !host->aq_pages)
 		dev_info(host->dev,
-			 "alcor-fix: DMA armado: CMD%u arg=0x%08x IOVA 0x%08x contador 0x%04x (esperado 1) direccion leida 0x%08x (no se exige)\n",
+			 "alcor-fix: DMA armado: CMD%u arg=0x%08x IOVA 0x%08x contador 0x%04x (esperado 1) direccion leida 0x%08x (no se exige) paginas=%d\n",
 			 host->mrq ? host->mrq->cmd->opcode : 0,
-			 host->mrq ? host->mrq->cmd->arg : 0, addr, rcnt, raddr);
+			 host->mrq ? host->mrq->cmd->arg : 0, addr, rcnt, raddr,
+			 host->sg_count);
+	else if (host->dma_armed_req)
+		dev_dbg(host->dev,
+			"alcor-fix: DMA armado: pagina %u re-armada: IOVA 0x%08x contador 0x%04x direccion leida 0x%08x\n",
+			host->aq_pages + 1, addr, rcnt, raddr);
 	if (rcnt == 1 && (raddr == addr || host->dma_armed_req))
 		return true;
 
@@ -292,24 +302,32 @@ static bool alcor_data_set_dma(struct alcor_sdmmc_host *host)
 	}
 	host->sg = sg_next(host->sg);
 	host->sg_count--;
+	if (host->dma_armed_req)
+		host->aq_pages++;
 	return true;
 }
 
 /*
  * Con dma_verify_addr=0 (solo use_dma=2) solo hace DMA la peticion armada: de
- * lectura, 4096 B y una pagina. Una peticion no elegible no gasta el armado.
+ * lectura, de 1 a dma_max_pages paginas completas de 4 KiB (def. 1). Una peticion no elegible no gasta el armado.
  * Con dma_verify_addr=1 siempre devuelve true (comportamiento normal).
  */
 static bool alcor_dma_gate(struct alcor_sdmmc_host *host, struct mmc_data *data)
 {
 	if (dma_verify_addr || use_dma != 2)
 		return true;
-	if ((data->flags & MMC_DATA_WRITE) || data->sg_count != 1 ||
-	    data->blocks * data->blksz != AU6601_MAX_DMA_BLOCK_SIZE)
+	if ((data->flags & MMC_DATA_WRITE) || data->sg_count < 1 ||
+	    data->sg_count > clamp(dma_max_pages, 1, AU6601_MAX_DMA_SEGMENTS) ||
+	    data->blocks * data->blksz != data->sg_count * AU6601_MAX_DMA_BLOCK_SIZE)
 		return false;
 	if (cmpxchg(&dma_arm, 1, 0) != 1)
 		return false;
 	host->dma_armed_req = 1;
+	/*
+	 * Perro guardian corto: si el chip no vuelve a dar IRQ a mitad de la
+	 * peticion, no esperar los 10 s de send_cmd (timeout -> reset -> error de datos).
+	 */
+	mod_delayed_work(system_dfl_wq, &host->timeout_work, msecs_to_jiffies(1000));
 	return true;
 }
 
@@ -448,6 +466,8 @@ static void alcor_prepare_data(struct alcor_sdmmc_host *host,
 	host->dma_armed_req = 0;
 	host->dma_used = 0;
 	host->aq_buf = host->aq_dend = host->aq_dmaend = host->aq_cmd = host->aq_other = 0;
+	host->aq_pages = 0;
+	host->dma_failed = 0;
 	dev_dbg(host->dev, "prepare DATA: sg %i, blocks: %i\n",
 			host->sg_count, host->blocks);
 
@@ -544,11 +564,12 @@ static void alcor_request_complete(struct alcor_sdmmc_host *host,
 		    !(mrq->data && mrq->data->error))
 			st.dma_armed_done++;
 		dev_info(host->dev,
-			 "alcor-fix: DMA armado terminado: CMD%u arg=0x%08x cmd_err=%d data_err=%d bytes=%u dma_hecho=%d irq_buf_pio=%u irq_data_end=%u irq_dma_end=%u irq_cmd_end=%u irq_otras=%u\n",
+			 "alcor-fix: DMA armado terminado: CMD%u arg=0x%08x cmd_err=%d data_err=%d bytes=%u dma_hecho=%d irq_buf_pio=%u irq_data_end=%u irq_dma_end=%u irq_cmd_end=%u irq_otras=%u paginas=%u rearmadas=%u dma_fallo=%u\n",
 			 mrq->cmd->opcode, mrq->cmd->arg, mrq->cmd->error,
 			 mrq->data ? mrq->data->error : 0,
 			 mrq->data ? mrq->data->bytes_xfered : 0, host->dma_used,
-			 host->aq_buf, host->aq_dend, host->aq_dmaend, host->aq_cmd, host->aq_other);
+			 host->aq_buf, host->aq_dend, host->aq_dmaend, host->aq_cmd, host->aq_other,
+			 host->aq_pages, host->aq_pages ? host->aq_pages - 1 : 0, host->dma_failed);
 		host->dma_armed_req = 0;
 	}
 
@@ -733,10 +754,22 @@ static int alcor_data_irq_done(struct alcor_sdmmc_host *host, u32 intmask)
 		alcor_trf_block_pio(host, false);
 		return 1;
 	case AU6601_INT_DMA_END:
-		if (!host->sg_count)
+		if (!host->sg_count || host->dma_failed)
 			break;
 
-		alcor_data_set_dma(host);
+		if (!alcor_data_set_dma(host)) {
+			/*
+			 * A mitad de peticion no se puede volver a PIO (el chip ya
+			 * esta en modo DMA): error de datos inmediato (-EIO) para
+			 * que mmc_core reintente, en vez de esperar al timeout.
+			 */
+			host->data->error = -EIO;
+			host->dma_failed = 1;
+			dev_err(host->dev,
+				"alcor-fix: DMA: no pude re-armar la pagina siguiente (quedaban %d); -EIO inmediato\n",
+				host->sg_count);
+			return 0;
+		}
 		break;
 	default:
 		dev_err(host->dev, "Got READ_BUF_RDY and WRITE_BUF_RDY at same time\n");
@@ -769,11 +802,11 @@ static void alcor_data_irq_thread(struct alcor_sdmmc_host *host, u32 intmask)
 		return;
 	}
 
-	if (alcor_data_irq_done(host, intmask))
+	if (!host->dma_failed && alcor_data_irq_done(host, intmask))
 		return;
 
 	if ((intmask & AU6601_INT_DATA_END) || !host->blocks ||
-	    (host->dma_on && !host->sg_count))
+	    (host->dma_on && !host->sg_count) || host->dma_failed)
 		alcor_finish_data(host);
 }
 
