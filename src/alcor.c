@@ -163,6 +163,18 @@ static bool uhs_aux18v;
 module_param(uhs_aux18v, bool, 0444);
 MODULE_PARM_DESC(uhs_aux18v, "alcor-fix: UHS: poner 0xf1 bit 4 (Aux18vEn) durante 1,8 V (experimental, def. 0)");
 
+/*
+ * Intentos de cambio a 1,8 V por tarjeta insertada. El nucleo repite hasta 10
+ * veces (con ciclo de alimentacion de ~0,5 s cada uno) mientras el error sea
+ * -EAGAIN; con cualquier otro error del CMD11 deja de pedir S18R y sigue a 3,3 V.
+ * Pasados uhs_tries fallos, el siguiente CMD11 no se envia y se devuelve
+ * -EOPNOTSUPP, lo que corta los reintentos (el nucleo hace el ciclo de
+ * alimentacion y sigue sin UHS). 0 = no limitar (el valor del nucleo).
+ */
+static unsigned int uhs_tries = 3;
+module_param(uhs_tries, uint, 0644);
+MODULE_PARM_DESC(uhs_tries, "alcor-fix: UHS: fallos del cambio a 1,8 V tras los cuales se rinde y sigue en High Speed (def. 3; 0 = reintentos del nucleo, ~10)");
+
 static bool force_pio = true;
 module_param(force_pio, bool, 0444);
 MODULE_PARM_DESC(force_pio, "alcor-fix: no usar nunca DMA, solo PIO (def. 1)");
@@ -259,6 +271,7 @@ struct alcor_sdmmc_host {
 	unsigned char		cur_power_mode;
 	unsigned char		vchk;		/* VCHK_*: comprobacion de lineas pendiente (CMD11) */
 	bool			aux18_set;	/* uhs_aux18v puso 0xf1 bit 4 (hay que deshacerlo) */
+	unsigned int		uhs_fails;	/* cambios a 1,8 V fallidos desde que se inserto la tarjeta */
 	bool			tuning;		/* barrido de tuning en curso (timeout de comando de 1 s) */
 	bool			uhs_mode;	/* SDR50 con reloj > 50 MHz activo */
 	bool			uhs_off;	/* UHS desactivado tras un fallo hasta quitar la tarjeta */
@@ -1103,6 +1116,8 @@ static void alcor_cd_work(struct work_struct *work)
 
 	mutex_lock(&host->cmd_mutex);
 	WRITE_ONCE(host->cd_state, raw);
+	if (!raw)
+		host->uhs_fails = 0;	/* otra tarjeta: UHS vuelve a tener todos sus intentos */
 	if (!raw && host->uhs_off) {
 		/* tarjeta fuera: la siguiente puede volver a intentar UHS */
 		host->uhs_off = false;
@@ -1496,6 +1511,10 @@ static int alcor_card_busy(struct mmc_host *mmc)
 			busy = alcor_lines_all(host, false);
 		else
 			busy = !alcor_lines_all(host, true);
+		if ((vchk == ALCOR_VCHK_LOW) != busy)
+			host->uhs_fails++;
+		else if (vchk == ALCOR_VCHK_HIGH)
+			host->uhs_fails = 0;
 		dev_info(host->dev, "alcor-fix: UHS: lineas CMD/DAT0-3 %s tras %s: %s\n",
 			 vchk == ALCOR_VCHK_LOW ? "en bajo" : "en alto",
 			 vchk == ALCOR_VCHK_LOW ? "CMD11" : "el cambio de tension",
@@ -1632,10 +1651,15 @@ static void alcor_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	alcor_trace(host->alcor_pci, "request: CMD%u arg=0x%08x", mrq->cmd->opcode,
 		    mrq->cmd->arg);
 
-	/* check if card is present then send command and data */
-	if (alcor_get_cd(mmc))
+	if (mrq->cmd->opcode == SD_SWITCH_VOLTAGE && uhs_tries && host->uhs_fails >= uhs_tries) {
+		dev_warn(host->dev, "alcor-fix: UHS: %u cambios a 1,8 V fallidos (uhs_tries): no se envia CMD11, la tarjeta sigue en High Speed a 3,3 V\n",
+			 host->uhs_fails);
+		mrq->cmd->error = -EOPNOTSUPP;
+		alcor_request_complete(host, 1);
+	} else if (alcor_get_cd(mmc)) {
+		/* check if card is present then send command and data */
 		alcor_send_cmd(host, mrq->cmd, true);
-	else {
+	} else {
 		mrq->cmd->error = -ENOMEDIUM;
 		alcor_request_complete(host, 1);
 	}
@@ -1948,6 +1972,7 @@ static int alcor_signal_voltage_switch(struct mmc_host *mmc,
 			dev_err(host->dev, "alcor-fix: UHS: OPT no quedo en 1,8 V\n");
 			host->vchk = ALCOR_VCHK_NONE;
 			alcor_aux18v_set(host, false);
+			host->uhs_fails++;
 			ret = -EIO;	/* el nucleo hace el ciclo de alimentacion (3,3 V) */
 		}
 		break;
