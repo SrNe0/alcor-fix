@@ -255,3 +255,6 @@ En el probe de `alcor` (tras sanear `use_dma`), si `use_dma != 0` se consulta `i
 - Si `PARAMS_ALCOR` lleva `dma_sin_iommu=1`, se omite la comprobación de `iommu_group` (con un AVISO), de modo que el módulo decide (ver 15.3).
 - Tras cargar, si se pidió `use_dma != 0` y `/sys/module/alcor/parameters/use_dma` es otro valor (el módulo lo forzó a 0 por falta de IOMMU de traducción, o por pedir `use_dma=1`), aborta con un mensaje en vez de hacer una «prueba DMA» que en realidad es PIO.
 Probado en seco con un árbol `/sys` falso: `use_dma=2` sin tipo aborta, con `dma_sin_iommu=1` avisa y sigue, con `DMA-FQ` pasa, y sin `use_dma` no hace nada. La comprobación posterior a la carga no se pudo probar sin cargar módulos.
+
+### 15.5 `dma_prueba.sh`: exige el modo armado y muestra los contadores nuevos
+Como `use_dma=2` ya hace DMA en todas las lecturas elegibles, la prueba comparativa solo vale con `dma_solo_armado=1` (o el obsoleto `dma_verify_addr=0`); sin él termina en NO EJECUTADO («compararía DMA con DMA»). Carga recomendada: `PARAMS_ALCOR="use_dma=2 dma_solo_armado=1 pio_stats=1"`. Muestra `stat_dma_ptr_mismatch`, `stat_dma_cnt_mismatch` y `stat_dma_eio` antes/después y avisa si el puntero MMIO 0x00 o el contador 0x05 no valieron lo esperado (no es fallo mientras `dma_ptr_strict=0`). Probado en seco con mocks (armado, producción y modo obsoleto); sin hardware.

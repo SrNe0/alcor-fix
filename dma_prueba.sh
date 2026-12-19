@@ -6,11 +6,13 @@
 #          N      = posicion inicial en unidades de 4096 B (def. 2048 = sector 16384; tambien SKIP=N)
 #        Si dma_max_pages < TAMANO/4096 el script lo sube durante la prueba y lo restaura al salir.
 #
-# Antes: sudo PARAMS_ALCOR="use_dma=2 dma_verify_addr=0 pio_stats=1" ./probar.sh 20
+# Antes: sudo PARAMS_ALCOR="use_dma=2 dma_solo_armado=1 pio_stats=1" ./probar.sh 20
+#        (dma_solo_armado=1 = modo de diagnostico: solo la peticion armada hace DMA; sin el, use_dma=2
+#        hace DMA en todas las lecturas elegibles y esta prueba NO es valida)
 #        (la IOMMU debe estar activa; probar.sh ya lo exige para use_dma != 0)
 #
 # Que hace (NO escribe nada en la tarjeta: solo 'dd if=/dev/mmcblk0', nunca 'of=' a ella):
-#   1. Comprueba que los modulos cargados son los de src/, use_dma=2, dma_verify_addr=0,
+#   1. Comprueba que los modulos cargados son los de src/, use_dma=2, dma_solo_armado=1 (o el obsoleto dma_verify_addr=0),
 #      dma_arm=0 y que el grupo IOMMU de 02:00.0 es DMA o DMA-FQ. Si no, NO EJECUTADO.
 #   2. Lee TAMANO bytes desde la posicion N por PIO (dd iflag=direct) dos veces y guarda el sha256
 #      de cada pagina de 4 KiB (si difieren, o si alguna pagina es todo ceros, NO EJECUTADO).
@@ -169,11 +171,12 @@ principal() {
         echo "$m: srcversion $sv_cargado = src/"
     done
     [ -e "$P/dma_arm" ] && [ -e "$P/dma_verify_addr" ] || { echo "NO EJECUTADO: este alcor no tiene dma_arm/dma_verify_addr (modulo antiguo)."; return; }
-    local ud va ar
+    local ud va ar sa
     ud="$(cat $P/use_dma)"; va="$(cat $P/dma_verify_addr)"; ar="$(cat $P/dma_arm)"
-    echo "use_dma=$ud dma_verify_addr=$va dma_arm=$ar"
-    [ "$ud" = 2 ]  || { echo "NO EJECUTADO: hace falta use_dma=2 (es $ud)."; return; }
-    [ "$va" = N ]  || { echo "NO EJECUTADO: hace falta dma_verify_addr=0 (es $va)."; return; }
+    sa="$(cat $P/dma_solo_armado 2>/dev/null || echo N)"
+    echo "use_dma=$ud dma_solo_armado=$sa dma_verify_addr=$va dma_arm=$ar"
+    [ "$ud" = 2 ]  || { echo "NO EJECUTADO: hace falta use_dma=2 (es $ud; el modulo lo fuerza a 0 sin IOMMU de traduccion)."; return; }
+    { [ "$sa" = Y ] || [ "$va" = N ]; } || { echo "NO EJECUTADO: hace falta el modo armado (carga con dma_solo_armado=1); sin el, TODAS las lecturas elegibles hacen DMA y esta prueba compararia DMA con DMA."; return; }
     [ "$ar" = 0 ]  || { echo "NO EJECUTADO: dma_arm ya vale $ar (armado previo sin consumir); reinicia el modulo."; return; }
     local paginas mp mp_orig
     paginas=$(( SIZE / 4096 ))
@@ -227,6 +230,8 @@ principal() {
     # ---- 3. armado y lectura por DMA
     local antes despues
     antes="$(cat $P/stat_dma_armed_done)"
+    local pm0 cm0 eio0 pm1 cm1 eio1
+    pm0="$(cat $P/stat_dma_ptr_mismatch 2>/dev/null || echo 0)"; cm0="$(cat $P/stat_dma_cnt_mismatch 2>/dev/null || echo 0)"; eio0="$(cat $P/stat_dma_eio 2>/dev/null || echo 0)"
     echo 1 > "$P/dma_arm"
     echo "dma_arm=1; leyendo el mismo bloque por DMA ($paginas paginas) ..."
     h2="$(lee)"; rc=$?
@@ -234,6 +239,7 @@ principal() {
     ar2="$(cat $P/dma_arm 2>/dev/null)"
     echo 0 > "$P/dma_arm" 2>/dev/null
     despues="$(cat $P/stat_dma_armed_done 2>/dev/null)"
+    pm1="$(cat $P/stat_dma_ptr_mismatch 2>/dev/null || echo 0)"; cm1="$(cat $P/stat_dma_cnt_mismatch 2>/dev/null || echo 0)"; eio1="$(cat $P/stat_dma_eio 2>/dev/null || echo 0)"
     bar0_f="$(setpci -s $BDF BASE_ADDRESS_0 2>/dev/null)"
     journalctl --sync >/dev/null 2>&1 || true
     sleep 1
@@ -245,6 +251,7 @@ principal() {
     else jl="$(journalctl -k --since "-2min" -o short-monotonic --no-pager 2>&1)"; fi
     echo
     echo "stat_dma_armed_done: $antes -> $despues     dma_arm tras la lectura: $ar2     BAR0 despues: ${bar0_f:-?}"
+    echo "stat_dma_ptr_mismatch: $pm0 -> $pm1   stat_dma_cnt_mismatch: $cm0 -> $cm1   stat_dma_eio: $eio0 -> $eio1"
     echo "--- journalctl -k (DMAR|AER|DPC|alcor-fix|IOMMU) desde el inicio de la prueba ---"
     grep -Ei 'DMAR|IO_PAGE_FAULT|AER|DPC|alcor-fix|pcieport|iommu|Bus Error' <<<"$jl" | sed 's/ [^ ]* kernel: / /' | cut -c1-230
     echo "--- linea(s) del dev_info de la peticion armada ---"
@@ -334,6 +341,8 @@ principal() {
         [ "$pg_fin" = "$paginas" ] || echo "aviso: el modulo informa paginas=${pg_fin:-?}, se esperaban $paginas."
         [ "$irqdma" = "$paginas" ] || echo "aviso: irq_dma_end=${irqdma:-?}, se esperaban $paginas (una por pagina)."
         [ "$despues" != "$antes" ] || echo "aviso: stat_dma_armed_done no subio ($antes -> $despues)."
+        [ "$pm1" = "$pm0" ] || echo "aviso: el puntero MMIO 0x00 no valio pagina+0x1000 en $(( pm1 - pm0 )) DMA_END (ver 'puntero MMIO 0x00' en el journal)."
+        [ "$cm1" = "$cm0" ] || echo "aviso: el contador MMIO 0x05 no valio 1 en $(( cm1 - cm0 )) re-armados."
         fin "DMA OK" 0
     else
         local dif
