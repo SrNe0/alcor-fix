@@ -82,7 +82,7 @@ MODULE_PARM_DESC(dma_ptr_strict, "alcor-fix: 1=un puntero DMA (MMIO 0x00) distin
 /*
  * Modo de PRODUCCION de lecturas: use_dma=2 hace DMA en todas las lecturas
  * (CMD18) cuyos segmentos son paginas completas de 4 KiB alineadas, hasta el
- * limite de la peticion (max_blk_count=240 -> 30 paginas); el resto, PIO.
+ * limite de la peticion (max_blk_count, def. 240 -> 30 paginas); el resto, PIO.
  * Modo de DIAGNOSTICO (dma_solo_armado=1, o el antiguo dma_verify_addr=0): solo
  * hace DMA la peticion armada con dma_arm, de hasta dma_max_pages paginas.
  */
@@ -102,7 +102,23 @@ MODULE_PARM_DESC(dma_solo_armado, "alcor-fix: use_dma=2 solo en la peticion arma
 
 static int dma_max_pages = 1;
 module_param(dma_max_pages, int, 0644);
-MODULE_PARM_DESC(dma_max_pages, "alcor-fix: SOLO en modo armado: paginas de 4 KiB maximas de la peticion armada (def. 1; tope 64)");
+MODULE_PARM_DESC(dma_max_pages, "alcor-fix: SOLO en modo armado: paginas de 4 KiB maximas de la peticion armada (def. 1; tope max_segs = max_blk_count/8, 64 como minimo)");
+
+/*
+ * Tamano maximo de una peticion (bloques de 512 B). 240 es el valor del driver
+ * original ("igual que el driver del fabricante"): una ELECCION del driver, no un
+ * limite medido del chip. En DMA la peticion llega al chip como bytes en MMIO
+ * 0x6c (ancho no documentado en NOTAS; 240 bloques = 0x1E000 = 17 bits) y el
+ * contador de paginas (0x05) vale 1 en cada armado, asi que el chip nunca puede
+ * pasar de la pagina que se le arma. Tope aceptado: 2048 bloques (1 MiB, 256 paginas;
+ * 21 bits en 0x6c). Se redondea a multiplo de 8 (paginas completas de 4 KiB).
+ * Ver CAMBIOS.md 19.
+ */
+#define ALCOR_BLK_COUNT_DEF	240
+#define ALCOR_BLK_COUNT_MAX	2048
+static uint max_blk_count = ALCOR_BLK_COUNT_DEF;
+module_param(max_blk_count, uint, 0444);
+MODULE_PARM_DESC(max_blk_count, "alcor-fix: bloques de 512 B maximos por peticion (def. 240 = 30 paginas; multiplo de 8; tope 2048). Valores > 240 son experimentales: probar con dma_prueba*.sh");
 
 static bool force_pio = true;
 module_param(force_pio, bool, 0444);
@@ -426,7 +442,7 @@ static bool alcor_dma_gate(struct alcor_sdmmc_host *host, struct mmc_data *data)
 		return false;
 	if (!alcor_dma_solo_armado())
 		return true;
-	if (data->sg_count > clamp(dma_max_pages, 1, AU6601_MAX_DMA_SEGMENTS))
+	if (data->sg_count > clamp(dma_max_pages, 1, (int)mmc_from_priv(host)->max_segs))
 		return false;
 	/* una escritura solo gasta dma_arm_write; una lectura, solo dma_arm */
 	if (cmpxchg((data->flags & MMC_DATA_WRITE) ? &dma_arm_write : &dma_arm, 1, 0) != 1)
@@ -704,6 +720,18 @@ static void alcor_finish_data(struct alcor_sdmmc_host *host)
 	}
 	if (host->dma_used)
 		st.dma_reqs++;
+	/*
+	 * El chip puede terminar antes de lo programado (p. ej. si en 0x6c se
+	 * truncase la longitud): sin esto bytes_xfered diria que llego todo y la
+	 * tarjeta tendria datos incompletos sin ningun error. Quedan paginas sin armar
+	 * => la peticion es un error (el nucleo reintenta).
+	 */
+	if (host->dma_used && !data->error && host->sg_count) {
+		st.dma_eio++;
+		data->error = -EIO;
+		dev_err(host->dev, "alcor-fix: DMA: el chip termino con %d de %u paginas sin armar; -EIO\n",
+			host->sg_count, data->blocks * data->blksz / AU6601_MAX_DMA_BLOCK_SIZE);
+	}
 
 	/*
 	 * The specification states that the block count register must
@@ -888,10 +916,9 @@ static int alcor_data_irq_done(struct alcor_sdmmc_host *host, u32 intmask)
 				host->sg_count);
 			return 0;
 		}
-		/* escrituras: hubo progreso, el limite vuelve a empezar */
-		if (host->data->flags & MMC_DATA_WRITE)
-			mod_delayed_work(system_dfl_wq, &host->timeout_work,
-					 msecs_to_jiffies(ALCOR_DMA_WATCHDOG_WRITE_MS));
+		/* hubo progreso: el limite vuelve a empezar (peticiones grandes) */
+		mod_delayed_work(system_dfl_wq, &host->timeout_work,
+				 msecs_to_jiffies(alcor_dma_watchdog_ms(host->data)));
 		break;
 	default:
 		dev_err(host->dev, "Got READ_BUF_RDY and WRITE_BUF_RDY at same time\n");
@@ -1768,9 +1795,22 @@ static void alcor_init_mmc(struct alcor_sdmmc_host *host)
 	 * The overall request is limited to 240 sectors, matching the
 	 * original vendor driver.
 	 */
-	mmc->max_segs = AU6601_MAX_DMA_SEGMENTS;
+	if (max_blk_count != ALCOR_BLK_COUNT_DEF) {
+		uint v = clamp(round_down(max_blk_count, 8u), 8u, (uint)ALCOR_BLK_COUNT_MAX);
+
+		if (v != max_blk_count) {
+			dev_warn(host->dev, "alcor-fix: max_blk_count=%u no valido (multiplo de 8, 8..%d); uso %u\n",
+				 max_blk_count, ALCOR_BLK_COUNT_MAX, v);
+			max_blk_count = v;
+		}
+		if (v > ALCOR_BLK_COUNT_DEF)
+			dev_warn(host->dev, "alcor-fix: max_blk_count=%u (> %d del driver original): peticiones de hasta %u KiB, EXPERIMENTAL\n",
+				 v, ALCOR_BLK_COUNT_DEF, v / 2);
+	}
+	/* una pagina de 4 KiB por segmento: max_segs debe cubrir la peticion entera */
+	mmc->max_segs = max_t(uint, AU6601_MAX_DMA_SEGMENTS, max_blk_count / 8);
 	mmc->max_seg_size = AU6601_MAX_DMA_BLOCK_SIZE;
-	mmc->max_blk_count = 240;
+	mmc->max_blk_count = max_blk_count;
 	mmc->max_req_size = mmc->max_blk_count * mmc->max_blk_size;
 	dma_set_max_seg_size(host->dev, mmc->max_seg_size);
 	if (use_dma || !force_pio) {
