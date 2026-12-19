@@ -348,3 +348,19 @@ Cada fase imprime «bytes por petición»: con DMA `páginas×4096/peticiones DM
 
 ### 19.6 Procedimiento de pruebas (no ejecutado: necesita hardware)
 En la Kingston Clase 4 (sin datos): `max_blk_count=240` (referencia) y luego 256, 512, 1024, 2048 con `dma_prueba.sh` (lectura) y `dma_prueba_escritura.sh` en zona libre con TAMANO = máximo; después `bench.sh` con cada valor y comparar bytes por petición y MB/s; vigilar `stat_dma_eio`, `-EIO` y el hash. Detenerse en el primer valor que falle: ese revela el ancho de 0x6c. Solo después, la EVO.
+
+## Vigésima tanda: `max_blk_count=2048` permanente y `alcor-fix-0.3`
+
+### 20.1 Resultados en hardware (medidos por el usuario, EVO Select U3 239 GB, `use_dma=1`, `max_blk_count=2048`)
+- Pruebas armadas: lectura de 256 KiB OK (Kingston); escritura de 1 MiB OK en la EVO (16,3 MB/s, 255 páginas re-armadas, zona restaurada). La lectura armada de 1 MiB en la EVO salió `NO EJECUTADO` por páginas de ceros (tarjeta casi vacía; ver 20.4).
+- `bench.sh` (log `20261219-153710`), 100 MB: escritura **16,96 MB/s** (11,0 con 240), lectura **21,23 MB/s** (20,7 con 240); 100 peticiones de 1 MiB, 0 fallbacks, 0 EIO, 3/3 sha256 OK. Confirma la hipótesis de 19.1: la escritura dependía del número de peticiones (875 → 100).
+- Prueba real: copia de 206 MB de archivos variados, `drop_caches`, `diff -r`: idéntica.
+
+### 20.2 Valor por defecto: 240 en el código, 2048 desde `modprobe.d`
+El código conserva `max_blk_count = 240` (el del driver original; comportamiento por defecto sin cambios para quien cargue el módulo sin opciones). El 2048 se activa con `dkms/modprobe-alcor-fix.conf` (`options alcor use_dma=1 max_blk_count=2048`), que lleva en comentarios las cifras medidas y cómo volver a 240 o a PIO. 2048 sigue siendo el **tope** aceptado por el módulo: no hay evidencia del ancho de MMIO 0x6c por encima, y las peticiones mayores no darían más velocidad (la lectura ya está en el techo de High Speed).
+
+### 20.3 DKMS 0.3 (`alcor-fix-0.3`)
+`ALCOR_FIX_VERSION` = `alcor-fix-0.3` (ABI sin cambios: `alcor-fix-abi-2`). `dkms/alcor-au6625-0.3/` sincronizado con `src/` (idéntico; compilado como lo hará DKMS en un directorio temporal: mismo `srcversion` que `src/`); `PACKAGE_VERSION="0.3"`; `dkms/sincronizar.sh` y los README apuntan a 0.3. El `README.md` incluye `max_blk_count`, las cifras con la EVO y cómo revertir.
+
+### 20.4 `dma_prueba.sh`: sugerir una posición con datos
+Con páginas de ceros en el bloque ya no solo aborta: busca hacia adelante, **solo leyendo por PIO**, una ventana de `TAMANO` bytes sin páginas de ceros (8 ventanas contiguas y luego saltos que se duplican; como mucho 24 candidatos y 120 s; sin pasar del final del dispositivo) y escribe el comando exacto (`sudo ./dma_prueba.sh TAMANO N`). Si no hay ninguna, lo dice y pide copiar archivos grandes a la tarjeta. El veredicto sigue siendo `DMA NO EJECUTADO` (no se hace el DMA en una posición distinta de la pedida sin que lo confirmes). Probado en seco con un archivo de 16 MiB (ceros hasta 9,5 MiB y datos después): sugiere N=2656 con 64 KiB y N=2560 con 1 MiB; con todo ceros no sugiere nada. `dma_prueba_escritura.sh` no lo necesita (la zona se elige a mano y se hace copia).
