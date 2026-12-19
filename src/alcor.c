@@ -47,6 +47,32 @@ static unsigned int pwr_settle_ms = 50;
 module_param(pwr_settle_ms, uint, 0644);
 MODULE_PARM_DESC(pwr_settle_ms, "alcor-fix: espera extra al final del encendido (def. 50, medido)");
 
+/*
+ * Diagnostico de velocidad (NO cambia el comportamiento). Con pio_stats=1 se
+ * acumulan contadores globales, legibles en /sys/module/alcor/parameters/stat_*
+ * (tiempos en ns). bench.sh los lee antes y despues de cada medida.
+ */
+static bool pio_stats;
+module_param(pio_stats, bool, 0644);
+MODULE_PARM_DESC(pio_stats, "alcor-fix: acumular contadores de tiempo/IRQ en stat_* (def. 0)");
+
+static struct {
+	u64 irqs, irq_ns;		/* IRQ propias y tiempo total en el handler (hardirq) */
+	u64 irq_buf, irq_dend, irq_dmaend, irq_cmd, irq_wake;
+	u64 thr_runs, thr_ns;		/* hilo de la IRQ */
+	u64 rd_blocks, rd_ns;		/* bloques PIO leidos y tiempo en ioread32_rep */
+	u64 wr_blocks, wr_ns;		/* bloques PIO escritos y tiempo en iowrite32_rep */
+	u64 data_reqs, data_ns, data_blocks;	/* peticiones con datos: pared (cmd -> fin datos) */
+	u64 dma_reqs, dma_pages;
+} st;
+#define ALCOR_STAT(n) module_param_named(stat_##n, st.n, ullong, 0444)
+ALCOR_STAT(irqs); ALCOR_STAT(irq_ns); ALCOR_STAT(irq_buf); ALCOR_STAT(irq_dend);
+ALCOR_STAT(irq_dmaend); ALCOR_STAT(irq_cmd); ALCOR_STAT(irq_wake);
+ALCOR_STAT(thr_runs); ALCOR_STAT(thr_ns);
+ALCOR_STAT(rd_blocks); ALCOR_STAT(rd_ns); ALCOR_STAT(wr_blocks); ALCOR_STAT(wr_ns);
+ALCOR_STAT(data_reqs); ALCOR_STAT(data_ns); ALCOR_STAT(data_blocks);
+ALCOR_STAT(dma_reqs); ALCOR_STAT(dma_pages);
+
 enum alcor_cookie {
 	COOKIE_UNMAPPED,
 	COOKIE_PRE_MAPPED,
@@ -81,6 +107,7 @@ struct alcor_sdmmc_host {
 	int sg_count;
 
 	u32			irq_status_sd;
+	u64			req_t0;		/* pio_stats: inicio de la peticion con datos */
 	u16			last_sel;	/* ultimo 0x72 escrito (0 = ninguno) */
 	bool			ident_clk;	/* reloj de identificacion activo */
 	unsigned char		cur_power_mode;
@@ -164,6 +191,8 @@ static void alcor_data_set_dma(struct alcor_sdmmc_host *host)
 
 
 	addr = (u32)sg_dma_address(host->sg);
+	if (pio_stats)
+		st.dma_pages++;
 
 	alcor_write32(priv, addr, AU6601_REG_SDMA_ADDR);
 	host->sg = sg_next(host->sg);
@@ -211,6 +240,7 @@ static void alcor_trf_block_pio(struct alcor_sdmmc_host *host, bool read)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
 	size_t blksize, len;
+	u64 t0;
 	u8 *buf;
 
 	if (!host->blocks)
@@ -240,10 +270,20 @@ static void alcor_trf_block_pio(struct alcor_sdmmc_host *host, bool read)
 
 	buf = host->sg_miter.addr;
 
+	t0 = pio_stats ? ktime_get_ns() : 0;
 	if (read)
 		ioread32_rep(priv->iobase + AU6601_REG_BUFFER, buf, len >> 2);
 	else
 		iowrite32_rep(priv->iobase + AU6601_REG_BUFFER, buf, len >> 2);
+	if (pio_stats) {
+		if (read) {
+			st.rd_blocks++;
+			st.rd_ns += ktime_get_ns() - t0;
+		} else {
+			st.wr_blocks++;
+			st.wr_ns += ktime_get_ns() - t0;
+		}
+	}
 
 	sg_miter_stop(&host->sg_miter);
 }
@@ -292,6 +332,8 @@ static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 	u8 ctrl = 0;
 
 	host->cmd = cmd;
+	if (pio_stats && cmd->data)
+		host->req_t0 = ktime_get_ns();
 	/* NOTAS 2.6 p.13: 20 us entre comandos a reloj de identificacion */
 	if (cmd_delay_us && host->ident_clk)
 		udelay(cmd_delay_us);
@@ -375,6 +417,15 @@ static void alcor_finish_data(struct alcor_sdmmc_host *host)
 	data = host->data;
 	host->data = NULL;
 	host->dma_on = 0;
+
+	if (pio_stats && host->req_t0) {
+		st.data_reqs++;
+		st.data_ns += ktime_get_ns() - host->req_t0;
+		st.data_blocks += data->blocks;
+		if (data->host_cookie == COOKIE_MAPPED)
+			st.dma_reqs++;
+		host->req_t0 = 0;
+	}
 
 	/*
 	 * The specification states that the block count register must
@@ -636,6 +687,7 @@ static irqreturn_t alcor_irq_thread(int irq, void *d)
 {
 	struct alcor_sdmmc_host *host = d;
 	irqreturn_t ret = IRQ_HANDLED;
+	u64 t0 = pio_stats ? ktime_get_ns() : 0;
 	u32 intmask, tmp;
 
 	mutex_lock(&host->cmd_mutex);
@@ -677,6 +729,10 @@ static irqreturn_t alcor_irq_thread(int irq, void *d)
 exit:
 	mutex_unlock(&host->cmd_mutex);
 	alcor_unmask_sd_irqs(host);
+	if (pio_stats) {
+		st.thr_runs++;
+		st.thr_ns += ktime_get_ns() - t0;
+	}
 	return ret;
 }
 
@@ -685,6 +741,7 @@ static irqreturn_t alcor_irq(int irq, void *d)
 {
 	struct alcor_sdmmc_host *host = d;
 	struct alcor_pci_priv *priv = host->alcor_pci;
+	u64 t0 = pio_stats ? ktime_get_ns() : 0;
 	u32 status, tmp;
 	irqreturn_t ret;
 	int cmd_done, data_done;
@@ -722,6 +779,20 @@ static irqreturn_t alcor_irq(int irq, void *d)
 	ret = IRQ_WAKE_THREAD;
 	alcor_mask_sd_irqs(host);
 alcor_irq_done:
+	if (pio_stats) {
+		st.irqs++;
+		st.irq_ns += ktime_get_ns() - t0;
+		if (status & (AU6601_INT_READ_BUF_RDY | AU6601_INT_WRITE_BUF_RDY))
+			st.irq_buf++;
+		if (status & AU6601_INT_DATA_END)
+			st.irq_dend++;
+		if (status & AU6601_INT_DMA_END)
+			st.irq_dmaend++;
+		if (status & AU6601_INT_CMD_END)
+			st.irq_cmd++;
+		if (ret == IRQ_WAKE_THREAD)
+			st.irq_wake++;
+	}
 	return ret;
 }
 

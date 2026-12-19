@@ -91,3 +91,18 @@ MSI (7.A.6), AER (7.A.7), L1SS/LTR/RTD3, 0x0c=0x10, MMC según 0xf3.
 
 ### 8.1 `alcor_after_write`: sin coste con `trace=0`
 Cada `alcor_write8/16/32` tomaba un spinlock con irqs desactivadas y llamaba a `ktime_get_ns()` para anotar la escritura en el anillo de depuración **incluso con `trace=0`**, aunque el anillo solo se lee al detectar un reinicio (que solo se comprueba con `trace=1`). Ahora `alcor_after_write` sale antes si `trace=0`. No cambia ningún valor escrito. Efecto esperado: pequeño (unas 6 escrituras por bloque × decenas de ns), pero es gratis.
+
+### 8.2 Diagnóstico de la velocidad PIO (`pio_stats`; no cambia el comportamiento)
+**Datos de partida.** `logs/20261219-121255.journal.txt`: 99 lecturas (CMD17/18) con mediana de **3,5 ms por CMD18 de 8 bloques (4 KiB), ≈0,44 ms por bloque**, con ~0 ms de coste fijo (un CMD18 de 1 bloque tarda 0,5 ms). En el bus, 512 B a 50 MHz × 4 bits son ~20 µs. Los otros ~420 µs por bloque son del anfitrión. Escritura medida por el usuario: 4 MB/s ≈ 128 µs/bloque; lectura 1,4 MB/s ≈ 365 µs/bloque (razón 3:1).
+
+**Modelo a partir del código (NO medido en el hardware; no puedo cargar módulos).** Por cada bloque leído por PIO el driver hace:
+1. IRQ `READ_BUF_RDY`: 1 lectura de INT_STATUS, 1 escritura de vuelta y **128 lecturas de 32 bits** de MMIO 0x08 (`ioread32_rep`).
+2. IRQ `DATA_END` separada: `alcor_data_irq_done()` sale justo después del caso `READ_BUF_RDY` (`return 1`), así que el `DATA_END` no puede venir en la misma IRQ. Esa segunda IRQ lee INT_STATUS y rearma el bloque siguiente (escribe BLOCK_SIZE y DATA_XFER_CTRL).
+Las lecturas MMIO a un dispositivo PCIe son *non-posted* (la CPU espera la ida y vuelta, ~1–3 µs cada una en memoria UC), y las escrituras son *posted*. ≈130 lecturas × ~3 µs ≈ 0,4 ms: coincide con los 0,44 ms medidos y explica que **leer sea ~3 veces más lento que escribir** (128 escrituras posted por bloque no esperan a la respuesta). Predicción comprobable: `stat_rd_ns / stat_rd_blocks` ≈ 350–400 µs, `stat_irq_buf` ≈ `stat_irq_dend` ≈ bloques, y `data_ns` ≈ `irq_ns` (el tiempo no se pierde en esperas entre IRQ).
+
+**Instrumentación.** `pio_stats=1` (0644) activa contadores globales (`/sys/module/alcor/parameters/stat_*`, ns): IRQ propias y tiempo en el handler, IRQ por tipo (buf/data_end/dma_end/cmd/wake), hilo de la IRQ, bloques y tiempo en `ioread32_rep`/`iowrite32_rep`, y tiempo de pared por petición con datos. `bench.sh` los lee antes y después. Con `pio_stats=0` el coste es una comprobación de un `bool`.
+
+**¿Ineficiencia barata en la lectura PIO?** Solo la de 8.1 (sin efecto apreciable). No hay más:
+- Quitar la segunda IRQ por bloque (releer INT_STATUS dentro del handler en vez de salir) ahorraría una latencia de IRQ (decenas de µs) frente a ~380 µs de lecturas: ≤10 %, y toca la máquina de estados. No lo hago sin medir.
+- Leer con 64 bits para reducir a la mitad las ida y vuelta no es válido: 0x08 es un puerto FIFO y 0x0c es otro registro (`AU6621_DMA_CTRL`); una lectura de 8 bytes leería también 0x0c.
+- Conclusión: el límite es el número de lecturas MMIO por bloque; la solución real es DMA (8.3).
