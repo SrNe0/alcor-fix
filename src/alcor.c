@@ -216,6 +216,7 @@ struct alcor_sdmmc_host {
 	bool			ident_clk;	/* reloj de identificacion activo */
 	unsigned char		cur_power_mode;
 	unsigned char		vchk;		/* VCHK_*: comprobacion de lineas pendiente (CMD11) */
+	bool			tuning;		/* barrido de tuning en curso (timeout de comando de 1 s) */
 };
 
 /*
@@ -663,6 +664,9 @@ static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 			timeout = cmd->busy_timeout;
 		else
 			timeout = 10000;
+		/* NOTAS 8.5 paso 1: durante el tuning Windows usa 1 s por comando */
+		if (host->tuning)
+			timeout = 1000;
 
 		queue_delayed_work(system_dfl_wq, &host->timeout_work,
 				   msecs_to_jiffies(timeout));
@@ -1364,6 +1368,83 @@ static int alcor_card_busy(struct mmc_host *mmc)
 	return !(status & AU6601_BUS_STAT_DAT_MASK);
 }
 
+/*
+ * alcor-fix, NOTAS.md 8.5 (la rutina de tuning): tuning de la fase de muestreo.
+ * Barre las 16 fases en MMIO 0x86[3:0] con una sola prueba de CMD19 por fase
+ * (el nucleo compara los 64 bytes con el patron estandar en mmc_send_tuning()),
+ * con 0x69 = 0x0c durante el barrido, elige el centro del tramo consecutivo de
+ * fases buenas mas largo (empates: el primero; sin dar la vuelta de 15 a 0) y lo
+ * escribe en 0x86[3:0]; despues restaura 0x69. Windows solo ajusta con reloj
+ * > 50 MHz. No se hace la segunda pasada con ACMD13 de Windows (NOTAS 8.5 paso 3,
+ * PROBABLE) ni re-tuning periodico (Windows no lo tiene): el nucleo puede
+ * pedirlo por su cuenta tras un error CRC.
+ */
+#define ALCOR_TUNE_PHASES	16
+#define ALCOR_TUNE_TIMEOUT_CNT	0x0c
+
+static int alcor_execute_tuning(struct mmc_host *mmc, u32 opcode)
+{
+	struct alcor_sdmmc_host *host = mmc_priv(mmc);
+	struct alcor_pci_priv *priv = host->alcor_pci;
+	int ph, best_start = -1, best_len = 0, run_start = -1, chosen;
+	u8 base, saved_cnt, line[ALCOR_TUNE_PHASES + 1];
+	u16 good = 0;
+	int ret = 0;
+
+	if (mmc->ios.clock <= 50000000)
+		return 0;	/* NOTAS 8.5: solo con reloj > 50 MHz */
+
+	mutex_lock(&host->cmd_mutex);
+	saved_cnt = alcor_read8(priv, AU6601_TIME_OUT_CTRL);
+	base = alcor_read8(priv, AU6601_CLK_DELAY) & 0xf0;
+	alcor_write8(priv, ALCOR_TUNE_TIMEOUT_CNT, AU6601_TIME_OUT_CTRL);
+	host->tuning = true;
+	mutex_unlock(&host->cmd_mutex);
+
+	for (ph = 0; ph < ALCOR_TUNE_PHASES; ph++) {
+		mutex_lock(&host->cmd_mutex);
+		alcor_write8(priv, base | ph, AU6601_CLK_DELAY);
+		mutex_unlock(&host->cmd_mutex);
+
+		if (mmc_send_tuning(mmc, opcode, NULL) == 0)
+			good |= BIT(ph);
+	}
+
+	for (ph = 0; ph <= ALCOR_TUNE_PHASES; ph++) {
+		bool ok = ph < ALCOR_TUNE_PHASES && (good & BIT(ph));
+
+		line[ph] = ph == ALCOR_TUNE_PHASES ? 0 : (ok ? 'X' : '-');
+		if (ok && run_start < 0)
+			run_start = ph;
+		if (!ok && run_start >= 0) {
+			if (ph - run_start > best_len) {
+				best_len = ph - run_start;
+				best_start = run_start;
+			}
+			run_start = -1;
+		}
+	}
+
+	mutex_lock(&host->cmd_mutex);
+	host->tuning = false;
+	alcor_write8(priv, saved_cnt, AU6601_TIME_OUT_CTRL);
+	if (best_len) {
+		chosen = best_start + (best_len - 1) / 2;	/* (inicio + fin) >> 1 */
+		alcor_write8(priv, base | chosen, AU6601_CLK_DELAY);
+		dev_info(host->dev,
+			 "alcor-fix: UHS: tuning CMD%u: fases buenas 0x%04x [%s] (0..15), tramo %d-%d, elegida %d\n",
+			 opcode, good, line, best_start, best_start + best_len - 1, chosen);
+	} else {
+		alcor_write8(priv, base, AU6601_CLK_DELAY);
+		dev_err(host->dev, "alcor-fix: UHS: tuning CMD%u FALLIDO: ninguna de las 16 fases es buena\n",
+			opcode);
+		ret = -EIO;
+	}
+	mutex_unlock(&host->cmd_mutex);
+
+	return ret;
+}
+
 static bool alcor_cd_raw(struct alcor_sdmmc_host *host)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
@@ -1727,6 +1808,7 @@ static const struct mmc_host_ops alcor_sdc_ops = {
 	.request	= alcor_request,
 	.set_ios	= alcor_set_ios,
 	.start_signal_voltage_switch = alcor_signal_voltage_switch,
+	.execute_tuning = alcor_execute_tuning,
 };
 
 static void alcor_timeout_timer(struct work_struct *work)
