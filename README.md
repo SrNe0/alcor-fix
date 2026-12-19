@@ -1,15 +1,33 @@
 # alcor-fix: lector SD Alcor AU6625 (PCI 1aea:6625) en Linux
 
 Versión de los módulos `alcor_pci` y `alcor` con soporte del AU6625, hecha a partir de `NOTAS.md`
-(comportamiento del hardware) y del código de Linux 7.3.9. Versión interna **`alcor-fix-0.2`**, paquete
-DKMS **`alcor-au6625` 0.2**. Detalle de cada cambio y su sección de NOTAS en `CAMBIOS.md`.
+(comportamiento del hardware) y del código de Linux 7.3.9. Versión interna **`alcor-fix-0.3`**, paquete
+DKMS **`alcor-au6625` 0.3**. Detalle de cada cambio y su sección de NOTAS en `CAMBIOS.md`.
 
 | Modo | Lectura | Escritura |
 |---|---|---|
 | PIO (`use_dma=0`, el defecto del módulo) | 1,35 MB/s | 3,76 MB/s |
-| DMA (`use_dma=1`) | 16,3 MB/s | 4,25 MB/s |
+| DMA (`use_dma=1`), peticiones de 240 bloques | 16,3 MB/s | 4,25 MB/s |
 
-(medido con `bench.sh`, 100 MB, tarjeta SDHC; sha256 correcto en todas las fases).
+Con una **Samsung EVO Select U3 de 239 GB** (SDXC, High Speed a 50 MHz), `use_dma=1`, 100 MB con `bench.sh`
+(sha256 correcto, 0 fallbacks, 0 EIO):
+
+| `max_blk_count` | Lectura | Escritura | Peticiones de 100 MB |
+|---|---|---|---|
+| 240 (defecto del módulo) | 20,7 MB/s | 11,0 MB/s | 875 (117 KiB) |
+| **2048** (el de `modprobe-alcor-fix.conf`) | **21,2 MB/s** | **17,0 MB/s** | 100 (1 MiB) |
+
+La lectura ya está en el techo práctico de High Speed (~25 MB/s teóricos); la escritura mejoraba por tener
+menos peticiones (cada una cuesta un CMD12 y la espera de ocupado de la tarjeta). Además se copiaron 206 MB de
+archivos variados a la tarjeta con `max_blk_count=2048` y, tras `drop_caches`, `diff -r` los dio idénticos.
+
+### `max_blk_count`
+Bloques de 512 B máximos por petición (parámetro del módulo `alcor`, solo al cargar). **Por defecto en el código:
+240** (conservador, el valor del driver original del fabricante; no es un límite medido del chip). El archivo
+`modprobe-alcor-fix.conf` lo sube a **2048** (1 MiB, el tope aceptado por el módulo); no se ha probado más alto
+porque el ancho del registro de longitud (MMIO 0x6c) no está documentado. Si el chip terminase una transferencia
+antes de lo programado, el módulo lo detecta (`-EIO`, contador `stat_dma_eio`). Para volver a 240: quitar
+`max_blk_count=2048` del archivo de `modprobe.d` y recargar el módulo (ver «Volver a PIO»).
 
 ## Requisito: IOMMU de traducción
 
@@ -33,10 +51,10 @@ Requiere `dkms` y `linux-headers` del kernel en uso. Los módulos de DKMS van a 
 prioridad sobre los del kernel (que no se tocan). Se recompilan solos con cada kernel nuevo.
 
 ```
-sudo dkms remove alcor-au6625/0.1 --all          # solo si tenias la 0.1 instalada
-sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.2
-sudo dkms build alcor-au6625/0.2
-sudo dkms install alcor-au6625/0.2
+sudo dkms remove alcor-au6625/0.2 --all          # solo si tenias la 0.2 (o la 0.1) instalada
+sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.3
+sudo dkms build alcor-au6625/0.3
+sudo dkms install alcor-au6625/0.3
 sudo install -m 644 ~/alcor-fix/dkms/modprobe-alcor-fix.conf /etc/modprobe.d/alcor-fix.conf
 ```
 Aplicar sin reiniciar (con la tarjeta desmontada: `umount` y ningún `mmcblk*` montado):
@@ -50,10 +68,11 @@ No hace falta regenerar el initramfs (`dracut`): `alcor` no está en él. Solo h
 ## Verificar
 
 ```
-dkms status                                          # alcor-au6625/0.2 ... installed
+dkms status                                          # alcor-au6625/0.3 ... installed
 modinfo -n alcor alcor_pci                           # .../updates/dkms/...
-cat /sys/module/alcor/version                        # alcor-fix-0.2
+cat /sys/module/alcor/version                        # alcor-fix-0.3
 cat /sys/module/alcor/parameters/use_dma             # 1 (si sale 0, mira el journal: ¿sin IOMMU?)
+cat /sys/module/alcor/parameters/max_blk_count       # 2048
 journalctl -k -b | grep -E 'alcor|mmc0'              # 2-3 lineas: CHIP/REV, "IOMMU en traduccion", "new ... card"
 ```
 Prueba de velocidad e integridad (sin sudo, tarjeta montada, escribe y borra un archivo temporal en ella):
@@ -65,6 +84,7 @@ Prueba de velocidad e integridad (sin sudo, tarjeta montada, escribe y borra un 
 
 ```
 sudo sed -i 's/use_dma=1/use_dma=0/' /etc/modprobe.d/alcor-fix.conf     # o: sudo rm /etc/modprobe.d/alcor-fix.conf
+# solo volver a peticiones de 240 bloques (sin tocar el DMA): quitar "max_blk_count=2048" del mismo archivo
 sudo rmmod alcor alcor_pci && sudo modprobe alcor                      # con la tarjeta desmontada
 cat /sys/module/alcor/parameters/use_dma                               # 0
 ```
@@ -73,7 +93,7 @@ Con `use_dma=2` se hace DMA solo en lecturas (escrituras por PIO).
 ## Desinstalar
 
 ```
-sudo dkms remove alcor-au6625/0.2 --all
+sudo dkms remove alcor-au6625/0.3 --all
 sudo rm -f /etc/modprobe.d/alcor-fix.conf
 sudo rmmod alcor alcor_pci; sudo modprobe alcor      # vuelven los del kernel
 modinfo -n alcor                                     # .../kernel/drivers/mmc/host/alcor.ko.zst
@@ -87,7 +107,7 @@ Los valores por defecto ya son los de uso diario: `trace=0`, `pio_stats=0`, sin 
 mensajes por petición son `dev_dbg` o solo del modo de diagnóstico armado), `pwr_off_ms=100`,
 `pwr_settle_ms=50`, `detect_delay_ms=200`. Al arrancar con DMA salen solo `alcor-fix: CHIP=… REV=… variante …`,
 `alcor-fix: IOMMU en traduccion … DMA permitido` y los de `mmc0` del núcleo. Parámetros de diagnóstico
-(`dma_arm*`, `dma_solo_armado`, `dma_ptr_strict`, `dma_max_pages`) y los scripts `probar.sh`, `bench.sh`,
+(`dma_arm*`, `dma_solo_armado`, `dma_ptr_strict`, `dma_max_pages`) y, con el valor por defecto 240, `max_blk_count` y los scripts `probar.sh`, `bench.sh`,
 `dma_prueba.sh`, `dma_prueba_escritura.sh` (esta última **escribe en la tarjeta**) solo hacen falta para depurar.
 
 ## Contenido
