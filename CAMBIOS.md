@@ -179,3 +179,12 @@ Los `.ko` están versionados en git. `probar.sh` aborta antes de tocar nada si `
 
 ### 10.4 `probar.sh`: exigir IOMMU si `use_dma` != 0
 Si `PARAMS_ALCOR` contiene `use_dma=N` con N distinto de 0 y `/sys/bus/pci/devices/0000:02:00.0/iommu_group` no existe, `probar.sh` aborta con un mensaje (sin IOMMU, un TLP de DMA con dirección equivocada escribiría en RAM real; con IOMMU queda bloqueado y registrado). Probado en seco extrayendo el bloque: con `use_dma=2` y sin IOMMU sale con código 1; sin `use_dma` continúa. No se pudo probar el camino «con IOMMU» (esta máquina aún no ha reiniciado con `intel_iommu=on`).
+
+## Undécima tanda
+
+### 11.1 Los ~267 s entre «card removed» y «new card» (log `135556`): `rmmod` del alcor de DKMS 0.1
+Confirmado con el log: probar.sh imprime `ya hay un alcor cargado por udev (srcversion DA621DEC…)`, que es el DKMS 0.1 instalado (con el orden de `remove` erróneo); el de `src/` es `207C0FF5…` y solo aparece después (`alcor-fix-0.1 sdmmc probe` en 323.368 s, justo cuando termina el `rmmod`). La traza `task rmmod:4056 blocked for more than 122 seconds … mmc_stop_host → cancel_delayed_work_sync` (246.8 s) es el `rmmod` de ese módulo mientras `mmc_rescan` inicializaba la tarjeta con las IRQ ya enmascaradas (10 s por comando). Desglose: 56→97 s = 4 timeouts de la descarga inicial (qué `alcor` estaba cargado antes de probar.sh no consta en el log; si era el de `src/` de una prueba anterior, tampoco tenía el arreglo), y 97→323 s = el rmmod del DKMS. **La corrección de `remove` de `src/` (10.1) no se ejecutó nunca en esta prueba.**
+**Cambio en `probar.sh`.** Durante la prueba se crea `/run/modprobe.d/zz-alcor-fix-probar.conf` (`blacklist alcor` + `install alcor /bin/false`; tmpfs, nada en /etc) y se borra con `trap` en EXIT/INT/TERM/HUP; udev ya no carga el DKMS y se elimina el bucle de reintentos con `rmmod`. Si `insmod src/alcor.ko` falla, aborta sin hacer `rmmod`. Probado en seco (sin sudo): la sintaxis, que `modprobe -C <dir> --show-config` lee la regla, y que el trap borra el archivo con EXIT, SIGINT (rc 130) y SIGTERM. **No probado:** que udev respete la regla (hay que verlo en la siguiente ejecución: no debe aparecer `File exists`). Un SIGKILL dejaría el archivo hasta reiniciar.
+
+### 11.2 `error -110 whilst initialising SD card` en el primer intento
+Ver el análisis en la conversación: aparece solo en logs con el `rmmod` durante la inicialización (124019, 124938, 130229, 135556) y nunca en el `alcor` de `src/` cargado sin interferencias. Sin cambios de código.

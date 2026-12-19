@@ -119,10 +119,24 @@ verificar_modulos() {
     return $ok
 }
 
+# BLOQUEO_UDEV: en cuanto alcor_pci crea el hijo alcor_sdmmc, udev carga SU 'alcor'
+# (updates/dkms o el del kernel) por el alias de la plataforma, y nuestro insmod
+# fallaba con "File exists". Para que no lo cargue se crea un archivo temporal en
+# /run/modprobe.d (tmpfs; se pierde al reiniciar; nada en /etc) con un 'install'
+# que falla. insmod no pasa por modprobe, asi que no le afecta. Se borra al salir
+# (EXIT, Ctrl+C, kill); si el script muriese por SIGKILL, borrar el archivo a mano.
+BLOQUEO_UDEV=/run/modprobe.d/zz-alcor-fix-probar.conf
+limpiar_bloqueo() { rm -f -- "$BLOQUEO_UDEV"; }
+trap limpiar_bloqueo EXIT
+trap 'exit 130' INT TERM HUP
+mkdir -p /run/modprobe.d
+printf '%s\n' '# creado por probar.sh; se borra al terminar' 'blacklist alcor' 'install alcor /bin/false' > "$BLOQUEO_UDEV"
+
 {
     echo "# probar.sh $(date -Is)  kernel $(uname -r)  espera ${ESPERA}s"
     echo "# inicio (journalctl --since): $INICIO   VERBOSE=$VERBOSE"
     echo "# modulos: $(modinfo -F version "$DIR/src/alcor_pci.ko") / $(modinfo -F version "$DIR/src/alcor.ko")"
+    echo "bloqueo de udev: $BLOQUEO_UDEV (install alcor /bin/false), se borra al salir"
     estado "ANTES de descargar"
 
     echo "--- descarga ---"
@@ -140,23 +154,13 @@ verificar_modulos() {
     echo "params alcor:     $DYN_ALCOR $PARAMS_ALCOR"
     insmod "$DIR/src/alcor_pci.ko" dyndbg=+p trace=1 $PARAMS_ALCOR_PCI 2>&1 \
         || { echo "ABORTO: no pude cargar src/alcor_pci.ko"; exit 1; }
-    # En cuanto alcor_pci crea el hijo alcor_sdmmc, udev carga SU 'alcor' (updates/dkms
-    # o el del kernel) por el alias de la plataforma; si gana la carrera, nuestro
-    # insmod falla con "File exists" y la prueba mezclaria modulos. Se descarga el
-    # que haya puesto udev y se reintenta hasta cargar el de src/.
-    CARGADO=0
-    for intento in $(seq 1 15); do
-        if SALIDA="$(insmod "$DIR/src/alcor.ko" "$DYN_ALCOR" $PARAMS_ALCOR 2>&1)"; then
-            CARGADO=1; echo "insmod src/alcor.ko: ok (intento $intento)"; break
-        fi
-        echo "insmod src/alcor.ko (intento $intento): $SALIDA"
-        if lsmod | grep -q '^alcor '; then
-            echo "    ya hay un alcor cargado por udev (srcversion $(cat /sys/module/alcor/srcversion 2>/dev/null)); lo descargo"
-            rmmod alcor 2>&1 | sed 's/^/    /'
-        fi
-        sleep 0.2
-    done
-    [ "$CARGADO" = 1 ] || { echo "ABORTO: no pude cargar src/alcor.ko"; exit 1; }
+    # udev no puede cargar otro alcor (ver BLOQUEO_UDEV arriba), asi que este insmod
+    # no deberia fallar con "File exists". Si falla, hay algo cargando alcor por otra
+    # via: se aborta SIN hacer rmmod, porque descargar un alcor que esta inicializando
+    # la tarjeta cuelga el rmmod (con el alcor de DKMS 0.1 hasta ~267 s).
+    insmod "$DIR/src/alcor.ko" "$DYN_ALCOR" $PARAMS_ALCOR 2>&1 \
+        || { echo "ABORTO: no pude cargar src/alcor.ko (srcversion cargado: $(cat /sys/module/alcor/srcversion 2>/dev/null || echo ninguno))"; exit 1; }
+    echo "insmod src/alcor.ko: ok"
     # Verificacion: los dos modulos cargados deben ser los de src/ (mismo srcversion)
     echo "--- verificacion de los modulos cargados ---"
     if ! verificar_modulos; then
