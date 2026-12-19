@@ -446,3 +446,9 @@ Nuevos bits de `uhs_win` (todos aplicados en `hw_init`, variante B, restaurados 
 No se replica 0xB4 (Memory Stick: sin manejador, riesgo de IRQ compartida desatendida). **Nunca se escribe 0x0C.** Combinación más fiel: `uhs=50 uhs_diag=1 uhs_check_ms=10 uhs_f1=0x02 uhs_win=31` (bits 0-4).
 
 Nota: con `uhs_diag` el reloj sigue parado ~+20 ms más por las muestras; con `uhs_win` bit 0 se reprograma justo después de `0x83=0x80`, así que esas muestras ya ven el reloj en marcha. `uhs_win` bit 0 aún no se había probado en hardware cuando se hizo el diff.
+
+## Vigesimoseptima tanda (rama `uhs`): MMIO > 0xFF y configuracion PCI en AmPeStorU.sys
+
+`uhs_win=23` (reloj reprogramado al instante, pads antes de CMD11, 0x52, 0x51), `uhs_f1=0x02` y `uhs_check_ms=10` siguen fallando (log 165254): descartados reloj, tiempos, 0xF1, 0x51, 0x52 y LTR. Hipotesis del usuario: regulador de los pads en 0x100-0x1FF.
+- Analisis (NOTAS 8.12): barrido del desensamblado completo: **las unicas escrituras de Windows a MMIO > 0xFF son 0x1a5/0x1a6/0x1a8/0x1aa (PLL) y no lee nada > 0xFF**; ninguna es candidata a regulador, asi que **no se anade `uhs_win` bit 5**. Las escrituras de Windows al espacio de configuracion PCI son LTR/L1 Substates/ASPM y ocurren en arranque, reanudacion y D3, **no en el camino del cambio a 1,8 V**.
+- **`uhs_diag`** (ahora `int`): `1` vuelca ademas el bloque del PLL 0x1A0-0x1AF tras el intento de cambio (el resto de 0x100-0x1FF sale como `xx`); `2` lee todo 0x100-0x1FF. Motivo: Windows nunca lee esa zona, asi que no se puede garantizar que leerla sea inocua. Probado en seco (programa de prueba con la misma funcion: 16 lecturas con `uhs_diag=1`, 256 con 2). Nunca se escribe 0x0C.

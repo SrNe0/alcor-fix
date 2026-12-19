@@ -760,6 +760,48 @@ el valor por defecto escribe 0xF8, no 0x52). Es el mismo grupo de opciones que e
 energía/LED/Memory Stick (0x51, 0x52 bit 4, 0x53, 0x54/0x56, 0xB4). Lo que sí falta en el cambio a 1,8 V es el reloj (§8.9: 0x72 a 0 durante unos 40 ms en Linux, con
 `uhs_diag` +20 ms; Windows ~2 ms), que se prueba con `uhs_win` bit 0.
 
+### 8.12 Accesos de Windows a MMIO > 0xFF y al espacio de configuración PCI (¿hay un regulador de pads?)
+
+Método: (a) descompilado, (b) **barrido del desensamblado completo de `.text`**: toda instrucción con operando de memoria `[reg+desp]`, 0x100 ≤ desp < 0x1000, donde `reg` se acaba de cargar
+de `[contexto+0x28]` o `[contexto+0x8]` (los dos campos que guardan la base MMIO) en las 25 instrucciones anteriores, lecturas y escrituras. El BAR0 es de 4 KiB (`lspci`: size=4K) y la
+base MMIO se obtiene con `MmapIoSpace`, así que 0x100-0xFFF es todo lo que Windows podría tocar. Cobertura: **PROBABLE** completa (un acceso con la base guardada en un registro más de 25
+instrucciones antes se escaparía; el descompilado no muestra ninguno).
+
+**Resultado [SEGURO para lo que aparece, PROBABLE para que no haya más]: las únicas escrituras de Windows a MMIO > 0xFF son las del PLL, y Windows no LEE nunca nada > 0xFF.**
+
+| Reg. | Función | Valor | Condición | Momento |
+|---|---|---|---|---|
+| **0x1a5** (8) | la rutina de ajuste inicial del PLL | `0x03` si `SSC del PLL habilitado` ≠ 0 (INF = 1), si no `0x06` | solo si el chip es el 0x25 (flag 0x1008) | arranque y reanudación (antes de tocar la tarjeta) |
+| **0x1a8** (16) | la rutina de ajuste inicial del PLL | `paso del contador del PLL` (INF 0x2de4) | ídem | ídem |
+| **0x1a6** (16) | la rutina de selección del perfil de PLL 400/416 | perfil 400: 0x5e35 (def. 0x127c); perfil 416: `contador inicial del PLL (perfil 416)` (INF 0x6e98) | flag 0x1008; perfil por MHz (< 208 → 400, ≥ 208 → 416) | **en cada cambio de reloj** (la rutina «poner reloj de SD» → la rutina de programación del reloj de SD → la rutina de selección del perfil de PLL 400/416), justo antes de 0x88 y 0x72 |
+| **0x1aa** (8) | la rutina de selección del perfil de PLL 400/416 | perfil 400: 0x40 (def. 0x1280); perfil 416: `selección SDM del PLL (perfil 416)` (INF 0x40) | ídem | ídem |
+
+En el camino del cambio a 1,8 V (alrededor de `0x85 = 0x01`) Windows solo toca 0x1a6/0x1aa **después** de 0x83 = 0x80, dentro de la rutina «poner reloj de SD»(1): perfil 400 (0x5e35, 0x40). Es lo
+que Linux hace con `uhs_win` bit 0. Para SDR50 (100 MHz) es el mismo perfil 400; para SDR104 el 416 (0x6e98/0x40). **No hay ningún registro > 0xFF candidato a regulador de pads ni a nada
+relacionado con 1,8 V.** Por eso **no se añade ningún `uhs_win` bit 5**: no hay nada que replicar.
+
+**Lectura de 0x100-0x1FF desde Linux:** Windows nunca lee esa zona, así que el análisis **no puede garantizar** que leerla sea inocua (no se conoce ningún FIFO ni registro que se borre al leer allí,
+pero tampoco hay evidencia de lo contrario). Decisión: `uhs_diag` lee por defecto solo **0x1A0-0x1AF** (el bloque del PLL, que Windows escribe en cada cambio de reloj) y muestra el resto de 0x100-0x1FF
+como `xx`; `uhs_diag=2` lee todo (bajo responsabilidad del que prueba). Valores esperables del bloque PLL tras el arranque de Linux: 0x1a5 = 0x03, 0x1a8/0x1a9 = e4/2d, 0x1a6/0x1a7 y 0x1aa según el
+último reloj programado.
+
+**Espacio de configuración PCI (no MMIO)** [SEGURO]: Windows lo escribe mediante IRP `IRP_MJ_PNP` + `IRP_MN_WRITE_CONFIG` (el acceso a la configuración PCI por IRP) o por los puertos 0xCF8/0xCFC (la rutina de latencia LTR, la lectura de configuración PCI por puertos 0xCF8/0xCFC, la escritura de configuración PCI por puertos,
+rutas alternativas). **Ninguna escritura está en el camino de CMD11 ni en el de `set_clock` de SDR50/SDR104**; todas ocurren en arranque (la rutina de arranque), reanudación (la rutina de reanudación) o entrada/salida de D3
+(la rutina de entrada en D3, la rutina de transición de D3 (salida)):
+
+| Offset | Función | Valor | Para qué (PROBABLE) |
+|---|---|---|---|
+| 0x104 (32) | la rutina de latencia LTR | latencia LTR no-snoop/snoop = 0x90059008 | LTR (mismo grupo que MMIO 0x54/0x56, §8.11) |
+| 0x10c / 0x110 / 0x114 (32) | la escritura de los registros de L1 Substates | `registros 0x0c/0x10/0x14 de L1 PM substates` (solo si ≠ 0xFFFFFFFF) | registros de L1 PM Substates |
+| cap. L1SS + 8 (8 o 32) | la rutina de escritura del control de L1 Substates, llamado desde la rutina de ajuste de ASPM/L1 | habilitaciones L1.1/L1.2/ASPM según `PCI PM L1.x habilitado`, `ASPM L1.x habilitado`, `valor de L1.2 PM substates` | L1 Substates |
+| byte en 0x110 (A) / 0x118 (B) | la rutina de ajuste de ASPM/L1 | lectura-modificación-lectura del byte de ASPM/L1.x | ASPM/L1 PM |
+| capacidad (ctx+0x1100) + 0x14 (16) | la escritura de control en una capacidad PCI | `ctx+0x1106` | control de una capacidad PCI (MSI/PM; **HIPÓTESIS**) |
+| 0x100.. (lecturas) | la lectura de capacidades extendidas (bloque de 256 bytes), la rutina de lectura de capacidades PCIe extendidas | recorrido de capacidades extendidas (id 0x1e = L1SS) | — |
+
+Conclusión: **la hipótesis «regulador de pads en otro registro» no tiene respaldo en el driver de Windows**: Windows no escribe nada, antes ni durante el cambio a 1,8 V, que Linux (con `uhs_win` = 23 +
+`uhs_f1`) no replique ya. Si el 1,8 V de los pads depende de algo más, no lo controla este driver (otra capa: BIOS/ACPI/firmware, otro estado previo de la tarjeta, o un comportamiento del propio
+chip dependiente de un estado que Windows deja de pasada).
+
 ## 9. Dudas abiertas
 
 - [NO CLARO] Qué valor de `REV` (MMIO 0x7f con función 0) da tu chip, y por tanto si es la variante A o la B. Todo el §1 depende de ello.
