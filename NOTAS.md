@@ -711,6 +711,27 @@ Preguntas concretas:
 - Diagnóstico para comparar: `uhs_diag=1` vuelca en el log todos los accesos MMIO (con ancho y tiempo) desde CMD11 hasta la comprobación final y el
   estado de 0x83, 0x72, 0x88, 0x86, 0x69, 0x70, 0x7a, 0x82, pads y PLL.
 
+### 8.10 MMIO 0xF0 / 0xF1 / 0xF8 en AmPeStorU.sys y el volcado de Windows en SDR104
+
+Referencia: `docs/windows-mmio-sdr104-20261219.txt` (RW-Everything, solo lectura, tarjeta en SDR104, reposo). Confirma 0x72 = 0x01B3, 0x88 = 0x01, pads
+43/04/00, 0x86 = 0xCB (§8.3, **SEGURO** ahora también medido). Además: **0x84/0x85 = FF 81** (líneas en alto a 1,8 V; 0x85 bit 7 = CMD alto, bit 0 = 1,8 V),
+0x83 = **0x00** en reposo, 0x82 = 0x20, 0x74 = 0x30, 0x77 = 0x71, 0x52 = 0x10, 0xF0 = 0x01, **0xF1 = 0x07**, 0xF8 = 0xEC, 0xEB = 0x00.
+
+**Todas las escrituras a 0xF0, 0xF1 y 0xF8 del binario** (búsqueda en el descompilado y en el desensamblado completo de `.text`) [SEGURO]:
+
+| Registro | Dónde | Valor / máscara | Cuándo |
+|---|---|---|---|
+| **0xF1** (8 bits) | **la rutina de ajuste inicial de 0xF1** (`mov [mmio+0xf1], cl` en la escritura de 0xF1 de esa rutina): **la única escritura de 0xF1 de todo el driver** | Se construye de cero (no es OR sobre la lectura; Windows no lee 0xF1): bit 0 ← `PmeCapEn` (def. 1); **bit 1 ← 1 si el chip es de la clase «0xebd y 0xebe» y `RTD3: sondeo nuevo` o `RTD3: sondeo antiguo` ≠ 0** (por defecto OldPolling = 1, NewPolling = 0); bit 2 ← `RetrainEn` (def. 1); bit 3 ← `LedPolarity` (def. 0); bits 4-7 ← copias de MMIO 0xEB (3→4, 6→5, 4→6, 5→7) o forzados por las claves `Aux18vEn`, `WpReverseEn`, `MsCdReverseEn`, `SdCdReverseEn` (bit 7 de la clave = «usar el mío»). Con este equipo (0xEB = 0): **0x02 \| 0x01 \| 0x04 = 0x07**, igual que el volcado | Una vez por **arranque (START: la rutina de arranque, tras la rutina de ajuste inicial del PLL) y reanudación (RESUME: la rutina de reanudación)**, antes de que se toque la tarjeta. **No se reescribe nunca más**: ni antes de ACMD41, ni alrededor de CMD11 ni de 0x85 = 0x01. Orden relativo: 0xF1 → … → (mucho después) CMD0/CMD8/ACMD41 → CMD11 → 0x85 = 0x01 |
+| **0xF8** (16 bits) | la rutina de entrada en D3 (la escritura de 0xF8 de esa rutina), entrada en D3 (RTD3) | **0xEC**, solo si `RTD3: política de dispositivo nuevo{New,Old}Polling` ≠ 0 y el chip es de la clase 0xebe; si ambos son 0, escribe en su lugar 0x52 (bits 1:0) | Al pasar a D3 (30 s de reposo). Que el volcado muestre 0xF8 = 0xEC indica que el chip **ya entró en D3 alguna vez** con la política «polling antiguo»; en el arranque nadie lo escribe |
+| **0xF0** | **ninguna escritura** (solo hay accesos a campos del contexto con ese desplazamiento, no a MMIO) | — | — |
+| 0x52 | la rutina de ajuste inicial de 0xF1 (0x52 = 0x04, o 0x14 si el bit 1 de 0xF1 está puesto), después RTD3 (la rutina de entrada en D3) | el volcado muestra 0x10 | Linux deja 0x52 = 0x04: diferencia que aparecerá en el diff del volcado |
+
+Conclusión sobre 0xF1 bit 1 [PROBABLE]: no es una opción de UHS ni de señalización. Su valor depende del mismo par de claves RTD3 (`NewDevUseNewPolling` /
+`OldPolling`) que decide la escritura de 0xF8 = 0xEC al entrar en D3; es la **configuración de «RTD3 con polling antiguo»** del chip. No hay ninguna
+relación temporal con ACMD41, CMD11 o 0x85 en el código. Que sea necesario para SDR104/SDR50 es **HIPÓTESIS** (la diferencia 0x07/0x05 es real, pero Windows
+la escribe siempre, también con la tarjeta en 3,3 V). Como no hay otro momento en el que Windows escriba 0xF1, la prueba equivalente es poner el bit **en el
+arranque (hw_init, antes de la primera inicialización de tarjeta)** y no alrededor de CMD11.
+
 ## 9. Dudas abiertas
 
 - [NO CLARO] Qué valor de `REV` (MMIO 0x7f con función 0) da tu chip, y por tanto si es la variante A o la B. Todo el §1 depende de ello.
