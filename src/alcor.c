@@ -184,12 +184,15 @@ MODULE_PARM_DESC(uhs_tries, "alcor-fix: UHS: fallos del cambio a 1,8 V tras los 
  *  bit 1 (2): pads Sdr100 (0x43/0x04/0x00) ANTES de enviar CMD11, no durante el cambio.
  *  bit 2 (4): 0x52 |= 0x10 en el arranque (NOTAS 8.11: Windows escribe 0x14; el bit 2 es un
  *             pulso que se borra solo, Linux ya lo escribe; el 0x10 es lo que queda).
+ *  bit 3 (8): LTR como Windows (NOTAS 8.11), solo si el dispositivo tiene LTR_EN: 0x54=0x9008,
+ *             0x56=0x9005, config 0x104=0x90059008 (si la capacidad LTR esta en 0x100) y 0x53=0x01.
+ *  bit 4 (16): 0x51 = 0x03 (control del LED de actividad; Windows lo deja asi).
  * Los bits 2 en adelante son configuracion de arranque (se aplican en hw_init, el punto de
  * Windows) y se restauran como uhs_f1: al descargar y cuando uhs_tries agota el 1,8 V.
  */
 static unsigned int uhs_win;
 module_param(uhs_win, uint, 0644);
-MODULE_PARM_DESC(uhs_win, "alcor-fix: UHS: imitar a Windows: bit0=reloj de identificacion justo tras 0x83=0x80, bit1=pads Sdr100 antes de CMD11, bit2=0x52|=0x10 en el arranque (def. 0)");
+MODULE_PARM_DESC(uhs_win, "alcor-fix: UHS: imitar a Windows: bit0=reloj de identificacion justo tras 0x83=0x80, bit1=pads Sdr100 antes de CMD11, bit2=0x52|=0x10, bit3=LTR 0x54/0x56/0x53/cfg 0x104, bit4=0x51=3, todos en el arranque (def. 0)");
 
 /*
  * EXPERIMENTAL (NOTAS 8.10). Mascara OR para MMIO 0xf1 (variante B). Windows
@@ -303,6 +306,10 @@ struct alcor_sdmmc_host {
 	bool			aux18_set;	/* uhs_aux18v puso 0xf1 bit 4 (hay que deshacerlo) */
 	unsigned int		uhs_fails;	/* cambios a 1,8 V fallidos desde que se inserto la tarjeta */
 	unsigned int		last_clock;	/* ultimo reloj no nulo pedido (el de identificacion en CMD11) */
+	u8			w53_orig, w51_orig;
+	u16			w54_orig, w56_orig;
+	u32			wltr_orig;
+	bool			wltr_done, wcfg_done;
 	u8			w52_orig;	/* uhs_win bit 2: 0x52 original */
 	bool			wregs_on;	/* uhs_win bits 2-4 aplicados */
 	u8			f1_orig;	/* 0xf1 antes de aplicar uhs_f1 */
@@ -1556,7 +1563,45 @@ static void alcor_winregs_apply(struct alcor_sdmmc_host *host, bool on, const ch
 			dev_info(host->dev, "alcor-fix: UHS: uhs_win bit2 (%s): 0x52 0x%02x -> 0x%02x\n", why, v,
 				 alcor_read8(priv, AU6625_REG_UNK52));
 		}
+		if (uhs_win & 8) {
+			struct pci_dev *pdev = priv->pdev;
+			u16 dc2 = 0;
+			int pos;
+
+			pcie_capability_read_word(pdev, PCI_EXP_DEVCTL2, &dc2);
+			if (!(dc2 & PCI_EXP_DEVCTL2_LTR_EN)) {
+				dev_info(host->dev, "alcor-fix: UHS: uhs_win bit3: DevCtl2.LTR_EN=0, Windows tampoco escribe LTR; no se hace nada\n");
+			} else {
+				host->w54_orig = alcor_read8(priv, 0x54) | alcor_read8(priv, 0x55) << 8;
+				host->w56_orig = alcor_read8(priv, 0x56) | alcor_read8(priv, 0x57) << 8;
+				host->w53_orig = alcor_read8(priv, 0x53);
+				alcor_write16(priv, 0x9008, 0x54);	/* snoop */
+				alcor_write16(priv, 0x9005, 0x56);	/* no-snoop */
+				pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_LTR);
+				if (pos == 0x100 &&
+				    !pci_read_config_dword(pdev, 0x104, &host->wltr_orig)) {
+					pci_write_config_dword(pdev, 0x104, 0x90059008);
+					host->wcfg_done = true;
+				}
+				alcor_write8(priv, 0x01, 0x53);
+				host->wltr_done = true;
+				dev_info(host->dev,
+					 "alcor-fix: UHS: uhs_win bit3 (%s): 0x54 0x%04x->0x%04x 0x56 0x%04x->0x%04x 0x53 0x%02x->(0x01; se borra solo) cfg0x104 %s (cap LTR en 0x%x)\n",
+					 why, host->w54_orig, alcor_read8(priv, 0x54) | alcor_read8(priv, 0x55) << 8,
+					 host->w56_orig, alcor_read8(priv, 0x56) | alcor_read8(priv, 0x57) << 8,
+					 host->w53_orig, host->wcfg_done ? "escrito" : "no escrito", pos);
+			}
+		}
 	} else {
+		if ((uhs_win & 8) && host->wltr_done) {
+			alcor_write8(priv, host->w53_orig, 0x53);
+			if (host->wcfg_done)
+				pci_write_config_dword(priv->pdev, 0x104, host->wltr_orig);
+			alcor_write16(priv, host->w56_orig, 0x56);
+			alcor_write16(priv, host->w54_orig, 0x54);
+			host->wltr_done = host->wcfg_done = false;
+			dev_info(host->dev, "alcor-fix: UHS: uhs_win bit3 (%s): LTR restaurado\n", why);
+		}
 		if (uhs_win & 4) {
 			alcor_write8(priv, host->w52_orig, AU6625_REG_UNK52);
 			dev_info(host->dev, "alcor-fix: UHS: uhs_win bit2 (%s): 0x52 restaurado a 0x%02x\n", why,
