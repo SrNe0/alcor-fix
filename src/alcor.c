@@ -1498,6 +1498,13 @@ static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 
+	if (strcmp(alcor_fix_abi, ALCOR_FIX_ABI)) {
+		dev_err(&pdev->dev,
+			"alcor-fix: alcor_pci incompatible (ABI '%s', alcor espera '%s'): modulos de compilaciones distintas\n",
+			alcor_fix_abi, ALCOR_FIX_ABI);
+		return -ENODEV;
+	}
+
 	host = mmc_priv(mmc);
 	host->dev = &pdev->dev;
 	host->cur_power_mode = MMC_POWER_UNDEFINED;

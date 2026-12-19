@@ -56,6 +56,9 @@ MODULE_DEVICE_TABLE(pci, pci_ids);
 /* alcor-fix: parametros y trazas                                      */
 /* ------------------------------------------------------------------ */
 
+const char alcor_fix_abi[] = ALCOR_FIX_ABI;
+EXPORT_SYMBOL_GPL(alcor_fix_abi);
+
 static bool trace;
 module_param(trace, bool, 0644);
 MODULE_PARM_DESC(trace, "Leer BAR0/COMMAND en cada paso y tras cada escritura MMIO; se ve con dyndbg (def. 0)");
