@@ -59,6 +59,10 @@ echo "=== bench.sh $(date -Is)  kernel $(uname -r) ==="
 echo "tarjeta: $SRC_DEV ($FSTYPE) en $MNT; libre $((LIBRE / 1048576)) MiB"
 echo "alcor: version $(cat /sys/module/alcor/version 2>/dev/null || echo ?)  use_dma=$(p use_dma) force_pio=$(p force_pio) pio_stats=$(p pio_stats)" \
      "pwr_off_ms=$(p pwr_off_ms) pwr_settle_ms=$(p pwr_settle_ms) cmd_delay_us=$(p cmd_delay_us)"
+if [ "$(p use_dma)" != 0 ] && [ "$(p use_dma)" != "?" ]; then
+    echo "DMA: dma_solo_armado=$(p dma_solo_armado) dma_ptr_strict=$(p dma_ptr_strict) dma_sin_iommu=$(p dma_sin_iommu) (lecturas por DMA; las escrituras siguen por PIO)"
+    [ "$(p dma_solo_armado)" = Y ] && echo "AVISO: dma_solo_armado=Y: solo la peticion armada hace DMA; para medir la velocidad carga sin dma_solo_armado."
+fi
 if [ ! -d "$PAR" ] || [ ! -e "$PAR/use_dma" ]; then
     echo "AVISO: el alcor cargado no tiene use_dma/pio_stats: NO es el de src/ (¿DKMS 0.1 o del kernel?)."
     echo "       Usa probar.sh (verifica que se cargan los dos de src/) antes de medir."
@@ -69,7 +73,7 @@ echo "tamanos: $SIZES  repeticiones: $REPS"
 echo
 
 # ---- contadores ----
-NAMES="irqs irq_ns irq_buf irq_dend irq_dmaend irq_cmd irq_wake thr_runs thr_ns rd_blocks rd_ns wr_blocks wr_ns data_reqs data_ns data_blocks dma_reqs dma_pages dma_same_addr"
+NAMES="irqs irq_ns irq_buf irq_dend irq_dmaend irq_cmd irq_wake thr_runs thr_ns rd_blocks rd_ns wr_blocks wr_ns data_reqs data_ns data_blocks dma_reqs dma_pages dma_same_addr dma_fallbacks dma_ptr_mismatch dma_cnt_mismatch dma_eio"
 snap() { local n; for n in $NAMES; do echo -n "$(cat "$PAR/stat_$n" 2>/dev/null || echo 0) "; done; echo; }
 # informe de una fase: $1 etiqueta, $2 snapshot antes, $3 despues, $4 us de pared
 informe() {
@@ -85,6 +89,16 @@ informe() {
             if (d["wr_blocks"]>0) printf "    [%s] iowrite32_rep: %.1f us/bloque (%.1f%% del tiempo de pared)\n", lab, d["wr_ns"]/d["wr_blocks"]/1000, 100*d["wr_ns"]/1000/wall;
             printf "    [%s] handler IRQ: %.1f us/bloque; hilo: %.1f us/bloque; peticion (cmd->fin datos): %.1f us/bloque; pared total: %.1f us/bloque\n", lab, d["irq_ns"]/blk/1000, d["thr_ns"]/blk/1000, d["data_ns"]/blk/1000, wall/blk;
         }
+    }'
+}
+
+# contadores DMA (siempre activos, no dependen de pio_stats): $1 etiqueta, $2 snapshot antes, $3 despues
+informe_dma() {
+    awk -v lab="$1" -v names="$NAMES" -v a="$2" -v b="$3" 'BEGIN{
+        n=split(names,N," "); split(a,A," "); split(b,B," ");
+        for(i=1;i<=n;i++) d[N[i]]=B[i]-A[i];
+        if (d["dma_reqs"]>0 || d["dma_pages"]>0 || d["dma_fallbacks"]>0 || d["dma_ptr_mismatch"]>0 || d["dma_cnt_mismatch"]>0 || d["dma_eio"]>0)
+            printf "    [%s] DMA: %d reqs, %d paginas, fallbacks a PIO %d, puntero!=esperado %d, contador!=1 %d, EIO %d%s\n", lab, d["dma_reqs"], d["dma_pages"], d["dma_fallbacks"], d["dma_ptr_mismatch"], d["dma_cnt_mismatch"], d["dma_eio"], (d["dma_ptr_mismatch"]+d["dma_cnt_mismatch"]+d["dma_eio"]>0 ? "   <-- REVISAR" : "");
     }'
 }
 
@@ -119,7 +133,7 @@ for size in $SIZES; do
     wus=$((t1 - t0)); [ "$wus" -gt 0 ] || { fallo "tiempo de escritura invalido ($wus us)"; break 2; }
     wmb=$(mbs "$size" "$wus")
     echo "    escritura: ${wmb} MB/s  ($((wus / 1000)) ms)"
-    informe escritura "$s0" "$s1" "$wus"
+    informe escritura "$s0" "$s1" "$wus"; informe_dma escritura "$s0" "$s1"
     sync -f "$MNT" 2>/dev/null || sync
 
     # lectura + hash (iflag=direct: lee de la tarjeta, no de la cache)
@@ -135,7 +149,7 @@ for size in $SIZES; do
     rus=$((t1 - t0)); [ "$rus" -gt 0 ] || { fallo "tiempo de lectura invalido ($rus us)"; break 2; }
     rmb=$(mbs "$size" "$rus")
     echo "    lectura:   ${rmb} MB/s  ($((rus / 1000)) ms)"
-    informe lectura "$s0" "$s1" "$rus"
+    informe lectura "$s0" "$s1" "$rus"; informe_dma lectura "$s0" "$s1"
 
     if [ "$h0" = "$h1" ]; then
         echo "    sha256 OK  ${h0:0:16}…"

@@ -261,3 +261,6 @@ Como `use_dma=2` ya hace DMA en todas las lecturas elegibles, la prueba comparat
 
 ### 15.6 Contadores DMA siempre activos
 `stat_dma_reqs` (peticiones que arrancaron un DMA, `dma_used`) y `stat_dma_pages` (páginas programadas, incluida una primera página abortada por el contador) ya no dependen de `pio_stats`; solo siguen dependiendo de él `stat_dma_same_addr` y los tiempos. Junto con `stat_dma_fallbacks`, `stat_dma_ptr_mismatch`, `stat_dma_cnt_mismatch`, `stat_dma_eio` y `stat_dma_armed_done` (siempre activos) permiten a `bench.sh` mostrar el DMA aunque no se cargue con `pio_stats=1`.
+
+### 15.7 `bench.sh`: contadores DMA por fase
+Tras cada fase (escritura y lectura) imprime una línea `[fase] DMA: N reqs, P paginas, fallbacks a PIO F, puntero!=esperado X, contador!=1 Y, EIO Z` (con `<-- REVISAR` si X, Y o Z no son 0) cuando hubo actividad DMA, **aunque no se cargue `pio_stats=1`** (los contadores DMA son siempre activos, 15.6). La cabecera muestra `dma_solo_armado`, `dma_ptr_strict` y `dma_sin_iommu`, y avisa si el módulo está en modo armado (donde solo una petición hace DMA y no vale para medir). Probado en seco: `informe_dma` con snapshots sintéticos (con DMA, con discrepancia, sin actividad → sin línea) y una ejecución completa de `bench.sh` con `BENCH_FORCE=1` sobre un directorio temporal (sin DMA: no imprime la línea; hashes OK). Sin hardware.
