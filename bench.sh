@@ -82,7 +82,7 @@ informe() {
     awk -v lab="$1" -v wall="$4" -v names="$NAMES" -v a="$2" -v b="$3" 'BEGIN{
         n=split(names,N," "); split(a,A," "); split(b,B," ");
         for(i=1;i<=n;i++) d[N[i]]=B[i]-A[i];
-        blk=d["rd_blocks"]+d["wr_blocks"]; if(blk==0) blk=d["data_blocks"];
+        blk=d["data_blocks"]; if(blk==0) blk=d["rd_blocks"]+d["wr_blocks"];   # bloques de 512 B de TODAS las peticiones (PIO y DMA)
         printf "    [%s] bloques=%d  reqs=%d (dma %d, %d paginas, misma-dir %d)\n", lab, blk, d["data_reqs"], d["dma_reqs"], d["dma_pages"], d["dma_same_addr"];
         if (d["irqs"]>0 && blk>0) printf "    [%s] IRQ=%d (%.2f/bloque: buf %d, data_end %d, dma_end %d, cmd %d; hilo %d)\n", lab, d["irqs"], d["irqs"]/blk, d["irq_buf"], d["irq_dend"], d["irq_dmaend"], d["irq_cmd"], d["irq_wake"];
         if (blk>0) {
