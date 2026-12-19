@@ -16,7 +16,7 @@
 #   1. Comprueba que los modulos cargados son los de src/, use_dma=2, dma_solo_armado=1 (o el obsoleto dma_verify_addr=0),
 #      dma_arm=0 y que el grupo IOMMU de 02:00.0 es DMA o DMA-FQ. Si no, NO EJECUTADO.
 #   2. Lee TAMANO bytes desde la posicion N por PIO (dd iflag=direct) dos veces y guarda el sha256
-#      de cada pagina de 4 KiB (si difieren, o si alguna pagina es todo ceros, NO EJECUTADO).
+#      de cada pagina de 4 KiB (si difieren, o si alguna pagina es todo ceros, NO EJECUTADO y se sugiere otra posicion con datos).
 #   3. Arma dma_arm=1, repite la lectura (esta vez por DMA) y compara el sha256.
 #   4. Muestra stat_dma_armed_done y las lineas nuevas de journalctl -k con DMAR, AER, DPC,
 #      fallos de pagina de la IOMMU o "alcor-fix".
@@ -231,8 +231,23 @@ principal() {
     # Con pipefail, $? del $(...) es el fallo de dd/timeout.
     lee() {
         set -o pipefail
-        timeout 60 dd if="$DEV" bs="$SIZE" count=1 skip="$(( N * 4096 ))" iflag=direct,skip_bytes status=none \
+        timeout 60 dd if="$DEV" bs="$SIZE" count=1 skip="$(( ${1:-$N} * 4096 ))" iflag=direct,skip_bytes status=none \
             | split -b 4096 --filter='sha256sum | cut -c1-64' -
+    }
+    # Busca hacia adelante (solo LEE por PIO) una ventana de $SIZE bytes sin paginas de ceros: primero las
+    # 8 ventanas contiguas siguientes y despues saltos crecientes (x2) hasta el final del dispositivo, como
+    # mucho 24 candidatos y 120 s. Imprime N (unidades de 4096 B) o nada.
+    busca_posicion_con_datos() {
+        local fin_n cand paso=$paginas n=0 t0=$SECONDS h tam
+        tam="${DEV_TAM:-$(blockdev --getsize64 "$DEV" 2>/dev/null || echo 0)}"
+        fin_n=$(( tam / 4096 - paginas ))
+        cand=$(( N + paginas ))
+        while [ "$n" -lt 24 ] && [ "$cand" -le "$fin_n" ] && [ $(( SECONDS - t0 )) -lt 120 ]; do
+            n=$(( n + 1 ))
+            h="$(lee "$cand")" && [ -n "$h" ] && ! grep -qx "$cero" <<<"$h" && { echo "$cand"; return; }
+            if [ "$n" -ge 8 ]; then paso=$(( paso * 2 )); fi
+            cand=$(( cand + paso ))
+        done
     }
     h1="$(lee)"; rc=$?
     [ "$rc" = 0 ] || { echo "NO EJECUTADO: la lectura PIO de referencia fallo (rc=$rc)."; return; }
@@ -242,7 +257,16 @@ principal() {
     echo "PIO  sha256 global     (2): $(sha256sum <<<"$h1b" | cut -c1-64)"
     [ "$h1" = "$h1b" ] || { echo "NO EJECUTADO: la lectura PIO no es estable (¿sistema de archivos escribiendo?); sin referencia fiable."; return; }
     if grep -qx "$cero" <<<"$h1"; then
-        echo "NO EJECUTADO: hay paginas de ceros en el bloque ($(grep -cx "$cero" <<<"$h1")): un DMA que no escribiese esa pagina pasaria por bueno. Usa otra posicion (./dma_prueba.sh $SIZE 4096)."
+        echo "NO EJECUTADO: hay paginas de ceros en el bloque ($(grep -cx "$cero" <<<"$h1")): un DMA que no escribiese esa pagina pasaria por bueno."
+        local sug
+        sug="$(busca_posicion_con_datos)"
+        if [ -n "$sug" ]; then
+            echo "SUGERENCIA: la posicion N=$sug (sector $(( sug * 8 ))) tiene $paginas paginas sin ceros (solo se han LEIDO). Ejecuta:"
+            echo "    sudo ./dma_prueba.sh $SIZE $sug"
+        else
+            echo "SUGERENCIA: no encontre ninguna ventana de $SIZE bytes sin paginas de ceros en los candidatos revisados (la tarjeta esta casi vacia)."
+            echo "            Copia unos archivos grandes (varias veces $SIZE bytes) a la tarjeta, desmontala y repite."
+        fi
         return
     fi
 
