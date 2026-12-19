@@ -142,6 +142,16 @@ static bool uhs_diag;
 module_param(uhs_diag, bool, 0644);
 MODULE_PARM_DESC(uhs_diag, "alcor-fix: UHS: volcar 0x84/0x85/0xf1/0xeb en cada fase del cambio a 1,8 V (def. 0)");
 
+/*
+ * Espera antes de la comprobacion "todo en alto" tras el cambio a 1,8 V. Windows
+ * comprueba ~10 ms despues de reanudar el reloj (NOTAS 8.1 paso 5); el nucleo solo
+ * espera 1 ms. El nucleo no deja controlarlo, asi que la espera va dentro de
+ * card_busy(), que el nucleo llama justo en ese punto (contexto que puede dormir).
+ */
+static unsigned int uhs_check_ms = 10;
+module_param(uhs_check_ms, uint, 0644);
+MODULE_PARM_DESC(uhs_check_ms, "alcor-fix: UHS: ms de espera antes de comprobar CMD/DAT0-3 en alto tras el cambio a 1,8 V (def. 10, como Windows)");
+
 static bool force_pio = true;
 module_param(force_pio, bool, 0444);
 MODULE_PARM_DESC(force_pio, "alcor-fix: no usar nunca DMA, solo PIO (def. 1)");
@@ -1444,7 +1454,9 @@ static int alcor_card_busy(struct mmc_host *mmc)
 		bool busy;
 
 		host->vchk = ALCOR_VCHK_NONE;
-		alcor_uhs_dump(host, vchk == ALCOR_VCHK_LOW ? "tras CMD11" : "comprobacion en alto");
+		if (vchk == ALCOR_VCHK_HIGH && uhs_check_ms)
+			msleep(min(uhs_check_ms, 1000u));
+		alcor_uhs_dump(host, vchk == ALCOR_VCHK_LOW ? "tras CMD11" : "comprobacion en alto (tras la espera uhs_check_ms)");
 		if (vchk == ALCOR_VCHK_LOW)
 			busy = alcor_lines_all(host, false);
 		else
