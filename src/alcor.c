@@ -23,6 +23,7 @@
 #include <linux/string_choices.h>
 
 #include <linux/mmc/host.h>
+#include <linux/iommu.h>
 #include <linux/mmc/mmc.h>
 
 #include "alcor_pci.h"
@@ -74,6 +75,16 @@ MODULE_PARM_DESC(dma_ptr_strict, "alcor-fix: 1=un puntero DMA (MMIO 0x00) distin
  * Modo de DIAGNOSTICO (dma_solo_armado=1, o el antiguo dma_verify_addr=0): solo
  * hace DMA la peticion armada con dma_arm, de hasta dma_max_pages paginas.
  */
+/*
+ * Seguridad: con la IOMMU en traduccion (dominio DMA/DMA-FQ) un DMA a una
+ * direccion equivocada da un fallo DMAR en vez de escribir en RAM. Sin ella
+ * (sin IOMMU o dominio 'identity') use_dma != 0 se fuerza a 0 al cargar, salvo
+ * que se pase dma_sin_iommu=1 de forma explicita.
+ */
+static bool dma_sin_iommu;
+module_param(dma_sin_iommu, bool, 0444);
+MODULE_PARM_DESC(dma_sin_iommu, "alcor-fix: permitir use_dma != 0 aunque el dispositivo no tenga un dominio IOMMU de traduccion (PELIGROSO; def. 0)");
+
 static bool dma_solo_armado;
 module_param(dma_solo_armado, bool, 0444);
 MODULE_PARM_DESC(dma_solo_armado, "alcor-fix: use_dma=2 solo en la peticion armada con dma_arm (diagnostico, dma_prueba.sh); 0=todas las lecturas elegibles (def.)");
@@ -1749,6 +1760,22 @@ static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
 	if (use_dma == 1 || use_dma < 0 || use_dma > 2) {
 		dev_warn(&pdev->dev, "alcor-fix: use_dma=%d no esta habilitado (solo 0=PIO o 2=DMA en lecturas); uso use_dma=0\n", use_dma);
 		use_dma = 0;
+	}
+	if (use_dma) {
+		struct device *dd = &priv->pdev->dev;
+		struct iommu_domain *dom = iommu_get_domain_for_dev(dd);
+		bool traduce = dom && (dom->type & __IOMMU_DOMAIN_DMA_API);
+
+		if (traduce) {
+			dev_info(&pdev->dev, "alcor-fix: IOMMU en traduccion (dominio tipo 0x%x); DMA permitido\n", dom->type);
+		} else if (dma_sin_iommu) {
+			dev_warn(&pdev->dev, "alcor-fix: use_dma=%d SIN IOMMU de traduccion (%s) por dma_sin_iommu=1: un DMA con direccion equivocada escribiria en RAM\n",
+				 use_dma, dom ? "dominio identity u otro" : "sin IOMMU");
+		} else {
+			dev_warn(&pdev->dev, "alcor-fix: use_dma=%d pero %s no tiene un dominio IOMMU de traduccion (%s); uso use_dma=0. Activa la IOMMU (intel_iommu=on) o pasa dma_sin_iommu=1 bajo tu responsabilidad\n",
+				 use_dma, dev_name(dd), dom ? "dominio identity u otro" : "sin IOMMU");
+			use_dma = 0;
+		}
 	}
 
 	mmc = devm_mmc_alloc_host(&pdev->dev, sizeof(*host));
