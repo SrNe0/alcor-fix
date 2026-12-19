@@ -258,3 +258,6 @@ Probado en seco con un árbol `/sys` falso: `use_dma=2` sin tipo aborta, con `dm
 
 ### 15.5 `dma_prueba.sh`: exige el modo armado y muestra los contadores nuevos
 Como `use_dma=2` ya hace DMA en todas las lecturas elegibles, la prueba comparativa solo vale con `dma_solo_armado=1` (o el obsoleto `dma_verify_addr=0`); sin él termina en NO EJECUTADO («compararía DMA con DMA»). Carga recomendada: `PARAMS_ALCOR="use_dma=2 dma_solo_armado=1 pio_stats=1"`. Muestra `stat_dma_ptr_mismatch`, `stat_dma_cnt_mismatch` y `stat_dma_eio` antes/después y avisa si el puntero MMIO 0x00 o el contador 0x05 no valieron lo esperado (no es fallo mientras `dma_ptr_strict=0`). Probado en seco con mocks (armado, producción y modo obsoleto); sin hardware.
+
+### 15.6 Contadores DMA siempre activos
+`stat_dma_reqs` (peticiones que arrancaron un DMA, `dma_used`) y `stat_dma_pages` (páginas programadas, incluida una primera página abortada por el contador) ya no dependen de `pio_stats`; solo siguen dependiendo de él `stat_dma_same_addr` y los tiempos. Junto con `stat_dma_fallbacks`, `stat_dma_ptr_mismatch`, `stat_dma_cnt_mismatch`, `stat_dma_eio` y `stat_dma_armed_done` (siempre activos) permiten a `bench.sh` mostrar el DMA aunque no se cargue con `pio_stats=1`.

@@ -358,12 +358,10 @@ static bool alcor_data_set_dma(struct alcor_sdmmc_host *host)
 
 
 	addr = (u32)sg_dma_address(host->sg);
-	if (pio_stats) {
-		st.dma_pages++;
-		/* el motor de estilo 6621 se dispara por CAMBIO de direccion */
-		if (addr == host->last_dma_addr)
-			st.dma_same_addr++;
-	}
+	st.dma_pages++;
+	/* el motor de estilo 6621 se dispara por CAMBIO de direccion */
+	if (pio_stats && addr == host->last_dma_addr)
+		st.dma_same_addr++;
 	host->last_dma_addr = addr;
 
 	if (alcor_dma6625(host)) {
@@ -676,10 +674,10 @@ static void alcor_finish_data(struct alcor_sdmmc_host *host)
 		st.data_reqs++;
 		st.data_ns += ktime_get_ns() - host->req_t0;
 		st.data_blocks += data->blocks;
-		if (data->host_cookie == COOKIE_MAPPED && !host->dma_fallback)
-			st.dma_reqs++;
 		host->req_t0 = 0;
 	}
+	if (host->dma_used)
+		st.dma_reqs++;
 
 	/*
 	 * The specification states that the block count register must
