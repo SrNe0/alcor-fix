@@ -72,7 +72,7 @@ static struct {
 	u64 rd_blocks, rd_ns;		/* bloques PIO leidos y tiempo en ioread32_rep */
 	u64 wr_blocks, wr_ns;		/* bloques PIO escritos y tiempo en iowrite32_rep */
 	u64 data_reqs, data_ns, data_blocks;	/* peticiones con datos: pared (cmd -> fin datos) */
-	u64 dma_reqs, dma_pages, dma_same_addr;
+	u64 dma_reqs, dma_pages, dma_same_addr, dma_fallbacks;
 } st;
 #define ALCOR_STAT(n) module_param_named(stat_##n, st.n, ullong, 0444)
 ALCOR_STAT(irqs); ALCOR_STAT(irq_ns); ALCOR_STAT(irq_buf); ALCOR_STAT(irq_dend);
@@ -80,7 +80,7 @@ ALCOR_STAT(irq_dmaend); ALCOR_STAT(irq_cmd); ALCOR_STAT(irq_wake);
 ALCOR_STAT(thr_runs); ALCOR_STAT(thr_ns);
 ALCOR_STAT(rd_blocks); ALCOR_STAT(rd_ns); ALCOR_STAT(wr_blocks); ALCOR_STAT(wr_ns);
 ALCOR_STAT(data_reqs); ALCOR_STAT(data_ns); ALCOR_STAT(data_blocks);
-ALCOR_STAT(dma_reqs); ALCOR_STAT(dma_pages); ALCOR_STAT(dma_same_addr);
+ALCOR_STAT(dma_reqs); ALCOR_STAT(dma_pages); ALCOR_STAT(dma_same_addr); ALCOR_STAT(dma_fallbacks);
 
 enum alcor_cookie {
 	COOKIE_UNMAPPED,
@@ -103,6 +103,7 @@ struct alcor_sdmmc_host {
 	struct mmc_command *cmd;
 	struct mmc_data *data;
 	unsigned int dma_on:1;
+	unsigned int dma_fallback:1;	/* esta peticion mapeada va por PIO */
 
 	struct mutex cmd_mutex;
 
@@ -175,11 +176,38 @@ static struct device *alcor_dma_dev(struct alcor_sdmmc_host *host)
 	return &host->alcor_pci->pdev->dev;
 }
 
-/* NOTAS 4 y 2.10: MMIO 0x0c = 0x10 al arrancar y tras cada reset (0x79) */
-static void alcor_dma_hw_setup(struct alcor_sdmmc_host *host)
+/*
+ * MMIO 0x0c (AU6625_REG_DMA_CTRL2) NO se escribe en el modo de contador de
+ * paginas: NOTAS 2.10 (l.257) y 5 (l.326) lo dan como "0x10 si ADMA esta
+ * activo", y aqui no hay ADMA (tabla en MMIO 0x10). Escribirlo hacia que el
+ * chip buscase una tabla de descriptores inexistente (log 20261219-130229:
+ * TLP mal formado hacia 0x76 -> DPC -> reinicio del chip).
+ */
+
+/*
+ * NOTAS 4: contador de paginas (MMIO 0x05, 16 bits) y luego direccion
+ * (MMIO 0x00). Se escribe y se vuelve a leer ANTES de arrancar cada DMA; si
+ * no coincide, no se hace DMA y la peticion se atiende por PIO.
+ */
+static bool alcor_dma_program(struct alcor_sdmmc_host *host, u32 addr)
 {
-	if (alcor_dma6625(host))
-		alcor_write8(host->alcor_pci, 0x10, AU6625_REG_DMA_CTRL2);
+	struct alcor_pci_priv *priv = host->alcor_pci;
+	u32 raddr;
+	u16 rcnt;
+
+	alcor_write16(priv, 1, AU6601_DMA_BOUNDARY);
+	alcor_write32(priv, addr, AU6601_REG_SDMA_ADDR);
+
+	rcnt = alcor_read8(priv, AU6601_DMA_BOUNDARY) |
+	       alcor_read8(priv, AU6601_DMA_BOUNDARY + 1) << 8;
+	raddr = alcor_read32(priv, AU6601_REG_SDMA_ADDR);
+	if (rcnt == 1 && raddr == addr)
+		return true;
+
+	dev_warn_ratelimited(host->dev,
+		"alcor-fix: DMA abortado: contador 0x%04x (esperado 1), direccion 0x%08x (esperada 0x%08x); uso PIO\n",
+		rcnt, raddr, addr);
+	return false;
 }
 
 static void alcor_reset(struct alcor_sdmmc_host *host, u8 val)
@@ -190,35 +218,34 @@ static void alcor_reset(struct alcor_sdmmc_host *host, u8 val)
 	alcor_write8(priv, val | AU6601_BUF_CTRL_RESET,
 		      AU6601_REG_SW_RESET);
 	for (i = 0; i < 100; i++) {
-		if (!(alcor_read8(priv, AU6601_REG_SW_RESET) & val)) {
-			alcor_dma_hw_setup(host);
+		if (!(alcor_read8(priv, AU6601_REG_SW_RESET) & val))
 			return;
-		}
 		udelay(50);
 	}
 	dev_err(host->dev, "%s: timeout\n", __func__);
-	alcor_dma_hw_setup(host);
 }
 
 /*
  * Perform DMA I/O of a single page.
  */
-static void alcor_data_set_dma(struct alcor_sdmmc_host *host)
+static void alcor_prepare_sg_miter(struct alcor_sdmmc_host *host);
+
+static bool alcor_data_set_dma(struct alcor_sdmmc_host *host)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
 	u32 addr;
 
 	if (!host->sg_count)
-		return;
+		return true;
 
 	if (!host->sg) {
 		dev_err(host->dev, "have blocks, but no SG\n");
-		return;
+		return true;
 	}
 
 	if (!sg_dma_len(host->sg)) {
 		dev_err(host->dev, "DMA SG len == 0\n");
-		return;
+		return true;
 	}
 
 
@@ -231,9 +258,15 @@ static void alcor_data_set_dma(struct alcor_sdmmc_host *host)
 	}
 	host->last_dma_addr = addr;
 
-	alcor_write32(priv, addr, AU6601_REG_SDMA_ADDR);
+	if (alcor_dma6625(host)) {
+		if (!alcor_dma_program(host, addr))
+			return false;
+	} else {
+		alcor_write32(priv, addr, AU6601_REG_SDMA_ADDR);
+	}
 	host->sg = sg_next(host->sg);
 	host->sg_count--;
+	return true;
 }
 
 static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
@@ -245,7 +278,7 @@ static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
 	if (data->flags & MMC_DATA_WRITE)
 		ctrl |= AU6601_DATA_WRITE;
 
-	if (data->host_cookie == COOKIE_MAPPED) {
+	if (data->host_cookie == COOKIE_MAPPED && !host->dma_fallback) {
 		/*
 		 * For DMA transfers, this function is called just once,
 		 * at the start of the operation. The hardware can only
@@ -254,21 +287,27 @@ static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
 		 * subsequent pages to be transferred upon IRQ events
 		 * indicating that the single-page DMA was completed.
 		 */
-		alcor_data_set_dma(host);
-		ctrl |= AU6601_DATA_DMA_MODE;
-		host->dma_on = 1;
-		alcor_write32(priv, data->sg_count * 0x1000,
-			       AU6601_REG_BLOCK_SIZE);
-	} else {
-		/*
-		 * For PIO transfers, we break down each operation
-		 * into several sector-sized transfers. When one sector has
-		 * complete, the IRQ handler will call this function again
-		 * to kick off the transfer of the next sector.
-		 */
-		alcor_write32(priv, data->blksz, AU6601_REG_BLOCK_SIZE);
+		if (alcor_data_set_dma(host)) {
+			ctrl |= AU6601_DATA_DMA_MODE;
+			host->dma_on = 1;
+			alcor_write32(priv, data->sg_count * 0x1000,
+				       AU6601_REG_BLOCK_SIZE);
+			goto start;
+		}
+		/* la lectura de vuelta no coincide: esta peticion va por PIO */
+		host->dma_fallback = 1;
+		st.dma_fallbacks++;
+		alcor_prepare_sg_miter(host);
 	}
+	/*
+	 * For PIO transfers, we break down each operation
+	 * into several sector-sized transfers. When one sector has
+	 * complete, the IRQ handler will call this function again
+	 * to kick off the transfer of the next sector.
+	 */
+	alcor_write32(priv, data->blksz, AU6601_REG_BLOCK_SIZE);
 
+start:
 	alcor_write8(priv, ctrl | AU6601_DATA_START_XFER,
 		      AU6601_DATA_XFER_CTRL);
 }
@@ -352,6 +391,7 @@ static void alcor_prepare_data(struct alcor_sdmmc_host *host,
 	host->blocks = data->blocks;
 	host->sg = data->sg;
 	host->sg_count = data->sg_count;
+	host->dma_fallback = 0;
 	dev_dbg(host->dev, "prepare DATA: sg %i, blocks: %i\n",
 			host->sg_count, host->blocks);
 
@@ -459,7 +499,7 @@ static void alcor_finish_data(struct alcor_sdmmc_host *host)
 		st.data_reqs++;
 		st.data_ns += ktime_get_ns() - host->req_t0;
 		st.data_blocks += data->blocks;
-		if (data->host_cookie == COOKIE_MAPPED)
+		if (data->host_cookie == COOKIE_MAPPED && !host->dma_fallback)
 			st.dma_reqs++;
 		host->req_t0 = 0;
 	}
@@ -1398,7 +1438,6 @@ static void alcor_hw_init(struct alcor_sdmmc_host *host)
 	 * exact meaning of this register is not clear.
 	 */
 	alcor_write8(priv, alcor_dma6625(host) ? 1 : cfg->dma, AU6601_DMA_BOUNDARY);
-	alcor_dma_hw_setup(host);
 
 	/* make sure all pins are set to input and VDD is off */
 	alcor_write8(priv, 0, AU6601_OUTPUT_ENABLE);
