@@ -434,3 +434,15 @@ Una única escritura a 0xF1 en todo el driver, en la rutina de ajuste inicial de
 ### 25.3 Cambios (`dkms/` sin tocar; por defecto nada cambia)
 - **`uhs_f1`** (uint, 0444, def. 0; ej. `0x02`): máscara OR para 0xF1 (solo variante B, nunca otros registros), aplicada en `hw_init` (arranque/reanudación = el punto de Windows). Se restaura el valor original al descargar y cuando `uhs_tries` agota los intentos de 1,8 V; se vuelve a aplicar al quitar la tarjeta. Aviso: Windows nunca lo restaura (el cambio es estático); la restauración la pidió el usuario.
 - **`uhs_diag`**: tras el intento de cambio (o el primer fallo) vuelca 0x10-0xFF con el formato del volcado de Windows y un **diff automático** (`UHS diff 0xNN: linux=… windows=… (xor …)`). **0x00-0x0F no se leen** (punteros/estado de DMA y el FIFO de datos en 0x08). **Nunca se escribe 0x0C**. Comprobado en seco con un programa de prueba que contiene la misma función: formato idéntico, 4 diferencias detectadas en un caso simulado. Diferencias esperables aun sin fallo: 0x52 (Linux 0x04, Windows 0x10), 0xF1, y todo lo que dependa del estado de la tarjeta.
+
+## Vigesimosexta tanda (rama `uhs`): diff de registros frente a Windows (log 164512)
+
+`uhs_f1=0x02` no arregló el cambio a 1,8 V (descartado). Análisis en `NOTAS.md` 8.11: ninguna de las diferencias de configuración es un registro de señalización UHS; las escrituras de Windows que Linux no hace son 0x51 (LED), 0x52 bit 4, 0x53 y 0x54/0x56 (LTR) y 0xB4 (interrupciones de Memory Stick). 0x80 no lo escribe Windows (registro de estado); 0x82 no se toca en el cambio y Windows lo pone a 0x20 solo tras ACMD6 (sin discrepancia); 0x6C/0x6E son por petición.
+
+Nuevos bits de `uhs_win` (todos aplicados en `hw_init`, variante B, restaurados al descargar y al agotar `uhs_tries`, reaplicados al quitar la tarjeta; por defecto 0):
+- **bit 2 (4)**: `0x52 |= 0x10` (Windows escribe 0x14; el bit 2 es un pulso que se borra solo, como lo demuestra que Linux escriba 0x04 y lea 0x00).
+- **bit 3 (8)**: LTR (`0x54=0x9008`, `0x56=0x9005`, config `0x104=0x90059008` si la capacidad LTR está en 0x100, `0x53=0x01`), solo con `DevCtl2.LTR_EN` como Windows.
+- **bit 4 (16)**: `0x51 = 0x03` (LED).
+No se replica 0xB4 (Memory Stick: sin manejador, riesgo de IRQ compartida desatendida). **Nunca se escribe 0x0C.** Combinación más fiel: `uhs=50 uhs_diag=1 uhs_check_ms=10 uhs_f1=0x02 uhs_win=31` (bits 0-4).
+
+Nota: con `uhs_diag` el reloj sigue parado ~+20 ms más por las muestras; con `uhs_win` bit 0 se reprograma justo después de `0x83=0x80`, así que esas muestras ya ven el reloj en marcha. `uhs_win` bit 0 aún no se había probado en hardware cuando se hizo el diff.
