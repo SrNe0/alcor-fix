@@ -250,3 +250,8 @@ El **contador** (MMIO 0x05) se sigue leyendo: en la primera página un valor ≠
 
 ### 15.3 Seguridad al cargar: no hacer DMA sin IOMMU de traducción
 En el probe de `alcor` (tras sanear `use_dma`), si `use_dma != 0` se consulta `iommu_get_domain_for_dev()` del dispositivo PCI (el que hace el DMA). Si el dominio tiene `__IOMMU_DOMAIN_DMA_API` (DMA o DMA-FQ) se anota con `dev_info` y se permite; si no hay IOMMU o el dominio es `identity`, se avisa con `dev_warn` y se **fuerza `use_dma=0`**, salvo que se pase `dma_sin_iommu=1` (0444, def. 0), que lo permite con un `dev_warn` de peligro. Complementa a `probar.sh`/`dma_prueba.sh`, que ya lo comprueban desde el espacio de usuario: esto protege también una carga manual, por udev o por DKMS. No probado con hardware: en la máquina de pruebas (`iommu_group` tipo `DMA-FQ`) debe salir el `dev_info`; para ver el aviso habría que arrancar sin `intel_iommu=on`.
+
+### 15.4 `probar.sh`: `dma_sin_iommu` y comprobación de `use_dma` efectivo
+- Si `PARAMS_ALCOR` lleva `dma_sin_iommu=1`, se omite la comprobación de `iommu_group` (con un AVISO), de modo que el módulo decide (ver 15.3).
+- Tras cargar, si se pidió `use_dma != 0` y `/sys/module/alcor/parameters/use_dma` es otro valor (el módulo lo forzó a 0 por falta de IOMMU de traducción, o por pedir `use_dma=1`), aborta con un mensaje en vez de hacer una «prueba DMA» que en realidad es PIO.
+Probado en seco con un árbol `/sys` falso: `use_dma=2` sin tipo aborta, con `dma_sin_iommu=1` avisa y sigue, con `DMA-FQ` pasa, y sin `use_dma` no hace nada. La comprobación posterior a la carga no se pudo probar sin cargar módulos.

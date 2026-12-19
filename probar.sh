@@ -60,7 +60,11 @@ done
 # use_dma != 0 sin IOMMU: un TLP de DMA equivocado escribiria en RAM de verdad
 # (con la IOMMU activa se bloquea y queda en el log). Se exige iommu_group.
 USE_DMA="$(printf '%s\n' $PARAMS_ALCOR | sed -n 's/^use_dma=//p' | tail -n1)"
-if [ -n "$USE_DMA" ] && [ "$USE_DMA" != 0 ]; then
+SIN_IOMMU="$(printf '%s\n' $PARAMS_ALCOR | sed -n 's/^dma_sin_iommu=//p' | tail -n1)"
+case "$SIN_IOMMU" in 1|Y|y) SIN_IOMMU=1;; *) SIN_IOMMU=0;; esac
+if [ -n "$USE_DMA" ] && [ "$USE_DMA" != 0 ] && [ "$SIN_IOMMU" = 1 ]; then
+    echo "AVISO: dma_sin_iommu=1: se omite la comprobacion de la IOMMU; un DMA con direccion equivocada escribiria en RAM." >&2
+elif [ -n "$USE_DMA" ] && [ "$USE_DMA" != 0 ]; then
     if [ ! -e "/sys/bus/pci/devices/0000:$DEV/iommu_group" ]; then
         echo "ABORTO: use_dma=$USE_DMA pero 0000:$DEV no tiene iommu_group (IOMMU desactivada)." >&2
         echo "        Activa la IOMMU (intel_iommu=on en la linea de comandos del kernel) y reinicia." >&2
@@ -177,6 +181,15 @@ printf '%s\n' '# creado por probar.sh; se borra al terminar' 'blacklist alcor' '
         echo "ABORTO: los modulos cargados NO son los de src/ (prueba invalida)."
         echo "        Descarga con: rmmod alcor; rmmod alcor_pci"
         exit 1
+    fi
+    # El modulo puede forzar use_dma=0 al cargar (sin IOMMU de traduccion, o use_dma=1 aun no habilitado)
+    if [ -n "$USE_DMA" ] && [ "$USE_DMA" != 0 ]; then
+        USE_DMA_REAL="$(cat /sys/module/alcor/parameters/use_dma 2>/dev/null)"
+        if [ "$USE_DMA_REAL" != "$USE_DMA" ]; then
+            echo "ABORTO: pediste use_dma=$USE_DMA pero el modulo quedo con use_dma=${USE_DMA_REAL:-?} (lo fuerza a 0 sin IOMMU de traduccion o con use_dma=1; ver 'alcor-fix' en el journal)."
+            exit 1
+        fi
+        echo "use_dma efectivo: $USE_DMA_REAL"
     fi
     # Refuerzo (si hay debugfs) y comprobacion de que el mensaje por bloque esta apagado
     if [ -e "$CTL" ]; then
