@@ -48,6 +48,15 @@ for f in alcor_pci.ko alcor.ko; do
 done
 mkdir -p "$DIR/logs"
 
+# Los .ko estan versionados en git: no probar binarios viejos o de otro kernel.
+for m in alcor_pci alcor; do
+    for f in "$DIR/src/$m.c" "$DIR/src/alcor_pci.h"; do
+        [ "$f" -nt "$DIR/src/$m.ko" ] && { echo "ABORTO: $(basename "$f") es mas nuevo que src/$m.ko; ejecuta make en src/." >&2; exit 1; }
+    done
+    VM="$(modinfo -F vermagic "$DIR/src/$m.ko" 2>/dev/null | cut -d' ' -f1)"
+    [ "$VM" = "$(uname -r)" ] || { echo "ABORTO: src/$m.ko es para el kernel '$VM', no para $(uname -r); ejecuta make en src/." >&2; exit 1; }
+done
+
 # 1. Nada de mmcblk montado (la tarjeta puede llevar el sistema de archivos
 #    directamente en /dev/mmcblk0, sin particiones).
 MONTADO="$(grep -E '^/dev/mmcblk[0-9]+(p[0-9]+)? ' /proc/mounts || true)"
