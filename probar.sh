@@ -57,6 +57,19 @@ for m in alcor_pci alcor; do
     [ "$VM" = "$(uname -r)" ] || { echo "ABORTO: src/$m.ko es para el kernel '$VM', no para $(uname -r); ejecuta make en src/." >&2; exit 1; }
 done
 
+# use_dma != 0 sin IOMMU: un TLP de DMA equivocado escribiria en RAM de verdad
+# (con la IOMMU activa se bloquea y queda en el log). Se exige iommu_group.
+USE_DMA="$(printf '%s\n' $PARAMS_ALCOR | sed -n 's/^use_dma=//p' | tail -n1)"
+if [ -n "$USE_DMA" ] && [ "$USE_DMA" != 0 ]; then
+    if [ ! -e "/sys/bus/pci/devices/0000:$DEV/iommu_group" ]; then
+        echo "ABORTO: use_dma=$USE_DMA pero 0000:$DEV no tiene iommu_group (IOMMU desactivada)." >&2
+        echo "        Activa la IOMMU (intel_iommu=on en la linea de comandos del kernel) y reinicia." >&2
+        echo "        Sin IOMMU, un DMA con direccion equivocada escribiria en memoria del sistema." >&2
+        exit 1
+    fi
+    echo "IOMMU: 0000:$DEV en iommu_group $(basename "$(readlink -f "/sys/bus/pci/devices/0000:$DEV/iommu_group")")"
+fi
+
 # 1. Nada de mmcblk montado (la tarjeta puede llevar el sistema de archivos
 #    directamente en /dev/mmcblk0, sin particiones).
 MONTADO="$(grep -E '^/dev/mmcblk[0-9]+(p[0-9]+)? ' /proc/mounts || true)"
