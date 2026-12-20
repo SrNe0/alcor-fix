@@ -112,8 +112,77 @@ módulo queda en modo 0 hasta recargarlo.
    `probar.sh ... dma_mode=0`; `./dma2_lectura.sh leer` debe dar sha256 OK. Solo entonces borrar el marcador.
 3. No pasar al siguiente escalón: pásame el `dev_err`, las líneas anteriores y la salida de `leer`.
 
-## 4. Al terminar
+## 4. Al terminar (lectura)
 
 Con la escalera completa y limpia: repetir el escalón con N=256 **dos veces más** (tres lecturas de 100 MiB en total
 sin errores) y, después, probar `dma_mode2_writes=1` en una escalera aparte (con copia y restauración, como
 `dma_prueba_escritura.sh`). No cambiar los valores por defecto del paquete DKMS hasta tener las tres tandas limpias.
+
+## 5. Escalera de ESCRITURA (`dma_mode2_writes=1`)
+
+**Solo después de la escalera de lectura completa** (hecha: N = 1 … 256 limpios) y con la tarjeta preparada así:
+- **haz copia de lo que importe de la tarjeta**: el script solo crea y borra `.dma2-wtest.bin`, pero los metadatos del
+  sistema de ficheros (FAT/exFAT, directorios) se escriben por el mismo camino de DMA;
+- el fichero de referencia de lectura (`./dma2_lectura.sh crear`, con `dma_mode=0`) ya está en la tarjeta;
+- vigilante encendido en la otra terminal (`sudo ./dma2_vigilante.sh`), igual que en lectura.
+
+Escalones N = 2, 16 y 256 (ninguno se salta, en ese orden). Para cada N:
+```
+sudo PARAMS_ALCOR="use_dma=1 max_blk_count=2048 uhs=104 pio_stats=1 dma_timing=1 dma_mode=2 dma_mode2_writes=1 dma_seg_max_pages=N" ./probar.sh
+# esperar el montaje
+./dma2_escritura.sh                # REMOUNT=1 ./dma2_escritura.sh  para desmontar y volver a montar antes de releer
+umount /run/media/$USER/SDCARD
+```
+(`use_dma=1` es obligatorio: con `use_dma=2` las escrituras van siempre por PIO.) Lo que hace `dma2_escritura.sh`, sin sudo:
+1. relee el fichero de referencia en esta configuración y compara su sha256 (si falla, **no escribe nada**);
+2. escribe un fichero aleatorio propio de 100 MiB (`dd oflag=direct conv=fsync`, `sync -f`);
+3. lo relee con `iflag=direct` (O_DIRECT: no pasa por la caché de páginas, no hace falta vaciarla con sudo) y compara su
+   sha256 con el del original local;
+4. si todo coincide, lo borra. Si no, **lo conserva** y se niega a empezar otra vez hasta que lo borres a mano.
+
+**Criterio de cada escalón** (todos): `RESULTADO: escritura correcta`; línea `DMA:` de la **escritura** con `fallbacks a PIO 0`,
+`puntero!=esperado 0`, `contador!=escrito 0`, `EIO 0`; `tramos:` ≈ 256/N por petición y N páginas por tramo (si salen 256 por
+petición con N > 1, las escrituras no están usando tramos: revisa `dma_mode2_writes`); el vigilante en silencio; ningún
+`alcor-fix: dma_mode=2: anomalia` en el journal; y en el `dmesg` ningún `timeout` ni `-110`.
+
+Particularidad de escritura: el chip puede estar ocupado (programación de la tarjeta) en mitad de un tramo. El watchdog
+de escrituras (3 s sin progreso) se rearma por **tramo**, no por página: con N = 256 una petición de 1 MiB tiene que
+terminar dentro de esos 3 s. A 45 MB/s son ≈ 23 ms, pero la primera escritura en una zona virgen de la tarjeta llegó a
+tardar 720 ms por página en pruebas anteriores. Si sale un `timeout` en N=256 y no en N=16, es esto.
+Anota MB/s de escritura, el reparto de `dma_timing` (ciclo, espera de busy de CMD12, CMD13) y compáralo con el modo 0
+(45 MB/s). Esperable (hipótesis): la mejora es pequeña, porque el cuello de la escritura es la tarjeta.
+
+**Si salta el vigilante o el script falla:** igual que en §3 (dura = apagado completo sin tocar nada; blanda = chip vivo,
+el driver ya está en modo 0). Con un fallo de datos, el fichero malo queda en la tarjeta y su copia local se indica en la
+salida: **no la borres hasta pasármela**. Tras un fallo de escritura, comprobar el sistema de ficheros antes de seguir
+(sin montar, con sudo, solo lectura): `sudo fsck.exfat -n /dev/mmcblk0p1` o `sudo fsck.fat -n /dev/mmcblk0p1`.
+
+## 6. Medición justa (tipo CrystalDiskMark) y de dónde salen los huecos entre peticiones
+
+**Dónde salen los huecos.** (a) **Lectura: son el método de medida.** `dd | sha256sum` no solapa lectura y hash; en esta CPU
+`sha256sum` de 100 MiB tarda 217 ms, y el hueco medido era de 220-380 ms (NOTAS.md §10.9). `bench.sh` imprime ahora el coste
+del hash y la lectura descontándolo; `dma2_lectura.sh` hace una pasada **sin hash** (`dd of=/dev/null`) y otra con hash.
+(b) **Núcleo MMC.** El bloque ya solapa la preparación de la petición siguiente: `mmc_blk_mq_issue_rw_rq()` hace `rw_prep`
+y `pre_req` (nuestro `dma_map_sg`) mientras la anterior está en curso, luego espera a que acabe y arranca la siguiente. Lo
+que queda entre una y otra es: el despertar del hilo que espera (o `queue_work` a `complete_wq`; este host no declara
+`MMC_CAP_DONE_COMPLETE`, así que el cierre de cada petición pasa por un cambio de contexto, del orden de decenas de µs
+por MiB: candidato a probar, no se ha tocado) y el envío de CMD18/CMD12. (c) **Escrituras:** tras cada petición el
+núcleo consulta el estado (CMD13) hasta que la tarjeta deja de estar ocupada; esa espera depende de la tarjeta y va de
+decenas a cientos de ms (`tm_c13_*` y la espera de busy de CMD12 en `dma_timing`). (d) **dd con `bs=4M`:** una lectura de
+4 MiB se parte en 4 peticiones de 1 MiB que se envían juntas, pero entre una lectura de `dd` y la siguiente la cola se
+vacía (no hay solapamiento) y toda la preparación de la siguiente queda en el hueco.
+
+**Medición justa con `fio`** (no está instalado en este equipo y no lo he instalado: `sudo pacman -S fio` si quieres).
+Solo lectura sobre el fichero de referencia (`--readonly` hace que fio rechace cualquier escritura), O_DIRECT, bloque de
+1 MiB (una petición del MMC), sin hash y con la cola vista por el bloque de 1 y de 8 (CrystalDiskMark SEQ1M Q1T1 y Q8T1):
+```
+F=/run/media/$USER/SDCARD/.dma2-ref.bin
+fio --name=seq1m-q1 --filename=$F --readonly --rw=read --bs=1M --direct=1 --ioengine=psync   --iodepth=1 --size=100M --time_based --runtime=10 --ramp_time=1
+fio --name=seq1m-q8 --filename=$F --readonly --rw=read --bs=1M --direct=1 --ioengine=libaio --iodepth=8 --size=100M --time_based --runtime=10 --ramp_time=1
+```
+(`--time_based` relee el mismo fichero de 100 MiB durante 10 s; la tarjeta no tiene caché en el equipo, así que esto mide
+la tarjeta y el camino de DMA.) Para ver qué hace el driver durante la medida, antes y después de cada `fio`
+(las estadísticas son acumulativas): `cat /sys/module/alcor/parameters/stat_tm_{gap_n,gap_ns,reqs,req_ns}`; el hueco medio
+entre peticiones es `gap_ns/gap_n`. Con Q8 se espera menos hueco (la siguiente petición ya está en cola) y con Q1
+más; si Q1 ≈ Q8, el hueco es del driver o del núcleo MMC y no del método. La comparación con Windows debe hacerse con
+CrystalDiskMark SEQ1M en el mismo equipo y tarjeta, que usa exactamente este patrón.
