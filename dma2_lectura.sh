@@ -46,14 +46,14 @@ fi
 [ -f "$FILE" ] || die "falta $FILE en la tarjeta."
 H0="$(cut -d' ' -f1 "$REF")"
 echo "=== dma2_lectura $(date -Is) kernel $(uname -r) ==="
-echo "alcor: use_dma=$(p use_dma) dma_mode=$(p dma_mode) dma_seg_max_pages=$(p dma_seg_max_pages) dma_mode2_writes=$(p dma_mode2_writes) pio_stats=$(p pio_stats) dma_timing=$(p dma_timing) max_blk_count=$(p max_blk_count) uhs=$(p uhs)"
+echo "alcor: use_dma=$(p use_dma) dma_mode=$(p dma_mode) dma_seg_max_pages=$(p dma_seg_max_pages) dma_mode2_writes=$(p dma_mode2_writes) dma_bounce=$(p dma_bounce) pio_stats=$(p pio_stats) dma_timing=$(p dma_timing) max_blk_count=$(p max_blk_count) uhs=$(p uhs)"
 [ "$(p dma_mode)" = 2 ] || echo "AVISO: dma_mode=$(p dma_mode): esto es una lectura en modo 0 (referencia de velocidad), no una prueba de tramos."
 NAMES="$(grep -o 'NAMES="[^"]*"' "$DIR/bench.sh" | head -1 | sed 's/NAMES="//;s/"//')"
 snap() { local n; for n in $NAMES; do echo -n "$(cat "$PAR/stat_$n" 2>/dev/null || echo 0) "; done; echo; }
 STATS=0; [ "$(p pio_stats)" = Y ] && STATS=1
 TM=0; [ "$(p dma_timing)" = Y ] && TM=1
 BUS_MHZ="${BUS_MHZ:-208}"; BUS_BITS="${BUS_BITS:-4}"
-for f in informe informe_dma informe_tm informe_bytes_req; do eval "$(sed -n "/^$f() {/,/^}/p" "$DIR/bench.sh")"; done
+for f in informe informe_dma informe_tm informe_bytes_req informe_bounce; do eval "$(sed -n "/^$f() {/,/^}/p" "$DIR/bench.sh")"; done
 mbs() { awk -v b="$1" -v us="$2" 'BEGIN{ if(us<=0) us=1; printf "%.2f", b/us }'; }
 FALLO=0
 # Coste del hash en esta CPU (sha256sum de un fichero local de la misma longitud): en "dd | sha256sum" dd no empieza la
@@ -71,7 +71,7 @@ for r in $(seq 1 "$REPS"); do
     ahora_us; t1=$T; s1="$(snap)"
     us=$((t1 - t0))
     echo "--- lectura $r, sin hash: $(mbs "$SIZE" "$us") MB/s ($((us / 1000)) ms) ---"
-    informe lectura "$s0" "$s1" "$us"; informe_dma lectura "$s0" "$s1"; informe_bytes_req lectura "$s0" "$s1"; informe_tm lectura "$s0" "$s1" "$us"
+    informe lectura "$s0" "$s1" "$us"; informe_dma lectura "$s0" "$s1"; informe_bytes_req lectura "$s0" "$s1"; informe_bounce lectura "$s0" "$s1" "$us"; informe_tm lectura "$s0" "$s1" "$us"
     # pasada B: verificacion por hash (esta es la lectura comparable con bench.sh)
     ahora_us; t0=$T
     H1="$(dd if="$FILE" bs=4M iflag=direct status=none 2>/dev/null | sha256sum | cut -d' ' -f1)"
