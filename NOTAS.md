@@ -75,7 +75,7 @@ Diferencias entre las variantes A y B que aparecen en este análisis:
 ## 2. Tabla de los ajustes de sección de configuración del 6625
 
 «Por defecto» es el valor que usa el driver si la clave no existe. Todas las claves `claves de configuración generales`
-se leen en **AddDevice** (lectura de la configuración del dispositivo en `ext.c`). Las
+se leen en **AddDevice** (lectura de la configuración del dispositivo). Las
 `claves de configuración de SD` y `claves de configuración de Memory Stick` se leen al crear el contexto de SD y de MS (también en AddDevice).
 
 ### 2.1 Tabla resumen
@@ -477,7 +477,7 @@ deducido), **[HIPÓTESIS]** (inferencia sin comprobar), **[NO DETERMINADO]**.
 | la rutina de reducción de reloj tras error | Reduce el reloj según tabla y vuelve a llamar a la rutina de enumeración completa de la tarjeta SD tras un error de E/S | seguro |
 | la rutina de apagado de la tarjeta / la rutina de encendido de la tarjeta | Apagado (0x7a, 0x70, 0x85=0 + espera) / encendido (0x70, 20 ms, 0x7a, 0x83=0x80, espera) | seguro |
 | la rutina de envío de comando con espera / la rutina de elección del temporizador de comando | Envío de un comando con su espera / elección del temporizador de comando | seguro |
-| la rutina de lectura de la configuración (`ext.c`) | Lee de la clave de registro los parámetros `claves de configuración de SD` y fija sus valores por defecto | seguro |
+| la rutina de lectura de la configuración | Lee de la clave de registro los parámetros `claves de configuración de SD` y fija sus valores por defecto | seguro |
 
 ### 8.1 Cambio de tensión (CMD11): secuencia exacta
 
@@ -634,7 +634,7 @@ normalizar 0x86 (bits 7:6) → **pads → PLL → 0x88 → 0x72** (la rutina «p
   [PROBABLE]
 - **Tamaño máximo de petición de Windows** (relevante para la fase de peticiones): `longitud máxima de transferencia de disco` por defecto
   **0x80000 (512 KiB)**, recortado a ese máximo y alineado a 512; se entrega como `MaximumTransferLength` del descriptor de adaptador
-  de almacenamiento junto con `MaximumPhysicalPages` = (longitud >> 12) + 1 = 129 (la rutina de ioctl de transferencia directa, `ioctl.c`). Es decir, **Windows nunca manda
+  de almacenamiento junto con `MaximumPhysicalPages` = (longitud >> 12) + 1 = 129 (la rutina de ioctl de transferencia directa). Es decir, **Windows nunca manda
   más de 512 KiB por petición**; Linux con `max_blk_count` = 2048 (1 MiB) supera lo que Windows demuestra. [SEGURO]
 
 ### 8.7 Lista priorizada para Linux y lo que no se pudo determinar
@@ -811,7 +811,7 @@ Conclusión: **el cambio de tensión siempre funcionó** (CMD11, `0x83=0`, `0x85
 0x84 (16 bits) a 1,8 V no refleja el estado de CMD/DAT0-3** (se queda en `0x01f0` aunque la tarjeta ya opere a 1,8 V y responda a CMD19, CMD18, CMD25). Es independiente del
 reloj (bit 0), de la espera (`uhs_check_ms`), de 0xF1, 0x51, 0x52 y LTR (todo descartado en las pruebas previas, §8.9-§8.12).
 
-**Qué comprueba Windows tras el cambio** (una rutina del driver, sd.c): tras `0x83=0x80` y el reloj, espera 10 ms y exige `(0x84 & 0x800F) == 0x800F` (lectura de 16 bits); si no, devuelve error.
+**Qué comprueba Windows tras el cambio** (una rutina del driver): tras `0x83=0x80` y el reloj, espera 10 ms y exige `(0x84 & 0x800F) == 0x800F` (lectura de 16 bits); si no, devuelve error.
 Es decir, Windows sí usa esa lectura, y en Windows (volcado SDR104, §8.10) lee `FF 81`. Por qué en Linux lee distinto **es una pregunta abierta [HIPÓTESIS]**: ¿lectura de 16 bits frente a dos de
 8 bits?, ¿algún estado previo que Windows deja? Como no se puede replicar de forma fiable, **Linux ya no decide con 0x84 tras el cambio**: el núcleo valida con el tuning (CMD19, 16 fases)
 y, si ninguna fase es buena, el fallback existente quita los caps UHS y la tarjeta vuelve a High Speed a 3,3 V. La comprobación «todo en bajo» tras CMD11 sí se mantiene (funciona).
