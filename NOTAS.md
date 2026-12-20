@@ -453,8 +453,7 @@ Ordenada por probabilidad de arreglar cada síntoma. En cada uno, el criterio de
 ## 8. UHS-I (SDR50, SDR104, DDR50): análisis de AmPeStorU.sys
 
 Alcance: solo lectura del binario (descompilación de Ghidra (análisis local, no incluido) y, donde se indica,
-desensamblado con `objdump`). Todo está descrito con mis palabras; no se copia código. Direcciones = VA de la imagen
-(base 0x140000000). Nivel de confianza en cada punto: **[SEGURO]** (leído directamente, y comprobado en el
+desensamblado con `objdump`). Todo está descrito con mis palabras; no se copia código. Nivel de confianza en cada punto: **[SEGURO]** (leído directamente, y comprobado en el
 ensamblador cuando se dice), **[PROBABLE]** (la lectura es clara pero el significado de algún campo es
 deducido), **[HIPÓTESIS]** (inferencia sin comprobar), **[NO DETERMINADO]**.
 
@@ -933,3 +932,27 @@ Lo que hacía el driver entonces: escribía **0x0c = 0x10** (activar ADMA) y **a
 - [NO CLARO] Si MMIO 0x6c admite más de 17 bits (en Linux funciona 0x1E000 con 240 bloques; Windows escribe hasta 16 MiB).
 - [NO CLARO] Si hay un límite de entradas (576) o de tamaño de fragmento (65 535 páginas = 256 MiB) que el chip imponga.
 - [NO CLARO] Cuántos bytes por segundo puede mover el motor con un solo armado largo: el límite de Windows (83/74 MB/s en SDR104) puede no estar en la IRQ sino en la tarjeta o el bus.
+
+### 10.8 dma_mode=2 en el driver Linux (implementado, sin probar en hardware)
+
+Qué se ha medido y qué se ha hecho con ello. Con `dma_timing` (SDR104, 100 MB, 2 pasadas, sha256 correcto), en modo de una página por IRQ:
+
+| | Lectura | Escritura |
+|---|---|---|
+| Velocidad | 61,6 MB/s | 45 MB/s |
+| Ciclo armada → IRQ | 41 µs/página (ideal 39,4) | 60 µs/página |
+| Re-armado por software | 16 µs/página = 410 ms (24 % de la pared) | 15,6 µs/página = 400 ms (17 %) |
+| Huecos entre peticiones | 3,4 ms por MiB = 346 ms (20 %) | muy variables (24 a 672 ms) |
+| Espera de busy de CMD12 | — | 2,5-2,9 ms por petición |
+| Con re-armado 0 | 99,8 MB/s en régimen | — |
+
+Conclusión: en lectura el bus ya va casi al ideal y lo que sobra es el re-armado por página; en escritura el ciclo es 20 µs más lento que el ideal (la tarjeta), así que los tramos ayudarán menos.
+
+**Qué hace `dma_mode=2`**: en lugar de armar cada página de 4 KiB, arma de una vez un **tramo** de hasta N páginas contiguas en el espacio de direcciones de DMA: MMIO 0x05 (16 bits) = N y luego MMIO 0x00 = dirección del tramo, como describe §10.3. Hay una IRQ `DMA_END` por tramo. **No se escribe MMIO 0x0c.** Es el comportamiento de Windows cuando ADMA está desactivada; no está comprobado que el 6625 lo acepte con N > 1.
+
+- **Anchura de 0x05 y tope**: 0x05 se escribe y se lee con 16 bits, pero el máximo que usa Windows por tramo es 16 MiB = 4096 páginas; el driver nunca pide más de 4096 páginas (ni más que la petición: con `max_blk_count=2048`, 256 páginas). Si 0x05 fuese de 8 bits, 256 **no** cabría: lo comprueba la lectura de vuelta del contador (siguiente punto).
+- **Parámetros** (todos con el comportamiento de siempre por defecto): `dma_mode` (0 = una página por IRQ; 2 = tramos; 1 reservado para ADMA), `dma_seg_max_pages` (tope de páginas por tramo; por defecto 1, es decir, idéntico al modo 0) y `dma_mode2_writes` (por defecto 0: con tramos solo se leen; las escrituras siguen de una página en una).
+- **Condiciones**: solo con IOMMU en traducción (dominio DMA o DMA-FQ), familia 6625 y `use_dma != 0`. `dma_sin_iommu=1` **no** habilita el modo 2.
+- **Segmentos**: el IOMMU puede fusionar las páginas de una petición (todas con IOVA contigua) en un segmento DMA largo; en modo 2 se permite hasta una petición entera por segmento y el driver lo **parte en tramos** de como mucho `dma_seg_max_pages`. Cada segmento debe tener dirección y longitud múltiplos de 4 KiB y caber por debajo de 4 GiB, y la suma debe ser exactamente la petición; si no, **esa petición va por PIO** (no se puede rehacer el mapeo sin fusión). Con `dma_mode=0` también se aceptan segmentos fusionados, pero siempre en tramos de una página.
+- **Comprobaciones en cada tramo**: tras escribir 0x05 se lee de vuelta y debe valer lo escrito; en cada `DMA_END` el puntero vivo (MMIO 0x00) debe ser inicio del tramo + N × 4096 (hipótesis a verificar: con una página ya se cumple, con N > 1 no se sabe). En peticiones con tramos de más de una página **cualquier discrepancia aborta la petición con -EIO** (aunque `dma_ptr_strict` esté a 0), y también un error de la petición de cualquier tipo, o que el chip termine antes de lo armado. Tras la primera anomalía **todo el resto de la sesión (hasta recargar el módulo) va en modo 0**, con un `dev_err` (`alcor-fix: dma_mode=2: anomalia (...)`). Si es el primer tramo de la petición, esa petición se repite por PIO.
+- **Estadísticas** (`pio_stats` o `dma_timing`): tramos armados, segmentos DMA mapeados por petición y su longitud (histograma 1, 2-3, 4-15, 16-63, 64-255, ≥256 páginas), IRQ `DMA_END` por petición, y el ciclo armada → IRQ y el re-armado **normalizados por página** (`bench.sh` los muestra).

@@ -1,6 +1,7 @@
 # Plan: DMA de más de una página por armado (contador con tramos y ADMA)
 
-Estado: **plan, nada implementado ni probado en hardware**. Base: NOTAS.md §10 (comportamiento de Windows) y las
+Estado: **`dma_mode=2` (tramos) decidido e implementado en `alcor.c`, sin probar en hardware** (ver NOTAS.md §10.8 y
+`docs/escalera-dma-mode2.md`); ADMA (`dma_mode=1`) sigue siendo solo plan. Medidas de `dma_timing` que lo motivan: NOTAS.md §10.8. Base: NOTAS.md §10 (comportamiento de Windows) y las
 medidas de `dma_timing` (NOTAS.md §10.4). Objetivo: acercar SDR104 a los 83/74 MB/s de Windows (Linux: 64,4/44,9).
 
 ## 0. Qué hay que decidir con las medidas (fase 1) antes de escribir nada
