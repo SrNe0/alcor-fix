@@ -12,11 +12,13 @@ HP Pavilion Gaming Laptop 15-cx0xxx and one Samsung EVO Select U3 (239 GB SDXC) 
 
 | Stage | Bus mode | Read | Write |
 |---|---|---|---|
-| In-tree driver (PIO) | High Speed, 50 MHz, 3.3 V | 1.35 MB/s | 3.76 MB/s |
+| alcor-fix, PIO (`use_dma=0`) * | High Speed, 50 MHz, 3.3 V | 1.35 MB/s | 3.76 MB/s |
 | alcor-fix 0.3 (`use_dma=1 max_blk_count=2048`) | High Speed, 50 MHz, 3.3 V | 21.2 MB/s | 17.0 MB/s |
 | + `uhs=50` | SDR50, 100 MHz, 1.8 V | 39 MB/s | 32 MB/s |
 | + `uhs=104` | **SDR104, 208 MHz, 1.8 V** | **60-61.5 MB/s** | **46 MB/s** |
 | Windows (official driver, same card and laptop) | SDR104 | 83 MB/s | 74 MB/s |
+
+\* Measured with a Kingston microSDHC class 4 card; the in-tree driver does not work on this machine (AER/DPC when the card is enumerated).
 
 100 MB with `bench.sh`, sha256 verified, no kernel errors; a 206 MB copy was verified with `diff`; card
 re-insertion and suspend/resume work (the card stays in SDR104 at 1.8 V).
@@ -75,6 +77,8 @@ DKMS **`alcor-au6625` 0.4**. Detalle de cada cambio y su sección de NOTAS en `C
 |---|---|---|
 | PIO (`use_dma=0`, el defecto del módulo) | 1,35 MB/s | 3,76 MB/s |
 | DMA (`use_dma=1`), peticiones de 240 bloques | 16,3 MB/s | 4,25 MB/s |
+
+Cifras medidas con una **Kingston microSDHC clase 4** (la tarjeta de pruebas inicial). El driver del árbol no funciona en este equipo (AER/DPC al enumerar la tarjeta), así que no hay comparación con él.
 
 Con una **Samsung EVO Select U3 de 239 GB** (SDXC, High Speed a 50 MHz), `use_dma=1`, 100 MB con `bench.sh`
 (sha256 correcto, 0 fallbacks, 0 EIO):
