@@ -983,3 +983,35 @@ Con 256: una IRQ `DMA_END` por MiB, re-armado por software ≈ 0 ms en los 100 M
 - **Las lecturas MMIO son más lentas con DMA en curso** (se ve en el tiempo de ida y vuelta de la lectura de `INT_STATUS` con `dma_timing`). [HIPÓTESIS] La respuesta a una lectura sale del dispositivo por el mismo camino que sus escrituras de DMA (datos hacia la memoria) y, por las reglas de orden de PCIe, no puede adelantarlas: la lectura espera a que se vacíe lo que el chip tiene en vuelo. Es otro motivo para reducir el nº de re-armados: cada uno hace varias lecturas (estado, contador, puntero).
 - **Los huecos de 220-380 ms no son del driver, son del método de medida.** `dd bs=4M | sha256sum` no solapa lectura y hash: `dd` no empieza la lectura siguiente hasta que el hash ha consumido la anterior. En esta CPU (sin extensiones SHA) `sha256sum` de 100 MiB tarda **217 ms**, que es justo el hueco. Descontándolo, la lectura de N=256 sale a ≈ 86-88 MB/s, el mismo orden que lo que hace el chip y que los 83 MB/s de Windows (si esa cifra se midió sin hash). `bench.sh` y `dma2_lectura.sh` imprimen ahora el coste del hash y la lectura sin él.
 - **En escrituras** los huecos tienen otra fuente: el núcleo MMC consulta el estado con CMD13 tras cada petición hasta que la tarjeta acaba de programar, y esa espera varía mucho (de decenas de ms a cientos): ver `tm_c13_*` y la espera de busy de CMD12 en `dma_timing`. Los tramos largos no la reducen.
+
+### 10.10 Resultados con el módulo definitivo de `dma_mode=2` (`mmc->max_seg_size`), SDR104, tramos de 256 páginas
+
+Mismas condiciones (Samsung EVO Select U3, 100 MB, sha256 correcto en todo, 0 EIO / contador / puntero, journal y vigilante limpios, 0 reinicios del chip). **Método principal: `fio`** (O_DIRECT, bloque de 1 MiB, sin hash, sobre un fichero propio): mide la tarjeta y el camino de DMA sin que el hash ni `dd` se sumen al tiempo. `dd | sha256sum` (el método de `bench.sh` hasta ahora) serializa lectura y hash: en esta CPU el hash de 100 MiB cuesta ≈ 217 ms, que se suman a la pared (ver §10.9); por eso las cifras de lectura de `bench.sh` (60-61,5 MB/s con `dma_mode=0`) **no son comparables** con las de `fio` y subestiman la lectura real. Con `dma_mode=0` aún no hay una medida con `fio`.
+
+**Lectura** (`dma_mode=2`, `dma_seg_max_pages=256`):
+
+| Método | MB/s |
+|---|---|
+| `dma2_lectura.sh`, `dd iflag=direct` a `/dev/null` (sin hash) | 87,3 |
+| `fio` O_DIRECT, bs = 1 MiB, cola 1 | 86,9 |
+| `fio` O_DIRECT, bs = 1 MiB, cola 8 | 88,6 |
+| `dd \| sha256sum` (como `bench.sh`; incluye ≈ 217 ms de hash) | 73,5 |
+| Windows, CrystalDiskMark (la variante concreta, Q1 o Q8, no se anotó) | 83 |
+
+Cola 1 ≈ cola 8: los huecos entre peticiones del driver y del núcleo ya no limitan la lectura; está en el límite del bus y la tarjeta (≈ 85 % del ideal de 104 MB/s).
+
+**Escritura** (`dma_mode2_writes=1`, `REMOUNT=1`, verificada tras desmontar y volver a montar):
+
+| `dma_seg_max_pages` | `dma2_escritura.sh` (MB/s) |
+|---|---|
+| modo 0 (referencia anterior, `bench.sh`) | 45-46 |
+| 2 | 43,8 |
+| 16 | 57,3 |
+| 256 | 59,7 |
+
+Con 256: `fio` cola 1 = 61,7 MB/s y cola 8 = 62,3 MB/s. Windows: 74 MB/s. Con 256 el re-armado por software vale 0 y la espera de busy de CMD12 ≈ 2,9 ms por petición (≈ 290 ms por 100 MB de 1756 ms de pared). Con 2 páginas por tramo la escritura va **peor** que el modo 0 (43,8 frente a 45-46): un único experimento, [NO CLARO] si es ruido; no hay motivo para usar valores pequeños.
+
+**Interpretación**
+- La **lectura** ya iguala o supera a Windows en esta tarjeta (87-89 frente a 83), con la salvedad de que no sabemos con qué cola ni con qué tamaño de bloque se midió esa cifra.
+- La **escritura** está ≈ 17 % por debajo de Windows (60-62 frente a 74) y **ya no depende del driver de DMA**: `fio` con cola 8 da lo mismo que con cola 1, y el re-armado es 0. Lo que queda es de la tarjeta y de la secuencia de comandos. El candidato visible es CMD12: cada petición de 1 MiB termina con un CMD12 cuya espera de busy suma ≈ 290 ms por 100 MB; la diferencia con Windows en esos 100 MB es ≈ 340 ms (1756 ms frente a ≈ 1420 ms). [HIPÓTESIS] Windows evita parte de esa espera (peticiones más largas, CMD23 o ambas): ver `docs/plan-cmd23-peticiones.md`.
+- **Error de la cuenta de huecos en escritura (corregido en la medición):** el informe daba huecos de 625 ms con una pared de 1756 ms que no cuadraba. Causa: el «hueco» de la primera petición de una fase se mide desde la última petición de datos **anterior** (si pasó menos de 1 s), y entre la fase anterior y la escritura el script generaba 100 MiB aleatorios y su hash (≈ 0,5 s), tiempo que no pertenece a la fase. Eso explica casi todo el hueco. Ahora se hace una petición de 1 MiB justo antes de la instantánea y el informe imprime «cuenta: peticiones + huecos frente a pared». [HIPÓTESIS] El mismo efecto explica los huecos de escritura de 24 y 672 ms de la primera medida (§10.8) y parte de los huecos de lectura de `bench.sh` (que generaba y hasheaba antes de escribir). Falta repetir una escritura con el script corregido para confirmarlo.
