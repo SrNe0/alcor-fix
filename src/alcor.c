@@ -106,6 +106,33 @@ module_param(dma_max_pages, int, 0644);
 MODULE_PARM_DESC(dma_max_pages, "alcor-fix: SOLO en modo armado: paginas de 4 KiB maximas de la peticion armada (def. 1; tope max_segs = max_blk_count/8, 64 como minimo)");
 
 /*
+ * dma_mode (NOTAS.md 10, docs/plan-dma-adma.md): 0 = un armado por pagina de 4 KiB, una IRQ DMA_END por
+ * pagina (el comportamiento de siempre); 2 = "tramos": se arma de una vez un tramo de hasta
+ * dma_seg_max_pages paginas contiguas en el espacio de DMA (MMIO 0x05 = N paginas, 16 bits, y luego
+ * MMIO 0x00 = direccion) y hay una IRQ DMA_END por tramo. No toca MMIO 0x0c. El valor 1 esta reservado
+ * para ADMA (no implementado). Solo con IOMMU en traduccion (un dominio identity o sin IOMMU fuerza 0).
+ * En modo 2 el IOMMU puede fusionar las paginas de una peticion en un segmento de DMA largo; con
+ * dma_mode=0 tambien se aceptan segmentos fusionados, pero se parten en paginas.
+ */
+static int dma_mode;
+module_param(dma_mode, int, 0444);
+MODULE_PARM_DESC(dma_mode, "alcor-fix: DMA: 0=una pagina por IRQ (def.), 2=tramos de hasta dma_seg_max_pages paginas contiguas por IRQ (sin tocar 0x0c; experimental)");
+
+/*
+ * Tope duro de paginas por tramo: MMIO 0x05 es de 16 bits (se escribe y se lee con 16 bits), pero
+ * el maximo que usa Windows es 16 MiB por tramo = 4096 paginas (NOTAS.md 10.3), asi que nunca se pide
+ * mas. Ademas, un tramo nunca pasa de las paginas de la peticion (max_blk_count: 2048 bloques = 256).
+ */
+#define ALCOR_DMA_SEG_HARD_MAX	4096
+static uint dma_seg_max_pages = 1;
+module_param(dma_seg_max_pages, uint, 0644);
+MODULE_PARM_DESC(dma_seg_max_pages, "alcor-fix: dma_mode=2: paginas de 4 KiB maximas por tramo (def. 1 = como el modo 0; tope 4096)");
+
+static bool dma_mode2_writes;
+module_param(dma_mode2_writes, bool, 0644);
+MODULE_PARM_DESC(dma_mode2_writes, "alcor-fix: dma_mode=2: usar tramos tambien en escrituras (def. 0: las escrituras siguen en una pagina por IRQ)");
+
+/*
  * Tamano maximo de una peticion (bloques de 512 B). 240 es el valor del driver
  * original ("igual que el driver del fabricante"): una ELECCION del driver, no un
  * limite medido del chip. En DMA la peticion llega al chip como bytes en MMIO
@@ -221,6 +248,9 @@ module_param(dma_timing, bool, 0644);
 MODULE_PARM_DESC(dma_timing, "alcor-fix: medir latencias por pagina del DMA en stat_tm_* (def. 0)");
 
 static struct {
+	u64 dma_runs, dma_segs, dma_seg_reqs;	/* tramos armados; segmentos DMA mapeados y peticiones que los aportan */
+	u64 dma_sgh0, dma_sgh1, dma_sgh2, dma_sgh3, dma_sgh4, dma_sgh5;	/* segmentos por paginas: 1, 2-3, 4-15, 16-63, 64-255, >=256 */
+	u64 tm_first_pg, tm_cyc_pg, tm_rearm_pg;	/* paginas de los tramos de cada grupo (normalizar por pagina) */
 	u64 tm_reqs, tm_req_ns;		/* peticiones DMA y su pared (alcor_request -> mmc_request_done) */
 	u64 tm_first_n, tm_first_ns;	/* pagina 1: armada -> IRQ DMA_END (incluye latencia de acceso de la tarjeta) */
 	u64 tm_cyc_n, tm_cyc_ns;	/* paginas 2..N: armada -> IRQ DMA_END (bus + IRQ) */
@@ -242,6 +272,9 @@ static struct {
 	u64 dma_ptr_mismatch, dma_cnt_mismatch, dma_eio;
 } st;
 #define ALCOR_STAT(n) module_param_named(stat_##n, st.n, ullong, 0444)
+ALCOR_STAT(dma_runs); ALCOR_STAT(dma_segs); ALCOR_STAT(dma_seg_reqs);
+ALCOR_STAT(dma_sgh0); ALCOR_STAT(dma_sgh1); ALCOR_STAT(dma_sgh2); ALCOR_STAT(dma_sgh3); ALCOR_STAT(dma_sgh4); ALCOR_STAT(dma_sgh5);
+ALCOR_STAT(tm_first_pg); ALCOR_STAT(tm_cyc_pg); ALCOR_STAT(tm_rearm_pg);
 ALCOR_STAT(tm_reqs); ALCOR_STAT(tm_req_ns); ALCOR_STAT(tm_first_n); ALCOR_STAT(tm_first_ns);
 ALCOR_STAT(tm_cyc_n); ALCOR_STAT(tm_cyc_ns); ALCOR_STAT(tm_rearm_n); ALCOR_STAT(tm_rearm_ns);
 ALCOR_STAT(tm_dend_n); ALCOR_STAT(tm_dend_ns); ALCOR_STAT(tm_tail_n); ALCOR_STAT(tm_tail_ns);
@@ -284,7 +317,12 @@ struct alcor_sdmmc_host {
 	/* IRQ de datos recibidas durante la peticion armada, por tipo (solo diagnostico) */
 	u32 aq_buf, aq_dend, aq_dmaend, aq_cmd, aq_other, aq_pages;
 	unsigned int dma_failed:1;	/* no se pudo re-armar una pagina: error de datos inmediato */
-	u16 dma_progd, dma_chkd;	/* paginas programadas / con el puntero ya comprobado en esta peticion */
+	u16 dma_progd, dma_chkd;	/* tramos programados / con el puntero ya comprobado en esta peticion */
+	u16 dma_run_max;		/* paginas maximas por tramo en esta peticion (1 = modo 0) */
+	u16 dma_last_pages;		/* paginas del ultimo tramo armado */
+	u16 dma_seg_off;		/* paginas ya armadas del segmento DMA actual */
+	unsigned int dma_m2:1;		/* dma_mode=2 efectivo (IOMMU en traduccion y familia 6625) */
+	unsigned int dma_m2_off:1;	/* anomalia en un tramo: modo 0 el resto de la sesion */
 
 	struct mutex cmd_mutex;
 
@@ -404,40 +442,52 @@ static struct device *alcor_dma_dev(struct alcor_sdmmc_host *host)
  * registro podria estar vivo tambien: solo se cuenta (stat_dma_cnt_mismatch) y
  * con dma_ptr_strict=1 es error.
  */
-static bool alcor_dma_program(struct alcor_sdmmc_host *host, u32 addr)
+static void alcor_m2_anomaly(struct alcor_sdmmc_host *host, const char *why)
+{
+	if (host->dma_m2_off)
+		return;
+	host->dma_m2_off = 1;
+	dev_err(host->dev,
+		"alcor-fix: dma_mode=2: anomalia (%s); modo 0 (una pagina por IRQ) hasta recargar el modulo\n", why);
+}
+
+static bool alcor_dma_program(struct alcor_sdmmc_host *host, u32 addr, u16 pages)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
 	u16 rcnt;
 
-	alcor_write16(priv, 1, AU6601_DMA_BOUNDARY);
+	alcor_write16(priv, pages, AU6601_DMA_BOUNDARY);
 	alcor_write32(priv, addr, AU6601_REG_SDMA_ADDR);
 
 	rcnt = alcor_read8(priv, AU6601_DMA_BOUNDARY) |
 	       alcor_read8(priv, AU6601_DMA_BOUNDARY + 1) << 8;
 	if (host->dma_armed_req && !host->aq_pages)
 		dev_info(host->dev,
-			 "alcor-fix: DMA armado: CMD%u arg=0x%08x IOVA 0x%08x contador 0x%04x (esperado 1) puntero vivo MMIO 0x00 = 0x%08x (no se compara) paginas=%d\n",
+			 "alcor-fix: DMA armado: CMD%u arg=0x%08x IOVA 0x%08x contador 0x%04x (esperado %u) puntero vivo MMIO 0x00 = 0x%08x (no se compara) segmentos=%d\n",
 			 host->mrq ? host->mrq->cmd->opcode : 0,
-			 host->mrq ? host->mrq->cmd->arg : 0, addr, rcnt,
+			 host->mrq ? host->mrq->cmd->arg : 0, addr, rcnt, pages,
 			 alcor_read32(priv, AU6601_REG_SDMA_ADDR), host->sg_count);
 	else if (host->dma_armed_req)
 		dev_dbg(host->dev,
-			"alcor-fix: DMA armado: pagina %u re-armada: IOVA 0x%08x contador 0x%04x puntero vivo 0x%08x\n",
-			host->aq_pages + 1, addr, rcnt,
+			"alcor-fix: DMA armado: tramo %u re-armado (%u pag.): IOVA 0x%08x contador 0x%04x puntero vivo 0x%08x\n",
+			host->aq_pages + 1, pages, addr, rcnt,
 			alcor_read32(priv, AU6601_REG_SDMA_ADDR));
-	if (rcnt == 1)
+	if (rcnt == pages)
 		return true;
 
+	/* modo 2: un contador que no es el escrito significa que el registro no admite N paginas: nunca seguir */
+	if (host->dma_run_max > 1)
+		alcor_m2_anomaly(host, "el contador de paginas 0x05 no devuelve lo escrito");
 	if (!host->dma_progd) {
 		dev_warn_ratelimited(host->dev,
-			"alcor-fix: DMA abortado: contador 0x%04x (esperado 1); esta peticion va por PIO\n", rcnt);
+			"alcor-fix: DMA abortado: contador 0x%04x (esperado %u); esta peticion va por PIO\n", rcnt, pages);
 		return false;
 	}
 	st.dma_cnt_mismatch++;
 	dev_warn_ratelimited(host->dev,
-		"alcor-fix: DMA: contador 0x%04x (esperado 1) al re-armar la pagina %u%s\n",
-		rcnt, host->dma_progd + 1, dma_ptr_strict ? " (strict: -EIO)" : "");
-	return !dma_ptr_strict;
+		"alcor-fix: DMA: contador 0x%04x (esperado %u) al re-armar el tramo %u%s\n",
+		rcnt, pages, host->dma_progd + 1, (dma_ptr_strict || host->dma_run_max > 1) ? " (-EIO)" : "");
+	return !dma_ptr_strict && host->dma_run_max <= 1;
 }
 
 /*
@@ -452,15 +502,20 @@ static bool alcor_dma_check_ptr(struct alcor_sdmmc_host *host)
 	if (host->dma_chkd >= host->dma_progd)
 		return true;
 	host->dma_chkd++;
-	esperado = host->last_dma_addr + AU6601_MAX_DMA_BLOCK_SIZE;
+	esperado = host->last_dma_addr + host->dma_last_pages * AU6601_MAX_DMA_BLOCK_SIZE;
 	got = alcor_read32(host->alcor_pci, AU6601_REG_SDMA_ADDR);
 	if (got == esperado)
 		return true;
 
 	st.dma_ptr_mismatch++;
 	dev_warn_ratelimited(host->dev,
-		"alcor-fix: DMA: puntero MMIO 0x00 = 0x%08x, esperado 0x%08x (pagina %u de la peticion)%s\n",
-		got, esperado, host->dma_chkd, dma_ptr_strict ? " (strict: -EIO)" : "");
+		"alcor-fix: DMA: puntero MMIO 0x00 = 0x%08x, esperado 0x%08x (tramo %u de la peticion, %u pag.)%s\n",
+		got, esperado, host->dma_chkd, host->dma_last_pages,
+		(dma_ptr_strict || host->dma_run_max > 1) ? " (-EIO)" : "");
+	if (host->dma_run_max > 1) {
+		alcor_m2_anomaly(host, "el puntero vivo 0x00 no esta donde se espera al acabar el tramo");
+		return false;
+	}
 	return !dma_ptr_strict;
 }
 
@@ -491,6 +546,7 @@ static void alcor_prepare_sg_miter(struct alcor_sdmmc_host *host);
 static void alcor_tm_page_end(struct alcor_sdmmc_host *host)
 {
 	u64 d, us;
+	u32 pg;
 
 	if (!host->tm_arm)
 		return;
@@ -500,33 +556,37 @@ static void alcor_tm_page_end(struct alcor_sdmmc_host *host)
 	if (host->dma_progd <= 1) {
 		st.tm_first_n++;
 		st.tm_first_ns += d;
+		st.tm_first_pg += host->dma_last_pages;
 		return;
 	}
 	st.tm_cyc_n++;
 	st.tm_cyc_ns += d;
-	us = d / 1000;
+	st.tm_cyc_pg += host->dma_last_pages;
+	/* el histograma es por pagina: un tramo de N paginas cuenta N veces su media */
+	pg = max_t(u16, host->dma_last_pages, 1);
+	us = d / 1000 / pg;
 	if (us <= 40)
-		st.tm_h0++;
+		st.tm_h0 += pg;
 	else if (us <= 48)
-		st.tm_h1++;
+		st.tm_h1 += pg;
 	else if (us <= 56)
-		st.tm_h2++;
+		st.tm_h2 += pg;
 	else if (us <= 64)
-		st.tm_h3++;
+		st.tm_h3 += pg;
 	else if (us <= 80)
-		st.tm_h4++;
+		st.tm_h4 += pg;
 	else if (us <= 128)
-		st.tm_h5++;
+		st.tm_h5 += pg;
 	else if (us <= 512)
-		st.tm_h6++;
+		st.tm_h6 += pg;
 	else
-		st.tm_h7++;
+		st.tm_h7 += pg;
 }
 
 static bool alcor_data_set_dma(struct alcor_sdmmc_host *host)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
-	u32 addr;
+	u32 addr, seg_pages, pages;
 
 	if (!host->sg_count)
 		return true;
@@ -541,30 +601,43 @@ static bool alcor_data_set_dma(struct alcor_sdmmc_host *host)
 		return true;
 	}
 
-
-	addr = (u32)sg_dma_address(host->sg);
-	st.dma_pages++;
+	/*
+	 * Un tramo = hasta dma_run_max paginas contiguas del segmento DMA actual (con
+	 * dma_run_max = 1, una pagina, como siempre). pre_req ya comprobo que cada
+	 * segmento tiene direccion y longitud multiplos de 4 KiB.
+	 */
+	seg_pages = sg_dma_len(host->sg) / AU6601_MAX_DMA_BLOCK_SIZE;
+	pages = min_t(u32, seg_pages - host->dma_seg_off, max_t(u16, host->dma_run_max, 1));
+	addr = (u32)sg_dma_address(host->sg) + host->dma_seg_off * AU6601_MAX_DMA_BLOCK_SIZE;
+	st.dma_pages += pages;
+	st.dma_runs++;
 	/* el motor de estilo 6621 se dispara por CAMBIO de direccion */
 	if (pio_stats && addr == host->last_dma_addr)
 		st.dma_same_addr++;
 	host->last_dma_addr = addr;
+	host->dma_last_pages = pages;
 
 	if (alcor_dma6625(host)) {
-		if (!alcor_dma_program(host, addr))
+		if (!alcor_dma_program(host, addr, pages))
 			return false;
 	} else {
 		alcor_write32(priv, addr, AU6601_REG_SDMA_ADDR);
 	}
 	if (dma_timing) {
 		host->tm_arm = ktime_get_ns();
-		/* re-armado (no la pagina 1): entrada de la IRQ -> pagina armada */
+		/* re-armado (no el primer tramo): entrada de la IRQ -> tramo armado */
 		if (host->dma_progd && host->tm_irq && host->tm_arm >= host->tm_irq) {
 			st.tm_rearm_n++;
 			st.tm_rearm_ns += host->tm_arm - host->tm_irq;
+			st.tm_rearm_pg += pages;
 		}
 	}
-	host->sg = sg_next(host->sg);
-	host->sg_count--;
+	host->dma_seg_off += pages;
+	if (host->dma_seg_off >= seg_pages) {
+		host->sg = sg_next(host->sg);
+		host->sg_count--;
+		host->dma_seg_off = 0;
+	}
 	host->dma_progd++;
 	if (host->dma_armed_req)
 		host->aq_pages++;
@@ -601,19 +674,63 @@ static unsigned int alcor_dma_watchdog_ms(struct mmc_data *data)
  * dma_arm_write == 1 (escritura), que se consume aqui; una peticion no
  * elegible no gasta el armado.
  */
+/* pio_stats/dma_timing: segmentos DMA mapeados de esta peticion y su longitud en paginas */
+static void alcor_dma_seg_stats(struct mmc_data *data)
+{
+	struct scatterlist *sg;
+	unsigned int i, n;
+
+	if (!pio_stats && !dma_timing)
+		return;
+	st.dma_seg_reqs++;
+	st.dma_segs += data->sg_count;
+	for_each_sg(data->sg, sg, data->sg_count, i) {
+		n = sg_dma_len(sg) / AU6601_MAX_DMA_BLOCK_SIZE;
+		if (n <= 1)
+			st.dma_sgh0++;
+		else if (n <= 3)
+			st.dma_sgh1++;
+		else if (n <= 15)
+			st.dma_sgh2++;
+		else if (n <= 63)
+			st.dma_sgh3++;
+		else if (n <= 255)
+			st.dma_sgh4++;
+		else
+			st.dma_sgh5++;
+	}
+}
+
+static unsigned int alcor_dma_total_pages(struct mmc_data *data)
+{
+	struct scatterlist *sg;
+	unsigned int i, pages = 0;
+
+	for_each_sg(data->sg, sg, data->sg_count, i)
+		pages += sg_dma_len(sg) / AU6601_MAX_DMA_BLOCK_SIZE;
+	return pages;
+}
+
 static bool alcor_dma_gate(struct alcor_sdmmc_host *host, struct mmc_data *data)
 {
-	if (data->sg_count < 1 ||
-	    data->blocks * data->blksz != data->sg_count * AU6601_MAX_DMA_BLOCK_SIZE)
+	unsigned int pages;
+
+	if (data->sg_count < 1)
 		return false;
-	if (!alcor_dma_solo_armado())
+	pages = alcor_dma_total_pages(data);
+	if (data->blocks * data->blksz != pages * AU6601_MAX_DMA_BLOCK_SIZE)
+		return false;
+	if (!alcor_dma_solo_armado()) {
+		alcor_dma_seg_stats(data);
 		return true;
-	if (data->sg_count > clamp(dma_max_pages, 1, (int)mmc_from_priv(host)->max_segs))
+	}
+	if (pages > clamp(dma_max_pages, 1, (int)mmc_from_priv(host)->max_segs))
 		return false;
 	/* una escritura solo gasta dma_arm_write; una lectura, solo dma_arm */
 	if (cmpxchg((data->flags & MMC_DATA_WRITE) ? &dma_arm_write : &dma_arm, 1, 0) != 1)
 		return false;
 	host->dma_armed_req = 1;
+	alcor_dma_seg_stats(data);
 	return true;
 }
 
@@ -648,7 +765,7 @@ static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
 			host->dma_used = 1;
 			mod_delayed_work(system_dfl_wq, &host->timeout_work,
 					 msecs_to_jiffies(alcor_dma_watchdog_ms(data)));
-			alcor_write32(priv, data->sg_count * 0x1000,
+			alcor_write32(priv, data->blocks * data->blksz,
 				       AU6601_REG_BLOCK_SIZE);
 			goto start;
 		}
@@ -757,6 +874,13 @@ static void alcor_prepare_data(struct alcor_sdmmc_host *host,
 	host->aq_pages = 0;
 	host->dma_failed = 0;
 	host->dma_progd = host->dma_chkd = 0;
+	host->dma_seg_off = 0;
+	host->dma_last_pages = 1;
+	/* tramos de mas de una pagina: solo dma_mode=2 efectivo, sin anomalias previas, y lecturas salvo dma_mode2_writes */
+	host->dma_run_max = 1;
+	if (host->dma_m2 && !host->dma_m2_off &&
+	    ((data->flags & MMC_DATA_READ) || READ_ONCE(dma_mode2_writes)))
+		host->dma_run_max = clamp_t(uint, READ_ONCE(dma_seg_max_pages), 1, ALCOR_DMA_SEG_HARD_MAX);
 	host->tm_arm = host->tm_last = host->tm_dend = 0;
 	dev_dbg(host->dev, "prepare DATA: sg %i, blocks: %i\n",
 			host->sg_count, host->blocks);
@@ -923,6 +1047,11 @@ static void alcor_request_complete(struct alcor_sdmmc_host *host,
 		host->dma_armed_req = 0;
 	}
 
+	/* dma_mode=2: cualquier error en una peticion con tramos largos -> modo 0 el resto de la sesion */
+	if (host->dma_used && host->dma_run_max > 1 && !host->dma_m2_off &&
+	    (mrq->cmd->error || (mrq->data && mrq->data->error)))
+		alcor_m2_anomaly(host, "error en una peticion con tramos de varias paginas");
+
 	if (host->uhs_mode && !host->tuning && !host->clk_cap && mrq->data &&
 	    ((mrq->cmd->error && mrq->cmd->error != -ENOMEDIUM) ||
 	     (mrq->data->error && mrq->data->error != -ENOMEDIUM))) {
@@ -978,8 +1107,10 @@ static void alcor_finish_data(struct alcor_sdmmc_host *host)
 	if (host->dma_used && !data->error && host->sg_count) {
 		st.dma_eio++;
 		data->error = -EIO;
-		dev_err(host->dev, "alcor-fix: DMA: el chip termino con %d de %u paginas sin armar; -EIO\n",
+		dev_err(host->dev, "alcor-fix: DMA: el chip termino con %d segmentos DMA sin armar (de %u paginas); -EIO\n",
 			host->sg_count, data->blocks * data->blksz / AU6601_MAX_DMA_BLOCK_SIZE);
+		if (host->dma_run_max > 1)
+			alcor_m2_anomaly(host, "el chip termino antes de lo armado");
 	}
 
 	/*
@@ -2014,17 +2145,39 @@ static void alcor_pre_req(struct mmc_host *mmc,
 	if (!sg_len)
 		return;
 
-	/*
-	 * El motor mueve exactamente una pagina de 4 KiB alineada por direccion.
-	 * Si el mapeo (IOMMU/swiotlb) no deja segmentos asi, se usa PIO.
-	 */
-	if (sg_len != data->sg_len) {
-		goto unmap;
-	}
-	for_each_sg(data->sg, sg, sg_len, i) {
-		if (sg_dma_len(sg) != AU6601_MAX_DMA_BLOCK_SIZE ||
-		    (sg_dma_address(sg) & (AU6601_MAX_DMA_BLOCK_SIZE - 1)))
+	if (host->dma_m2) {
+		/*
+		 * dma_mode=2: el IOMMU puede haber fusionado paginas en segmentos DMA largos
+		 * (menos segmentos que paginas). Cada segmento debe tener direccion y longitud
+		 * multiplos de 4 KiB, ser de 32 bits y no cruzar 4 GiB (el contador es de
+		 * paginas y la direccion de 32 bits); el total debe ser exactamente la
+		 * peticion. Si no, la peticion entera va por PIO (los segmentos ya estan
+		 * mapeados y no se pueden rehacer sin fusion).
+		 */
+		unsigned long total = 0;
+
+		for_each_sg(data->sg, sg, sg_len, i) {
+			u64 a = sg_dma_address(sg), l = sg_dma_len(sg);
+
+			if (!l || (l | a) & (AU6601_MAX_DMA_BLOCK_SIZE - 1) ||
+			    a + l > BIT_ULL(32))
+				goto unmap;
+			total += l;
+		}
+		if (total != data->blocks * data->blksz)
 			goto unmap;
+	} else {
+		/*
+		 * El motor mueve exactamente una pagina de 4 KiB alineada por direccion.
+		 * Si el mapeo (IOMMU/swiotlb) no deja segmentos asi, se usa PIO.
+		 */
+		if (sg_len != data->sg_len)
+			goto unmap;
+		for_each_sg(data->sg, sg, sg_len, i) {
+			if (sg_dma_len(sg) != AU6601_MAX_DMA_BLOCK_SIZE ||
+			    (sg_dma_address(sg) & (AU6601_MAX_DMA_BLOCK_SIZE - 1)))
+				goto unmap;
+		}
 	}
 
 	data->host_cookie = COOKIE_MAPPED;
@@ -2469,7 +2622,9 @@ static void alcor_init_mmc(struct alcor_sdmmc_host *host)
 	dma_set_max_seg_size(host->dev, mmc->max_seg_size);
 	if (use_dma || !force_pio) {
 		/* limites del DMA en el dispositivo que realmente lo hace (PCI) */
-		dma_set_max_seg_size(alcor_dma_dev(host), mmc->max_seg_size);
+		/* dma_mode=2: dejar que el IOMMU fusione hasta una peticion entera en un segmento */
+		dma_set_max_seg_size(alcor_dma_dev(host),
+				     host->dma_m2 ? max_blk_count * 512 : mmc->max_seg_size);
 		/* si swiotlb rebota (>4 GiB con mascara de 32 bits), conservar la alineacion de 4 KiB */
 		dma_set_min_align_mask(alcor_dma_dev(host), AU6601_MAX_DMA_BLOCK_SIZE - 1);
 	}
@@ -2521,6 +2676,29 @@ static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
 	host->dev = &pdev->dev;
 	host->cur_power_mode = MMC_POWER_UNDEFINED;
 	host->alcor_pci = priv;
+
+	/* dma_mode=2 solo con DMA, familia 6625 e IOMMU en traduccion (dma_sin_iommu NO lo permite) */
+	if (dma_mode != 0 && dma_mode != 2) {
+		dev_warn(&pdev->dev, "alcor-fix: dma_mode=%d no valido (0=una pagina por IRQ, 2=tramos; 1 reservado para ADMA, no implementado); uso 0\n", dma_mode);
+		dma_mode = 0;
+	}
+	if (dma_mode == 2) {
+		struct iommu_domain *dom = iommu_get_domain_for_dev(&priv->pdev->dev);
+
+		if (!use_dma)
+			dev_warn(&pdev->dev, "alcor-fix: dma_mode=2 necesita use_dma != 0; uso dma_mode=0\n");
+		else if (priv->variant == ALCOR_VAR_NONE)
+			dev_warn(&pdev->dev, "alcor-fix: dma_mode=2 solo en la familia 6625; uso dma_mode=0\n");
+		else if (!dom || !(dom->type & __IOMMU_DOMAIN_DMA_API))
+			dev_warn(&pdev->dev, "alcor-fix: dma_mode=2 necesita un dominio IOMMU de traduccion; uso dma_mode=0\n");
+		else {
+			host->dma_m2 = 1;
+			dev_warn(&pdev->dev, "alcor-fix: dma_mode=2 (EXPERIMENTAL): tramos de hasta %u paginas%s; lecturas%s\n",
+				 clamp_t(uint, dma_seg_max_pages, 1, ALCOR_DMA_SEG_HARD_MAX),
+				 dma_seg_max_pages > ALCOR_DMA_SEG_HARD_MAX ? " (limitado al tope)" : "",
+				 dma_mode2_writes ? " y escrituras" : " solamente");
+		}
+	}
 
 	dev_dbg(&pdev->dev, "alcor-fix: %s sdmmc probe, CHIP=0x%02x REV=0x%02x variante=%d\n",
 		ALCOR_FIX_VERSION, priv->chip, priv->rev, priv->variant);
