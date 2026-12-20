@@ -855,3 +855,81 @@ comandos, escritura por páginas con la IRQ de fin, y que Linux no usa la FIFO/d
 - [NO CLARO] Si el 6625 admite el modo SDMA de estilo 6601 que usa Linux.
 - [NO CLARO] El origen de `Mem-` en lspci_alcor.txt y de la CEMsk ya aplicada en el root port.
 - [NO CLARO] Si «Card stuck being busy» sale de ACMD41 (SD) o de CMD1 (MMC). Hace falta el dmesg con `dyndbg` del núcleo MMC.
+
+---
+
+## 10. DMA de Windows: ADMA y contador de páginas con tramos contiguos
+
+Resumen del comportamiento (descrito con mis palabras; los datos brutos del análisis no se publican). Niveles: **[SEGURO]** = visto directamente en el código de Windows; **[DEDUCIDO]** = consecuencia de lo anterior; **[NO CLARO]** / **[HIPÓTESIS]** como en el resto del documento. **Nada de esto está probado en el hardware**: el driver Linux de este repositorio sigue usando solo el modo por páginas (§4).
+
+### 10.1 Tres modos de DMA, y cuál usa Windows en el 6625
+El driver de Windows tiene dos banderas internas, «ADMA» y «contador de páginas». Ambas quedan **activas por defecto** cuando `CHIP` es 0x21 o 0x25, y el INF puede desactivarlas por separado. Si ADMA está activa, el contador de páginas se da por activo también.
+
+| Modo | Banderas | Qué programa por petición | Longitud máxima del adaptador DMA | IRQ de DMA |
+|---|---|---|---|---|
+| **ADMA** (el de por defecto en el 6625) | ADMA + contador | MMIO 0x10 = dirección física de la tabla; **no** escribe MMIO 0x05 ni 0x00 | 16 MiB | solo `DATA_END` al final (más los errores) |
+| **Contador de páginas con tramos** | solo contador | por cada tramo físicamente contiguo: MMIO 0x05 (16 bits) = nº de páginas del tramo, luego MMIO 0x00 = dirección del tramo | 16 MiB | `DMA_END` al acabar cada tramo, `DATA_END` al final |
+| **Una página por vez** (el que usa Linux) | ninguna | MMIO 0x05 = 1 (al iniciar y tras cada reset), MMIO 0x00 = dirección de la página | 4 KiB | `DMA_END` por página |
+
+[SEGURO] En los tres casos el adaptador DMA se declara como maestro de bus con direcciones de 32 bits. Con ADMA se pide «scatter/gather». [DEDUCIDO] Windows nunca usa el modo de una página en el 6625 salvo que el INF lo fuerce.
+
+### 10.2 Modo ADMA
+**Tabla.** Un único buffer de 0x1200 bytes (4608 B = **576 entradas** de 8 B), contiguo en memoria física, reservado una sola vez al cargar el driver y puesto a cero. [SEGURO] **No se limpia entre peticiones**: cada petición escribe solo las entradas que necesita desde el principio.
+
+**Entrada de 8 bytes** (little endian) [SEGURO]:
+
+| Palabra | Contenido |
+|---|---|
+| 0 | bits 15:0 = nº de páginas de 4 KiB que abarca el fragmento; bits 31:16 = **siempre 0** |
+| 1 | dirección física del fragmento (32 bits bajos; el adaptador es de 32 bits) |
+
+El nº de páginas es `ceil((dirección & 0xfff + longitud) / 4096)`: cuenta las páginas que **toca** el fragmento, no sus bytes. La dirección se escribe tal cual, **sin alinear** (el primer fragmento de un buffer puede empezar a mitad de página). Un fragmento es lo que el sistema operativo da como elemento de su lista scatter/gather: una tirada de memoria físicamente contigua. [DEDUCIDO] Los fragmentos intermedios son de páginas enteras (empiezan y acaban en frontera de página) y solo el primero y el último pueden ser parciales; el chip sabe dónde parar por la longitud total (ver «fin de la tabla»).
+
+**No hay bit de «fin de tabla», ni de «válida», ni indicador de interrupción por entrada**: Windows deja los 16 bits altos de la primera palabra a 0 y no escribe nada más. [DEDUCIDO] Como la tabla no se borra entre peticiones y las entradas viejas siguen ahí, el chip **no** puede detenerse en una entrada vacía ni en el nº de entradas (que no se escribe en ningún registro): tiene que detenerse cuando ha movido los bytes de MMIO 0x6c (siguiente punto). [NO CLARO] Si el chip lee la tabla entera por adelantado o entrada a entrada, y qué pasa si 0x6c no coincide con la suma de los fragmentos.
+
+**Registros y orden por petición con datos** [SEGURO salvo indicación]:
+1. Antes de enviar el comando: construye la tabla y escribe **MMIO 0x10 = dirección física (32 bits) de la tabla**. Es la única escritura de registro de esta fase.
+2. Al enviar el comando con datos: **MMIO 0x6c = bytes totales de la petición** (bloques × tamaño; **toda** la petición, hasta 16 MiB, no un bloque) y **MMIO 0x83 = 0x41** (lectura) o **0xC1** (escritura). En PIO escribe 0x6c como mucho 0x200 y 0x83 = 0x01/0x81; en comandos sin datos, 0x83 = 0x80.
+3. Después, MMIO 0x23 (opcode | 0x40), MMIO 0x24 (argumento) y MMIO 0x81 (tipo de respuesta; §4).
+4. Al terminar: devuelve la lista al sistema operativo (libera la tabla lógica; el buffer físico sigue reservado).
+
+**Habilitación**: **MMIO 0x0c = 0x10** al iniciar el dispositivo y **otra vez tras cada reset** (MMIO 0x79, el reset de CMD o de DAT; también tras un error de datos). Es lo único que sabemos que activa el modo; nada más escribe 0x0c. [NO CLARO] Qué hace el bit 4 en detalle; la deducción de que es «ADMA activado» sale del orden (se escribe solo si ADMA está activa) y de que el modo de contador funciona sin él.
+
+**Límites** [NO CLARO]: no hay en el driver una comprobación del nº de entradas contra 576; el tope viene de la longitud máxima de 16 MiB del adaptador y del tamaño máximo de petición que acepta la pila de almacenamiento. Una petición de 16 MiB repartida en páginas sueltas (4096 entradas) no cabría: en la práctica la memoria física suele estar muy fragmentada y las peticiones son más pequeñas.
+
+### 10.3 Contador de páginas con tramos contiguos (sin ADMA)
+[SEGURO] Cuando ADMA está desactivada pero el contador está activo, Windows pide al sistema operativo un «trozo» de memoria física contigua (hasta 16 MiB) y escribe:
+- **MMIO 0x05 (16 bits) = nº de páginas que abarca el tramo** (misma cuenta que en ADMA),
+- **MMIO 0x00 = dirección física del comienzo del tramo**,
+
+sin tocar 0x0c. Con un tramo de N páginas hay **una sola IRQ `DMA_END` por tramo**. Si el sistema operativo no puede dar toda la petición contigua, al llegar `DMA_END` y quedar bytes por mover, Windows (fuera de la IRQ, en una rutina diferida) pide el tramo siguiente y vuelve a escribir 0x05 (solo si el nº de páginas cambia) y 0x00. 0x6c y 0x83 son los mismos que en ADMA (longitud **total** de la petición).
+
+[DEDUCIDO] Esto es lo que Linux hace hoy con N = 1: nuestro driver escribe 0x05 = 1 y la dirección de cada página de 4 KiB, y recibe un `DMA_END` por página (≈25 600 por 100 MB). Con `max_blk_count=2048` cada petición son 256 páginas y 256 IRQ. **Nunca hemos probado N > 1**. Si el 6625 acepta N páginas contiguas, el nº de IRQ y de re-armados baja en proporción al tamaño de los tramos, sin escribir 0x0c.
+
+### 10.4 Medir antes de cambiar nada
+Con `dma_timing=1` (y `pio_stats=1`) el módulo acumula en `stat_tm_*` los tiempos de cada página, y `bench.sh` los resume por fase. Lo que separa:
+- **armada → IRQ** de cada página (2..N): el tiempo que el motor está transfiriendo más la latencia de entrega de la IRQ. Se compara con el ideal a ese reloj: 4096 B / (reloj × 4 líneas / 8) = **39,4 µs por página a 208 MHz**, es decir 104 MB/s.
+- **IRQ → página siguiente armada**: el tiempo del software (lectura de `INT_STATUS`, comprobaciones, escrituras de armado). **El chip está parado** durante este intervalo y durante la latencia de la IRQ.
+- Primera página de cada petición (incluye la latencia de acceso de la tarjeta), último `DMA_END` → `DATA_END` (en escrituras, espera de la tarjeta), espera de busy de CMD12, CMD13 de consulta de estado y el hueco entre peticiones.
+
+La latencia de entrega de la IRQ y el tiempo real de bus **no se pueden separar solo con software**: lo que se observa es su suma, y solo se puede acotar restando el ideal. Dato que sí se separa: lo que tarda en ir y volver una lectura de MMIO (la de `INT_STATUS`), que es el coste mínimo de cada acceso del re-armado.
+
+### 10.5 Interrupciones y detección de errores en Windows
+[SEGURO] Estado en MMIO 0x90, mismos bits que `AU6601_INT_*` de Linux.
+- **Comando**: bit 0 (`CMD_END`) y errores 16-19; **datos**: `DATA_END` (bit 1), `DMA_END` (bit 3), buffer listo (bits 4 y 5), y errores de datos 20-22 (timeout, CRC, bit final).
+- **Error de datos** (cualquiera de los bits 20-22): se anota el error, se termina la petición y se hace un **reset de DAT** (MMIO 0x79) seguido de la reescritura de 0x0c y, si procede, de 0x05.
+- **ADMA**: no se programa ninguna IRQ por fragmento; la petición termina con `DATA_END` (y en lectura o escritura con error, con el bit de error).
+- **Contador de páginas**: `DMA_END` con bytes pendientes → siguiente tramo; sin bytes pendientes → espera `DATA_END`.
+- No he visto un temporizador propio de «sin progreso» para el DMA en el camino de datos [NO CLARO: puede haber uno general de la petición].
+
+### 10.6 Por qué MMIO 0x0c = 0x10 produjo un TLP mal formado y un DPC
+El log `130229` (`use_dma=2`, versión antigua) muestra que el primer CMD18 con DMA generó, con 0x0c = 0x10, una escritura de 128 bytes (32 palabras) hacia la dirección **0x76** (cabecera `0x40000020 0x020001ff 0x00000076`), que el puerto raíz clasificó como `MalfTLP` y disparó DPC.
+
+Lo que hacía el driver entonces: escribía **0x0c = 0x10** (activar ADMA) y **a la vez** programaba el modo de contador (0x05 y 0x00) **sin tabla**: **MMIO 0x10 nunca se escribió**. Según §10.2, con 0x0c = 0x10 el chip deja de mirar 0x05/0x00 y busca el destino en una **tabla en memoria cuya dirección está en MMIO 0x10**. [HIPÓTESIS más probable] Con 0x10 sin programar (o con lo que hubiera de un reinicio), el chip leyó como «descriptor» lo que había en esa dirección y sacó de ahí una **dirección de destino absurda y no alineada a palabra (0x76, con los dos bits bajos distintos de cero)**; la escritura de 128 B hacia esa dirección salió con los bits reservados del campo de dirección a 1, y el puerto raíz la rechazó como mal formada (no era un fallo de la IOMMU: el TLP se descarta antes). Dos cosas no cuadran del todo y siguen abiertas: (a) qué dirección usó el chip para **leer** la tabla (la IOMMU no registró ningún fallo de lectura en ese log) y (b) si el valor 0x76 sale del contenido de un descriptor o de otro registro. Por eso **la conclusión práctica es la de §10.2: 0x0c = 0x10 solo puede escribirse junto con una tabla válida en MMIO 0x10, y entonces 0x05 y 0x00 no se usan**.
+
+### 10.7 Dudas abiertas de este análisis
+- [NO CLARO] Si el 6625 acepta N > 1 en MMIO 0x05 con 0x0c sin escribir (es lo que hace Windows si ADMA está desactivada, pero ese camino se activa con una clave del INF que no sabemos si se ha probado en este chip).
+- [NO CLARO] Cómo sabe el chip dónde acaba la tabla ADMA (hipótesis: por la longitud de MMIO 0x6c), y qué hace si no coincide con la suma de las entradas.
+- [NO CLARO] Si MMIO 0x6c admite más de 17 bits (en Linux funciona 0x1E000 con 240 bloques; Windows escribe hasta 16 MiB).
+- [NO CLARO] Si hay un límite de entradas (576) o de tamaño de fragmento (65 535 páginas = 256 MiB) que el chip imponga.
+- [NO CLARO] Cuántos bytes por segundo puede mover el motor con un solo armado largo: el límite de Windows (83/74 MB/s en SDR104) puede no estar en la IRQ sino en la tarjeta o el bus.
