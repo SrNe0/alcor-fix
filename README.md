@@ -16,9 +16,12 @@ HP Pavilion Gaming Laptop 15-cx0xxx and one Samsung EVO Select U3 (239 GB SDXC) 
 | alcor-fix 0.3 (`use_dma=1 max_blk_count=2048`) | High Speed, 50 MHz, 3.3 V | 21.2 MB/s | 17.0 MB/s |
 | + `uhs=50` | SDR50, 100 MHz, 1.8 V | 39 MB/s | 32 MB/s |
 | + `uhs=104` | **SDR104, 208 MHz, 1.8 V** | **60-61.5 MB/s** | **46 MB/s** |
-| Windows (official driver, same card and laptop) | SDR104 | 83 MB/s | 74 MB/s |
+| **alcor-fix, experimental `dma_mode=2`** (`dma_seg_max_pages=256`, writes: `dma_mode2_writes=1`) ** | SDR104, 208 MHz, 1.8 V | **87-89 MB/s** | **60-62 MB/s** |
+| Windows (official driver, same card and laptop; CrystalDiskMark) | SDR104 | 83 MB/s | 74 MB/s |
 
 \* Measured with a Kingston microSDHC class 4 card; the in-tree driver does not work on this machine (AER/DPC when the card is enumerated).
+
+\*\* Measured with `fio` (O_DIRECT, 1 MiB blocks, queue depth 1 and 8; `dd` without hash gives the same read figure), sha256 verified, no kernel errors. `dma_mode=2` is **experimental and off by default**: it makes the chip transfer up to 1 MiB per interrupt instead of one 4 KiB page (details and how to try it: `docs/escalera-dma-mode2.md`, `NOTAS.md` §10). Note on method: the 60-61.5 MB/s read figure of the rows above was taken with `bench.sh` (`dd | sha256sum`), which does not overlap reading and hashing; on this CPU the hash of 100 MiB takes ~0.2 s, so that figure understates the raw read speed (a `fio` run with `dma_mode=0` has not been done yet) and it is **not** comparable with the `fio` row. Writes are now limited by the card and by the stop command after each request (~2.9 ms per MiB), not by DMA.
 
 100 MB with `bench.sh`, sha256 verified, no kernel errors; a 206 MB copy was verified with `diff`; card
 re-insertion and suspend/resume work (the card stays in SDR104 at 1.8 V).
@@ -104,10 +107,27 @@ idéntica; reinserción y suspend/resume correctos):
 | 50 | SDR50, 100 MHz, 1,8 V | 39 MB/s | 32 MB/s |
 | **104** | **SDR104, 208 MHz, 1,8 V** | **60-61,5 MB/s** | **46 MB/s** |
 
-(Windows con la misma tarjeta: 83 / 74 MB/s.) Si el tuning de SDR104 no halla fase buena, el módulo reintenta en SDR50; si
+(Windows con la misma tarjeta: 83 / 74 MB/s, CrystalDiskMark.) Si el tuning de SDR104 no halla fase buena, el módulo reintenta en SDR50; si
 tampoco, o si hay un error de E/S, vuelve a High Speed a 3,3 V (o limita el reloj a 50 MHz) y lo anota en el journal
 (`alcor-fix: UHS …`). El modo final: `journalctl -k -b | grep -E 'new .*card|alcor-fix: UHS'` y
 `sudo cat /sys/kernel/debug/mmc0/ios`.
+
+#### `dma_mode=2` (experimental, desactivado por defecto)
+
+Con `dma_mode=2` el chip mueve **tramos de hasta `dma_seg_max_pages` páginas (máx. 256 = 1 MiB) por cada interrupción**, en lugar de una página de 4 KiB por interrupción. Medido con **`fio`** (O_DIRECT, bloques de 1 MiB, SDR104, la misma Samsung EVO Select U3, 100 MB, sha256 correcto, 0 errores, journal limpio):
+
+| | Lectura | Escritura (`dma_mode2_writes=1`) |
+|---|---|---|
+| `uhs=104`, `dma_mode=0` (`bench.sh`, con hash) | 60-61,5 MB/s | 46 MB/s |
+| **`dma_mode=2`, `dma_seg_max_pages=256`**, `fio` cola 1 | **86,9 MB/s** | **61,7 MB/s** |
+| **`dma_mode=2`, `dma_seg_max_pages=256`**, `fio` cola 8 | **88,6 MB/s** | **62,3 MB/s** |
+| Windows (CrystalDiskMark) | 83 MB/s | 74 MB/s |
+
+(Con `dd` a `/dev/null` sin hash la lectura sale a 87,3 MB/s y la escritura verificada con `dma2_escritura.sh` a 59,7 MB/s; con 2 páginas por tramo 43,8 y con 16, 57,3.)
+
+**Sobre el método.** `bench.sh` lee con `dd | sha256sum`, que **no solapa la lectura y el hash**: `dd` no pide el bloque siguiente hasta que el hash ha consumido el anterior. En este procesador (sin extensiones SHA) el hash de 100 MiB cuesta ≈ 0,2 s, así que las cifras de lectura de `bench.sh` subestiman la velocidad real; `fio` no tiene ese coste y es el método principal. La cifra de lectura de `dma_mode=0` con `fio` está pendiente (por eso la primera fila no es comparable con las demás). La escritura ya está limitada por la tarjeta y por el CMD12 de cada petición (≈ 2,9 ms por MiB), no por el DMA.
+
+**No está activado por defecto ni en el paquete DKMS.** Para probarlo, con la escalera de pruebas (de lectura, y después de escritura) de `docs/escalera-dma-mode2.md`: `options alcor use_dma=1 max_blk_count=2048 uhs=104 dma_mode=2 dma_seg_max_pages=256 dma_mode2_writes=1`. Si el driver detecta una anomalía vuelve solo al modo 0 hasta recargar el módulo.
 
 **Si una tarjeta da problemas con UHS** (errores de E/S, no la detecta, cuelgues): desactívalo con `uhs=0` (vuelve a
 High Speed a 3,3 V, ~21/17 MB/s) sin perder el DMA:
