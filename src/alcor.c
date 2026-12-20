@@ -124,12 +124,12 @@ MODULE_PARM_DESC(max_blk_count, "alcor-fix: bloques de 512 B maximos por peticio
 /*
  * UHS-I (NOTAS.md 8). 0 = como siempre (sin UHS, la tarjeta se queda en High
  * Speed a 3,3 V). 50 = SDR12/SDR25/SDR50 (CMD11, 1,8 V, 100 MHz con tuning).
- * 104 = reservado para SDR104 (aun no implementado): se trata como 50.
+ * 104 = ademas SDR104 (208 MHz, tuning de 16 fases); si el tuning falla cae a SDR50.
  * DDR50 no esta soportado (NOTAS 8.3: Windows tampoco lo completa).
  */
 static int uhs;
 module_param(uhs, int, 0444);
-MODULE_PARM_DESC(uhs, "alcor-fix: UHS-I: 0=desactivado (def.), 50=SDR12/25/50 (experimental), 104=como 50 (SDR104 pendiente)");
+MODULE_PARM_DESC(uhs, "alcor-fix: UHS-I: 0=desactivado (def.), 50=SDR12/25/50 (experimental), 104=ademas SDR104 a 208 MHz (experimental; si el tuning falla, SDR50)");
 
 /*
  * Diagnostico del cambio a 1,8 V (NOTAS 8.1; log 160734: "en alto" fallaba en los
@@ -320,6 +320,7 @@ struct alcor_sdmmc_host {
 	bool			f1_on;		/* uhs_f1 aplicado */
 	bool			uhs_bypass;	/* uhs_win bit 5: se ignoro la comprobacion en alto */
 	bool			tuning;		/* barrido de tuning en curso (timeout de comando de 1 s) */
+	bool			no104;		/* SDR104 desactivado tras fallar su tuning (hasta quitar la tarjeta) */
 	bool			uhs_mode;	/* SDR50 con reloj > 50 MHz activo */
 	bool			uhs_off;	/* UHS desactivado tras un fallo hasta quitar la tarjeta */
 	bool			clk_cap;	/* reloj limitado a 50 MHz tras errores de E/S en SDR50 */
@@ -809,7 +810,7 @@ static void alcor_send_cmd(struct alcor_sdmmc_host *host,
  *    Al siguiente encendido la tarjeta se inicia sin UHS.
  * Se vuelve a permitir UHS al quitar la tarjeta (alcor_cd_work).
  */
-#define ALCOR_UHS_CAPS_ALL	(MMC_CAP_UHS_SDR12 | MMC_CAP_UHS_SDR25 | MMC_CAP_UHS_SDR50)
+#define ALCOR_UHS_CAPS_ALL	(MMC_CAP_UHS_SDR12 | MMC_CAP_UHS_SDR25 | MMC_CAP_UHS_SDR50 | MMC_CAP_UHS_SDR104)
 #define ALCOR_UHS_FALLBACK_HZ	50000000
 
 static void alcor_uhs_disable(struct alcor_sdmmc_host *host, const char *why)
@@ -865,10 +866,10 @@ static void alcor_request_complete(struct alcor_sdmmc_host *host,
 	if (host->uhs_mode && !host->tuning && !host->clk_cap && mrq->data &&
 	    ((mrq->cmd->error && mrq->cmd->error != -ENOMEDIUM) ||
 	     (mrq->data->error && mrq->data->error != -ENOMEDIUM))) {
-		alcor_uhs_disable(host, "error de E/S en SDR50");
+		alcor_uhs_disable(host, "error de E/S en SDR50/SDR104");
 		host->clk_cap = true;
 		host->uhs_mode = false;
-		dev_warn(host->dev, "alcor-fix: UHS: error de E/S en SDR50 (cmd=%d data=%d): reloj limitado a 50 MHz\n",
+		dev_warn(host->dev, "alcor-fix: UHS: error de E/S en SDR50/SDR104 (cmd=%d data=%d): reloj limitado a 50 MHz\n",
 			 mrq->cmd->error, mrq->data->error);
 		alcor_set_clock(host, ALCOR_UHS_FALLBACK_HZ);
 	}
@@ -1181,6 +1182,10 @@ static void alcor_cd_work(struct work_struct *work)
 		/* tarjeta fuera: la siguiente puede volver a intentar UHS */
 		host->uhs_off = false;
 		host->clk_cap = false;
+		mmc_from_priv(host)->caps |= host->uhs_caps;
+	}
+	if (!raw && host->no104) {
+		host->no104 = false;
 		mmc_from_priv(host)->caps |= host->uhs_caps;
 	}
 
@@ -1915,8 +1920,15 @@ static int alcor_execute_tuning(struct mmc_host *mmc, u32 opcode)
 		alcor_write8(priv, base, AU6601_CLK_DELAY);
 		dev_err(host->dev, "alcor-fix: UHS: tuning CMD%u FALLIDO: ninguna de las 16 fases es buena\n",
 			opcode);
-		alcor_uhs_disable(host, "tuning fallido");
-		ret = -EIO;	/* el nucleo apaga y reintenta; ya sin caps UHS */
+		if (mmc->ios.timing == MMC_TIMING_UHS_SDR104 && !host->no104) {
+			/* SDR104 -> SDR50: el nucleo apaga y reintenta la tarjeta sin el cap SDR104 */
+			host->no104 = true;
+			mmc->caps &= ~MMC_CAP_UHS_SDR104;
+			dev_warn(host->dev, "alcor-fix: UHS: SDR104 sin fase buena: se reintenta en SDR50\n");
+		} else {
+			alcor_uhs_disable(host, "tuning fallido");
+		}
+		ret = -EIO;	/* el nucleo apaga y reintenta; ya sin el cap (SDR104) o sin caps UHS */
 	}
 	mutex_unlock(&host->cmd_mutex);
 
@@ -2218,7 +2230,8 @@ static void alcor_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 
 	mutex_lock(&host->cmd_mutex);
 
-	host->uhs_mode = !host->clk_cap && ios->timing == MMC_TIMING_UHS_SDR50 &&
+	host->uhs_mode = !host->clk_cap && (ios->timing == MMC_TIMING_UHS_SDR50 ||
+					    ios->timing == MMC_TIMING_UHS_SDR104) &&
 			 ios->clock > ALCOR_UHS_FALLBACK_HZ;
 	dev_dbg(host->dev, "set ios. bus width: %x, power mode: %x\n",
 		ios->bus_width, ios->power_mode);
@@ -2460,11 +2473,12 @@ static void alcor_init_mmc(struct alcor_sdmmc_host *host)
 		 * conmutacion a 1,8 V como Windows (NOTAS 8.1) y tuning (8.5).
 		 */
 		if (uhs == 50 || uhs == 104) {
+			host->uhs_caps = MMC_CAP_UHS_SDR12 | MMC_CAP_UHS_SDR25 | MMC_CAP_UHS_SDR50;
 			if (uhs == 104)
-				dev_warn(host->dev, "alcor-fix: uhs=104: SDR104 aun no esta implementado, se usa SDR50\n");
-			host->uhs_caps = ALCOR_UHS_CAPS_ALL;
+				host->uhs_caps |= MMC_CAP_UHS_SDR104;
 			mmc->caps |= host->uhs_caps;
-			dev_info(host->dev, "alcor-fix: UHS-I habilitado (SDR12/SDR25/SDR50), experimental\n");
+			dev_info(host->dev, "alcor-fix: UHS-I habilitado (SDR12/SDR25/SDR50%s), experimental\n",
+				 uhs == 104 ? "/SDR104" : "");
 		} else if (uhs) {
 			dev_warn(host->dev, "alcor-fix: uhs=%d no valido (0, 50 o 104): UHS desactivado\n", uhs);
 		}
