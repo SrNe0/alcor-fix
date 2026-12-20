@@ -12,7 +12,7 @@
 #include <linux/spinlock.h>
 
 /* alcor-fix: version propia para distinguir estos modulos de los del kernel */
-#define ALCOR_FIX_VERSION			"alcor-fix-0.6"
+#define ALCOR_FIX_VERSION			"alcor-fix-0.7-exp"
 
 /*
  * Version de la interfaz entre alcor_pci y alcor (struct alcor_pci_priv,
