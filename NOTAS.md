@@ -1015,3 +1015,16 @@ Con 256: `fio` cola 1 = 61,7 MB/s y cola 8 = 62,3 MB/s. Windows: 74 MB/s. Con 25
 - La **lectura** ya iguala o supera a Windows en esta tarjeta (87-89 frente a 83), con la salvedad de que no sabemos con qué cola ni con qué tamaño de bloque se midió esa cifra.
 - La **escritura** está ≈ 17 % por debajo de Windows (60-62 frente a 74) y **ya no depende del driver de DMA**: `fio` con cola 8 da lo mismo que con cola 1, y el re-armado es 0. Lo que queda es de la tarjeta y de la secuencia de comandos. El candidato visible es CMD12: cada petición de 1 MiB termina con un CMD12 cuya espera de busy suma ≈ 290 ms por 100 MB; la diferencia con Windows en esos 100 MB es ≈ 340 ms (1756 ms frente a ≈ 1420 ms). [HIPÓTESIS] Windows evita parte de esa espera (peticiones más largas, CMD23 o ambas): ver `docs/plan-cmd23-peticiones.md`.
 - **Error de la cuenta de huecos en escritura (corregido en la medición):** el informe daba huecos de 625 ms con una pared de 1756 ms que no cuadraba. Causa: el «hueco» de la primera petición de una fase se mide desde la última petición de datos **anterior** (si pasó menos de 1 s), y entre la fase anterior y la escritura el script generaba 100 MiB aleatorios y su hash (≈ 0,5 s), tiempo que no pertenece a la fase. Eso explica casi todo el hueco. Ahora se hace una petición de 1 MiB justo antes de la instantánea y el informe imprime «cuenta: peticiones + huecos frente a pared». [HIPÓTESIS] El mismo efecto explica los huecos de escritura de 24 y 672 ms de la primera medida (§10.8) y parte de los huecos de lectura de `bench.sh` (que generaba y hasheaba antes de escribir). Falta repetir una escritura con el script corregido para confirmarlo.
+
+### 10.11 Resultado final con el módulo 0.5 instalado (2026-12-20)
+
+`fio` (O_DIRECT, bloques de 1 MiB, cola 1), SDR104, Samsung EVO Select U3, tras instalar la 0.5 por DKMS y reiniciar (`dma_mode=2`, 256 páginas por tramo, `dma_mode2_writes=1`):
+
+| | Lectura | Escritura |
+|---|---|---|
+| `dma_mode=0` (una página por interrupción) | 70,5 MB/s | ~45 MB/s |
+| `dma_mode=2`, 256 páginas por tramo | 86,8 MB/s | 62,8 MB/s |
+| Windows (una sola captura de CrystalDiskMark; perfil y cola no anotados) | 83 MB/s | 74 MB/s |
+
+La comparación de lectura que faltaba en §10.10 (`dma_mode=0` con `fio`) cierra la cuenta: la mejora de `dma_mode=2` en lectura es ≈ 23 % (70,5 → 86,8), no la diferencia entre 60 y 87 que sugerían las cifras de `bench.sh` con hash. La escritura mejora ≈ 40 %. Estabilidad (`dma2_estabilidad.sh`: copia y 1 GiB con remontado, reinserción, suspender/reanudar) correcta, y verificados en hardware los arreglos del falso positivo de anomalía y de `probar.sh`.
+
