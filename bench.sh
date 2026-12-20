@@ -14,6 +14,11 @@
 #   4. compara: SE DETIENE AL PRIMER HASH DISTINTO (conserva el archivo malo en la tarjeta para analizarlo).
 # Si el modulo alcor se cargo con pio_stats=1 (probar.sh: PARAMS_ALCOR="pio_stats=1 ..."), muestra tambien
 # los contadores de /sys/module/alcor/parameters/stat_* de cada fase.
+# Si ademas se cargo con dma_timing=1, desglosa cada fase DMA en tiempo de bus/IRQ por pagina, re-armado por
+# software, espera de busy y huecos entre peticiones (ver NOTAS.md 10.4):
+#   sudo PARAMS_ALCOR="use_dma=1 max_blk_count=2048 uhs=104 pio_stats=1 dma_timing=1" ./probar.sh
+#   BUS_MHZ=208 BUS_BITS=4              reloj y ancho del bus para el tiempo ideal por pagina (def. 208 y 4;
+#                                       si /sys/kernel/debug/mmc*/ios es legible se usa su reloj)
 set -u
 # Con LC_NUMERIC=es_* EPOCHREALTIME y awk usan coma decimal y la aritmetica se rompe.
 export LC_ALL=C
@@ -69,7 +74,14 @@ modo_bus() {
 echo "=== bench.sh $(date -Is)  kernel $(uname -r) ==="
 echo "tarjeta: $SRC_DEV ($FSTYPE) en $MNT; libre $((LIBRE / 1048576)) MiB"
 modo_bus
-echo "alcor: version $(cat /sys/module/alcor/version 2>/dev/null || echo ?)  use_dma=$(p use_dma) force_pio=$(p force_pio) pio_stats=$(p pio_stats) max_blk_count=$(p max_blk_count)" \
+# force_pio solo se consulta con use_dma=0 (alcor_pre_req y la mascara de DMA del probe): con use_dma != 0 el
+# modulo lo ignora, asi que su valor por defecto (Y) no significa que se use PIO.
+FP="$(p force_pio)"
+case "$(p use_dma)" in
+    0|"?") FP_TXT="force_pio=$FP" ;;
+    *)     FP_TXT="force_pio=$FP(ignorado con use_dma=$(p use_dma))" ;;
+esac
+echo "alcor: version $(cat /sys/module/alcor/version 2>/dev/null || echo ?)  use_dma=$(p use_dma) $FP_TXT pio_stats=$(p pio_stats) dma_timing=$(p dma_timing) max_blk_count=$(p max_blk_count)" \
      "pwr_off_ms=$(p pwr_off_ms) pwr_settle_ms=$(p pwr_settle_ms) cmd_delay_us=$(p cmd_delay_us)"
 if [ "$(p use_dma)" != 0 ] && [ "$(p use_dma)" != "?" ]; then
     if [ "$(p use_dma)" = 1 ]; then DMA_TXT="lecturas y escrituras por DMA"; else DMA_TXT="lecturas por DMA; las escrituras siguen por PIO"; fi
@@ -81,12 +93,20 @@ if [ ! -d "$PAR" ] || [ ! -e "$PAR/use_dma" ]; then
     echo "       Usa probar.sh (verifica que se cargan los dos de src/) antes de medir."
 fi
 STATS=0; [ "$(p pio_stats)" = Y ] && STATS=1
+TM=0; [ "$(p dma_timing)" = Y ] && TM=1
+BUS_MHZ="${BUS_MHZ:-}"; BUS_BITS="${BUS_BITS:-4}"
+if [ -z "$BUS_MHZ" ]; then
+    for ios in /sys/kernel/debug/mmc*/ios; do
+        [ -r "$ios" ] && BUS_MHZ="$(awk '/^clock:/{printf "%d", $2/1000000}' "$ios")"
+    done
+    [ -n "$BUS_MHZ" ] && [ "$BUS_MHZ" -gt 0 ] 2>/dev/null || BUS_MHZ=208
+fi
 [ "$STATS" = 1 ] || echo "(sin contadores: cargar alcor con pio_stats=1 para ver IRQ/tiempos por fase)"
 echo "tamanos: $SIZES  repeticiones: $REPS"
 echo
 
 # ---- contadores ----
-NAMES="irqs irq_ns irq_buf irq_dend irq_dmaend irq_cmd irq_wake thr_runs thr_ns rd_blocks rd_ns wr_blocks wr_ns data_reqs data_ns data_blocks dma_reqs dma_pages dma_same_addr dma_fallbacks dma_ptr_mismatch dma_cnt_mismatch dma_eio"
+NAMES="irqs irq_ns irq_buf irq_dend irq_dmaend irq_cmd irq_wake thr_runs thr_ns rd_blocks rd_ns wr_blocks wr_ns data_reqs data_ns data_blocks dma_reqs dma_pages dma_same_addr dma_fallbacks dma_ptr_mismatch dma_cnt_mismatch dma_eio tm_reqs tm_req_ns tm_first_n tm_first_ns tm_cyc_n tm_cyc_ns tm_rearm_n tm_rearm_ns tm_dend_n tm_dend_ns tm_tail_n tm_tail_ns tm_stread_n tm_stread_ns tm_busy_n tm_busy_ns tm_c13_n tm_c13_ns tm_gap_n tm_gap_ns tm_h0 tm_h1 tm_h2 tm_h3 tm_h4 tm_h5 tm_h6 tm_h7"
 snap() { local n; for n in $NAMES; do echo -n "$(cat "$PAR/stat_$n" 2>/dev/null || echo 0) "; done; echo; }
 # informe de una fase: $1 etiqueta, $2 snapshot antes, $3 despues, $4 us de pared
 informe() {
@@ -113,6 +133,36 @@ informe_dma() {
         for(i=1;i<=n;i++) d[N[i]]=B[i]-A[i];
         if ((ud!="0" && ud!="?") || d["dma_reqs"]>0 || d["dma_pages"]>0 || d["dma_fallbacks"]>0 || d["dma_ptr_mismatch"]>0 || d["dma_cnt_mismatch"]>0 || d["dma_eio"]>0)
             printf "    [%s] DMA: %d reqs, %d paginas, fallbacks a PIO %d, puntero!=esperado %d, contador!=1 %d, EIO %d%s\n", lab, d["dma_reqs"], d["dma_pages"], d["dma_fallbacks"], d["dma_ptr_mismatch"], d["dma_cnt_mismatch"], d["dma_eio"], (d["dma_ptr_mismatch"]+d["dma_cnt_mismatch"]+d["dma_eio"]>0 ? "   <-- REVISAR" : "");
+    }'
+}
+
+# dma_timing=1: desglose de una fase DMA. $1 etiqueta, $2 snapshot antes, $3 despues, $4 us de pared.
+# Por pagina de 4 KiB el motor pasa por: armada -> (bus + tarjeta + latencia de la IRQ) -> entrada de la IRQ ->
+# (software: lectura de INT_STATUS, comprobaciones, escrituras de armado) -> pagina siguiente armada. El chip
+# esta parado desde que acaba la pagina hasta el re-armado, asi que el periodo por pagina es ciclo + re-armado.
+informe_tm() {
+    [ "$TM" = 1 ] || return 0
+    awk -v lab="$1" -v names="$NAMES" -v a="$2" -v b="$3" -v wall="$4" -v mhz="$BUS_MHZ" -v bits="$BUS_BITS" 'function us(ns,n){ return n>0 ? ns/n/1000 : 0 }
+    BEGIN{
+        n=split(names,N," "); split(a,A," "); split(b,B," ");
+        for(i=1;i<=n;i++) d[N[i]]=B[i]-A[i];
+        if (d["tm_reqs"]==0) { printf "    [%s] dma_timing: sin peticiones DMA en esta fase\n", lab; exit }
+        ideal = 4096/(mhz*bits/8);      # us por pagina a mhz MHz con bits lineas (sin CRC ni pausas)
+        cyc=us(d["tm_cyc_ns"],d["tm_cyc_n"]); rea=us(d["tm_rearm_ns"],d["tm_rearm_n"]);
+        fst=us(d["tm_first_ns"],d["tm_first_n"]); per=cyc+rea;
+        printf "    [%s] TIEMPOS (dma_timing; %d peticiones, %d paginas; bus %d MHz x %d bits: ideal %.1f us/pagina = %.1f MB/s)\n", lab, d["tm_reqs"], d["tm_first_n"]+d["tm_cyc_n"], mhz, bits, ideal, 4096/ideal;
+        printf "    [%s]   armada -> IRQ de la pagina 2..N: %.1f us de media (bus + tarjeta + latencia IRQ; exceso sobre el ideal %.1f us)\n", lab, cyc, cyc-ideal;
+        printf "    [%s]   IRQ -> pagina siguiente armada:  %.1f us de media (software; la lectura de INT_STATUS sola: %.1f us)\n", lab, rea, us(d["tm_stread_ns"],d["tm_stread_n"]);
+        if (per>0) printf "    [%s]   periodo por pagina = %.1f us -> %.1f MB/s en regimen; con re-armado 0: %.1f MB/s; con ciclo = ideal: %.1f MB/s\n", lab, per, 4096/per, (cyc>0?4096/cyc:0), 4096/(ideal+rea);
+        printf "    [%s]   histograma del ciclo armada->IRQ (paginas 2..N): <=40us %d | <=48 %d | <=56 %d | <=64 %d | <=80 %d | <=128 %d | <=512 %d | >512us %d\n", lab, d["tm_h0"],d["tm_h1"],d["tm_h2"],d["tm_h3"],d["tm_h4"],d["tm_h5"],d["tm_h6"],d["tm_h7"];
+        r=d["tm_reqs"];
+        printf "    [%s]   por peticion (%d paginas de media): pagina 1 (armada -> IRQ, incluye latencia de la tarjeta) %.1f us; ultimo DMA_END -> DATA_END %.1f us; ultimo DMA_END -> fin de datos %.1f us\n", lab, (d["tm_first_n"]+d["tm_cyc_n"])/r, fst, us(d["tm_dend_ns"],r), us(d["tm_tail_ns"],r);
+        sum = d["tm_first_ns"]+d["tm_cyc_ns"]+d["tm_rearm_ns"]+d["tm_tail_ns"];
+        printf "    [%s]   pared de la peticion (alcor_request -> fin) %.1f us de media: datos %.1f us (%.0f%%) + resto %.1f us (CMD18/25, respuesta, CMD12, armado inicial)\n", lab, d["tm_req_ns"]/r/1000, sum/r/1000, 100*sum/d["tm_req_ns"], (d["tm_req_ns"]-sum)/r/1000;
+        if (d["tm_busy_n"]>0) printf "    [%s]   comandos R1b (CMD12 con busy): %d, espera media envio -> CMD_END %.1f us, total %.1f ms\n", lab, d["tm_busy_n"], us(d["tm_busy_ns"],d["tm_busy_n"]), d["tm_busy_ns"]/1e6;
+        if (d["tm_c13_n"]>0) printf "    [%s]   CMD13 (consulta de estado): %d, %.1f us cada uno, %.1f ms en total\n", lab, d["tm_c13_n"], us(d["tm_c13_ns"],d["tm_c13_n"]), d["tm_c13_ns"]/1e6;
+        if (d["tm_gap_n"]>0) printf "    [%s]   hueco entre peticiones de datos (fin de una -> inicio de la siguiente; incluye CMD13, nucleo MMC y dd): %d, %.1f us de media, %.1f ms en total (%.1f%% de la pared)\n", lab, d["tm_gap_n"], us(d["tm_gap_ns"],d["tm_gap_n"]), d["tm_gap_ns"]/1e6, 100*d["tm_gap_ns"]/1000/wall;
+        printf "    [%s]   reparto de la pared (%.0f ms): paginas en el chip %.1f ms | re-armado software %.1f ms | resto de las peticiones %.1f ms | huecos %.1f ms\n", lab, wall/1000, (d["tm_first_ns"]+d["tm_cyc_ns"]+d["tm_tail_ns"])/1e6, d["tm_rearm_ns"]/1e6, (d["tm_req_ns"]-sum)/1e6, d["tm_gap_ns"]/1e6;
     }'
 }
 
@@ -162,7 +212,7 @@ for size in $SIZES; do
     wus=$((t1 - t0)); [ "$wus" -gt 0 ] || { fallo "tiempo de escritura invalido ($wus us)"; break 2; }
     wmb=$(mbs "$size" "$wus")
     echo "    escritura: ${wmb} MB/s  ($((wus / 1000)) ms)"
-    informe escritura "$s0" "$s1" "$wus"; informe_dma escritura "$s0" "$s1"; informe_bytes_req escritura "$s0" "$s1"
+    informe escritura "$s0" "$s1" "$wus"; informe_dma escritura "$s0" "$s1"; informe_bytes_req escritura "$s0" "$s1"; informe_tm escritura "$s0" "$s1" "$wus"
     sync -f "$MNT" 2>/dev/null || sync
 
     # lectura + hash (iflag=direct: lee de la tarjeta, no de la cache)
@@ -178,7 +228,7 @@ for size in $SIZES; do
     rus=$((t1 - t0)); [ "$rus" -gt 0 ] || { fallo "tiempo de lectura invalido ($rus us)"; break 2; }
     rmb=$(mbs "$size" "$rus")
     echo "    lectura:   ${rmb} MB/s  ($((rus / 1000)) ms)"
-    informe lectura "$s0" "$s1" "$rus"; informe_dma lectura "$s0" "$s1"; informe_bytes_req lectura "$s0" "$s1"
+    informe lectura "$s0" "$s1" "$rus"; informe_dma lectura "$s0" "$s1"; informe_bytes_req lectura "$s0" "$s1"; informe_tm lectura "$s0" "$s1" "$rus"
 
     if [ "$h0" = "$h1" ]; then
         echo "    sha256 OK  ${h0:0:16}…"

@@ -208,7 +208,30 @@ static bool pio_stats;
 module_param(pio_stats, bool, 0644);
 MODULE_PARM_DESC(pio_stats, "alcor-fix: acumular contadores de tiempo/IRQ en stat_* (def. 0)");
 
+/*
+ * Diagnostico de latencias del DMA por paginas (NO cambia el comportamiento; def. 0).
+ * Con dma_timing=1 se acumulan tiempos en stat_tm_* (ns; ktime_get_ns() cuesta ~25-50 ns
+ * por llamada, unas 4 por pagina). Separa, por pagina de 4 KiB: lo que tarda el motor
+ * desde que se arma hasta su IRQ (bus + tarjeta + latencia de la IRQ), y lo que tarda el
+ * driver desde que entra la IRQ hasta que la pagina siguiente esta armada. bench.sh lo
+ * resume (ver NOTAS.md 10.4). No hace falta pio_stats.
+ */
+static bool dma_timing;
+module_param(dma_timing, bool, 0644);
+MODULE_PARM_DESC(dma_timing, "alcor-fix: medir latencias por pagina del DMA en stat_tm_* (def. 0)");
+
 static struct {
+	u64 tm_reqs, tm_req_ns;		/* peticiones DMA y su pared (alcor_request -> mmc_request_done) */
+	u64 tm_first_n, tm_first_ns;	/* pagina 1: armada -> IRQ DMA_END (incluye latencia de acceso de la tarjeta) */
+	u64 tm_cyc_n, tm_cyc_ns;	/* paginas 2..N: armada -> IRQ DMA_END (bus + IRQ) */
+	u64 tm_rearm_n, tm_rearm_ns;	/* entrada de la IRQ -> pagina siguiente armada (software) */
+	u64 tm_dend_n, tm_dend_ns;	/* ultimo DMA_END -> IRQ DATA_END (en escrituras, espera de la tarjeta) */
+	u64 tm_tail_n, tm_tail_ns;	/* ultimo DMA_END -> peticion de datos terminada en finish_data */
+	u64 tm_stread_n, tm_stread_ns;	/* ida y vuelta de la lectura de INT_STATUS (PCIe) */
+	u64 tm_busy_n, tm_busy_ns;	/* comandos R1b: envio -> IRQ CMD_END (espera de busy en el chip) */
+	u64 tm_c13_n, tm_c13_ns;	/* CMD13 (consulta de estado tras escrituras): pared de cada uno */
+	u64 tm_gap_n, tm_gap_ns;	/* fin de una peticion de datos -> inicio de la siguiente */
+	u64 tm_h0, tm_h1, tm_h2, tm_h3, tm_h4, tm_h5, tm_h6, tm_h7;	/* histograma de paginas 2..N */
 	u64 irqs, irq_ns;		/* IRQ propias y tiempo total en el handler (hardirq) */
 	u64 irq_buf, irq_dend, irq_dmaend, irq_cmd, irq_wake;
 	u64 thr_runs, thr_ns;		/* hilo de la IRQ */
@@ -219,6 +242,13 @@ static struct {
 	u64 dma_ptr_mismatch, dma_cnt_mismatch, dma_eio;
 } st;
 #define ALCOR_STAT(n) module_param_named(stat_##n, st.n, ullong, 0444)
+ALCOR_STAT(tm_reqs); ALCOR_STAT(tm_req_ns); ALCOR_STAT(tm_first_n); ALCOR_STAT(tm_first_ns);
+ALCOR_STAT(tm_cyc_n); ALCOR_STAT(tm_cyc_ns); ALCOR_STAT(tm_rearm_n); ALCOR_STAT(tm_rearm_ns);
+ALCOR_STAT(tm_dend_n); ALCOR_STAT(tm_dend_ns); ALCOR_STAT(tm_tail_n); ALCOR_STAT(tm_tail_ns);
+ALCOR_STAT(tm_stread_n); ALCOR_STAT(tm_stread_ns); ALCOR_STAT(tm_busy_n); ALCOR_STAT(tm_busy_ns);
+ALCOR_STAT(tm_c13_n); ALCOR_STAT(tm_c13_ns); ALCOR_STAT(tm_gap_n); ALCOR_STAT(tm_gap_ns);
+ALCOR_STAT(tm_h0); ALCOR_STAT(tm_h1); ALCOR_STAT(tm_h2); ALCOR_STAT(tm_h3);
+ALCOR_STAT(tm_h4); ALCOR_STAT(tm_h5); ALCOR_STAT(tm_h6); ALCOR_STAT(tm_h7);
 ALCOR_STAT(irqs); ALCOR_STAT(irq_ns); ALCOR_STAT(irq_buf); ALCOR_STAT(irq_dend);
 ALCOR_STAT(irq_dmaend); ALCOR_STAT(irq_cmd); ALCOR_STAT(irq_wake);
 ALCOR_STAT(thr_runs); ALCOR_STAT(thr_ns);
@@ -270,6 +300,14 @@ struct alcor_sdmmc_host {
 	u32			irq_status_sd;
 	u32			last_dma_addr;	/* ultima direccion DMA escrita (diagnostico) */
 	u64			req_t0;		/* pio_stats: inicio de la peticion con datos */
+	/* dma_timing (ns de ktime_get_ns; 0 = sin valor) */
+	u64			tm_req0;	/* entrada de alcor_request */
+	u64			tm_done;	/* fin de la ultima peticion de datos */
+	u64			tm_arm;		/* fin de la ultima escritura de armado de pagina */
+	u64			tm_irq;		/* entrada de la ultima IRQ */
+	u64			tm_last;	/* entrada de la IRQ del ultimo DMA_END */
+	u64			tm_dend;	/* entrada de la IRQ con DATA_END */
+	u64			tm_cmd0;	/* envio de un comando R1b */
 	u16			last_sel;	/* ultimo 0x72 escrito (0 = ninguno) */
 	bool			ident_clk;	/* reloj de identificacion activo */
 	unsigned char		cur_power_mode;
@@ -446,6 +484,45 @@ static void alcor_reset(struct alcor_sdmmc_host *host, u8 val)
  */
 static void alcor_prepare_sg_miter(struct alcor_sdmmc_host *host);
 
+/*
+ * dma_timing: la IRQ de DMA_END de la pagina que estaba armada. Una sola vez por
+ * pagina (la IRQ puede procesarse en el handler y otra vez en el hilo).
+ */
+static void alcor_tm_page_end(struct alcor_sdmmc_host *host)
+{
+	u64 d, us;
+
+	if (!host->tm_arm)
+		return;
+	d = host->tm_irq - host->tm_arm;
+	host->tm_arm = 0;
+	host->tm_last = host->tm_irq;
+	if (host->dma_progd <= 1) {
+		st.tm_first_n++;
+		st.tm_first_ns += d;
+		return;
+	}
+	st.tm_cyc_n++;
+	st.tm_cyc_ns += d;
+	us = d / 1000;
+	if (us <= 40)
+		st.tm_h0++;
+	else if (us <= 48)
+		st.tm_h1++;
+	else if (us <= 56)
+		st.tm_h2++;
+	else if (us <= 64)
+		st.tm_h3++;
+	else if (us <= 80)
+		st.tm_h4++;
+	else if (us <= 128)
+		st.tm_h5++;
+	else if (us <= 512)
+		st.tm_h6++;
+	else
+		st.tm_h7++;
+}
+
 static bool alcor_data_set_dma(struct alcor_sdmmc_host *host)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
@@ -477,6 +554,14 @@ static bool alcor_data_set_dma(struct alcor_sdmmc_host *host)
 			return false;
 	} else {
 		alcor_write32(priv, addr, AU6601_REG_SDMA_ADDR);
+	}
+	if (dma_timing) {
+		host->tm_arm = ktime_get_ns();
+		/* re-armado (no la pagina 1): entrada de la IRQ -> pagina armada */
+		if (host->dma_progd && host->tm_irq && host->tm_arm >= host->tm_irq) {
+			st.tm_rearm_n++;
+			st.tm_rearm_ns += host->tm_arm - host->tm_irq;
+		}
 	}
 	host->sg = sg_next(host->sg);
 	host->sg_count--;
@@ -672,6 +757,7 @@ static void alcor_prepare_data(struct alcor_sdmmc_host *host,
 	host->aq_pages = 0;
 	host->dma_failed = 0;
 	host->dma_progd = host->dma_chkd = 0;
+	host->tm_arm = host->tm_last = host->tm_dend = 0;
 	dev_dbg(host->dev, "prepare DATA: sg %i, blocks: %i\n",
 			host->sg_count, host->blocks);
 
@@ -693,6 +779,7 @@ static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 	host->cmd = cmd;
 	if (pio_stats && cmd->data)
 		host->req_t0 = ktime_get_ns();
+	host->tm_cmd0 = (dma_timing && mmc_resp_type(cmd) == MMC_RSP_R1B) ? ktime_get_ns() : 0;
 	if (cmd->opcode == SD_SWITCH_VOLTAGE) {
 		alcor_uhs_dump(host, "reposo antes de CMD11");
 		if (uhs_win & 2) {
@@ -798,6 +885,22 @@ static void alcor_request_complete(struct alcor_sdmmc_host *host,
 
 	mrq = host->mrq;
 
+	if (dma_timing && host->tm_req0) {
+		u64 now = ktime_get_ns();
+
+		if (mrq->data) {
+			host->tm_done = now;
+			if (host->dma_used) {
+				st.tm_reqs++;
+				st.tm_req_ns += now - host->tm_req0;
+			}
+		} else if (mrq->cmd->opcode == MMC_SEND_STATUS) {
+			st.tm_c13_n++;
+			st.tm_c13_ns += now - host->tm_req0;
+		}
+		host->tm_req0 = 0;
+	}
+
 	dev_dbg(host->dev, "alcor-fix: CMD%u done: err=%d resp0=0x%08x%s\n",
 		mrq->cmd->opcode, mrq->cmd->error, mrq->cmd->resp[0],
 		mrq->data ? (mrq->data->error ? " (data error)" : " (data ok)") : "");
@@ -855,6 +958,17 @@ static void alcor_finish_data(struct alcor_sdmmc_host *host)
 	}
 	if (host->dma_used)
 		st.dma_reqs++;
+	if (dma_timing && host->dma_used && host->tm_last) {
+		u64 now = ktime_get_ns();
+
+		st.tm_tail_n++;
+		st.tm_tail_ns += now - host->tm_last;
+		if (host->tm_dend > host->tm_last) {
+			st.tm_dend_n++;
+			st.tm_dend_ns += host->tm_dend - host->tm_last;
+		}
+		host->tm_last = host->tm_dend = 0;
+	}
 	/*
 	 * El chip puede terminar antes de lo programado (p. ej. si en 0x6c se
 	 * truncase la longitud): sin esto bytes_xfered diria que llego todo y la
@@ -1024,6 +1138,8 @@ static int alcor_data_irq_done(struct alcor_sdmmc_host *host, u32 intmask)
 		alcor_trf_block_pio(host, false);
 		return 1;
 	case AU6601_INT_DMA_END:
+		if (dma_timing && host->dma_on)
+			alcor_tm_page_end(host);
 		if (host->dma_failed)
 			break;
 		if (host->dma_on && !alcor_dma_check_ptr(host)) {
@@ -1221,6 +1337,7 @@ static irqreturn_t alcor_irq(int irq, void *d)
 	struct alcor_sdmmc_host *host = d;
 	struct alcor_pci_priv *priv = host->alcor_pci;
 	u64 t0 = pio_stats ? ktime_get_ns() : 0;
+	u64 tin = dma_timing ? ktime_get_ns() : 0;
 	u32 status, tmp;
 	irqreturn_t ret;
 	int cmd_done, data_done;
@@ -1228,6 +1345,20 @@ static irqreturn_t alcor_irq(int irq, void *d)
 	status = alcor_read32(priv, AU6601_REG_INT_STATUS);
 	if (!status)
 		return IRQ_NONE;
+	if (tin) {
+		u64 trd = ktime_get_ns();
+
+		host->tm_irq = tin;
+		st.tm_stread_n++;
+		st.tm_stread_ns += trd - tin;
+		if ((status & AU6601_INT_DATA_END) && host->dma_used)
+			host->tm_dend = tin;
+		if ((status & AU6601_INT_CMD_END) && host->tm_cmd0) {
+			st.tm_busy_n++;
+			st.tm_busy_ns += tin - host->tm_cmd0;
+			host->tm_cmd0 = 0;
+		}
+	}
 
 	/* alcor-fix: 0xffffffff = dispositivo desaparecido, no son interrupciones */
 	if (status == 0xffffffff) {
@@ -1798,6 +1929,14 @@ static void alcor_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	mutex_lock(&host->cmd_mutex);
 
 	host->mrq = mrq;
+	if (dma_timing) {
+		host->tm_req0 = ktime_get_ns();
+		/* intervalo entre peticiones de datos (se ignora si > 1 s: usuario parado) */
+		if (mrq->data && host->tm_done && host->tm_req0 - host->tm_done < 1000000000ULL) {
+			st.tm_gap_n++;
+			st.tm_gap_ns += host->tm_req0 - host->tm_done;
+		}
+	}
 
 	alcor_trace(host->alcor_pci, "request: CMD%u arg=0x%08x", mrq->cmd->opcode,
 		    mrq->cmd->arg);
