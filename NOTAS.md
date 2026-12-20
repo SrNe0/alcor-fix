@@ -1028,3 +1028,25 @@ Con 256: `fio` cola 1 = 61,7 MB/s y cola 8 = 62,3 MB/s. Windows: 74 MB/s. Con 25
 
 La comparación de lectura que faltaba en §10.10 (`dma_mode=0` con `fio`) cierra la cuenta: la mejora de `dma_mode=2` en lectura es ≈ 23 % (70,5 → 86,8), no la diferencia entre 60 y 87 que sugerían las cifras de `bench.sh` con hash. La escritura mejora ≈ 40 %. Estabilidad (`dma2_estabilidad.sh`: copia y 1 GiB con remontado, reinserción, suspender/reanudar) correcta, y verificados en hardware los arreglos del falso positivo de anomalía y de `probar.sh`.
 
+### 10.12 Qué limita hoy el tamaño de una petición y qué se cambia en la rama `0.6-exp` (no publicada)
+
+Objetivo: menos peticiones por MB en escritura, porque cada una termina con un CMD12 cuya espera de busy vale ≈ 3,3 ms (102 CMD12 = 339 ms, el 19 % de la pared en 100 MB con peticiones de 1 MiB).
+
+**Cadena de límites, de arriba abajo** (todo medido en el código de 7.3 y en el driver):
+
+| Límite | Valor hoy | Qué lo fija | ¿Hay que cambiarlo? |
+|---|---|---|---|
+| Bloques por petición (`mmc->max_blk_count`) | 2048 (1 MiB) como máximo; def. 240 | `ALCOR_BLK_COUNT_MAX`: una **decisión del driver**, no un límite medido del chip | Sí, con `dma_mode=2`: hasta 8192 (4 MiB) |
+| `mmc->max_req_size` | `max_blk_count` × 512 | derivado | derivado |
+| `max_hw_sectors` del bloque | `min(max_blk_count, max_req_size / 512)` | `mmc_init_queue()` | derivado |
+| `max_sectors` por defecto del bloque | `min(max_hw_sectors, 4 MiB)` (`BLK_DEF_MAX_SECTORS_CAP`) | bloque | **No hace falta tocarlo**: 4 MiB es justo el nuevo tope. Con más habría que usar `max_sectors_kb` (root) |
+| `mmc->max_segs` | `max(64, max_blk_count / 8)` = 1024 con 8192 | driver | derivado (cabe en 16 bits) |
+| Segmento máximo (`mmc->max_seg_size` y `dma_parms` del PCI) | `max_blk_count` × 512 con `dma_mode=2` | driver (el núcleo MMC copia el valor al PCI al crear la cola) | derivado: 4 MiB; el IOMMU funde las páginas en un segmento; frontera 4 GiB |
+| Páginas por tramo (MMIO 0x05) | `dma_seg_max_pages`, tope duro 4096 (16 MiB) | contador de 16 bits (65535) y lo que usa Windows | no; 1024 páginas = 4 MiB caben |
+| Longitud total de la petición (MMIO 0x6c) | probado hasta 1 MiB = 21 bits; Windows escribe hasta 16 MiB (por la longitud máxima del adaptador DMA, no se ha visto un valor real) | chip | **[NO CLARO]** si admite 2 y 4 MiB: lo dirá la escalera |
+| Watchdog de DMA | 1 s (lectura) y 3 s (escritura) sin progreso | driver | Sí: con tramos largos se le suma 1 ms (lectura) o 4 ms (escritura) por página del tramo; con una página por IRQ no cambia |
+
+Si 0x6c tuviera solo 21 bits, una petición de 2 MiB programaría 0 bytes: el chip terminaría sin mover datos, el driver vería segmentos sin armar al fin de datos, devolvería `-EIO` y pasaría a modo 0 (la escalera empieza por **lecturas**, que no pueden dañar datos). Una escritura truncada deja datos incompletos en la tarjeta, pero el núcleo reintenta la petición entera.
+
+**Cambios (rama `v0.6-exp`):** con `dma_mode=2`, `max_blk_count` admite hasta 8192 (con `dma_mode=0` sigue el tope de 2048 y se avisa); `mmc->max_seg_size`, `max_segs` y los límites DMA del PCI siguen a `max_blk_count`; si `dma_mode=2` no se puede activar el tope vuelve a 2048; si `dma_seg_max_pages` es menor que las páginas de la petición se arman **varios tramos por petición** (ya era así: p. ej. 4 MiB con 256 páginas por tramo = 4 tramos). Versión `alcor-fix-0.6-exp`. La 0.5 publicada y su paquete DKMS no se tocan.
+
