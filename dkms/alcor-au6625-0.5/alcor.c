@@ -1001,6 +1001,8 @@ static void alcor_uhs_disable(struct alcor_sdmmc_host *host, const char *why)
 
 static void alcor_set_clock(struct alcor_sdmmc_host *host, unsigned int clock);
 
+static int alcor_get_cd(struct mmc_host *mmc);
+
 static void alcor_request_complete(struct alcor_sdmmc_host *host,
 				   bool cancel_timeout)
 {
@@ -1057,8 +1059,16 @@ static void alcor_request_complete(struct alcor_sdmmc_host *host,
 	}
 
 	/* dma_mode=2: cualquier error en una peticion con tramos largos -> modo 0 el resto de la sesion */
-	if (host->dma_used && host->dma_run_max > 1 && !host->dma_m2_off &&
-	    (mrq->cmd->error || (mrq->data && mrq->data->error)))
+	/*
+	 * dma_mode=2: solo cuenta una peticion CON DATOS que se armo en tramos. dma_used y dma_run_max son de la
+	 * ultima peticion de datos: un CMD13 (o cualquier comando sin datos) los hereda, asi que alcor_request()
+	 * los pone a cero al empezar y aqui se exige mrq->data. Tampoco cuenta -ENOMEDIUM ni una tarjeta que
+	 * ya no esta (extraccion en caliente: no es un fallo del chip ni del DMA).
+	 */
+	if (mrq->data && host->dma_used && host->dma_run_max > 1 && !host->dma_m2_off &&
+	    (mrq->cmd->error || mrq->data->error) &&
+	    mrq->cmd->error != -ENOMEDIUM && mrq->data->error != -ENOMEDIUM &&
+	    alcor_get_cd(mmc_from_priv(host)))
 		alcor_m2_anomaly(host, "error en una peticion con tramos de varias paginas");
 
 	if (host->uhs_mode && !host->tuning && !host->clk_cap && mrq->data &&
@@ -2069,6 +2079,9 @@ static void alcor_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	mutex_lock(&host->cmd_mutex);
 
 	host->mrq = mrq;
+	/* estado de DMA de la peticion anterior: no debe verlo un comando sin datos (CMD13, etc.) */
+	host->dma_used = 0;
+	host->dma_run_max = 1;
 	if (dma_timing) {
 		host->tm_req0 = ktime_get_ns();
 		/* intervalo entre peticiones de datos (se ignora si > 1 s: usuario parado) */
