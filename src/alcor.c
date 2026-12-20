@@ -35,9 +35,16 @@
  * lecturas (produccion). Se fuerza a 0 al cargar si no hay IOMMU de traduccion.
  * Se fija al cargar el modulo. Con 0 rige force_pio como antes.
  */
-static int use_dma;
+/*
+ * VALORES POR DEFECTO (0.7, NOTAS 11.7): use_dma, uhs, dma_mode, dma_bounce, max_blk_count, dma_seg_max_pages y
+ * dma_mode2_writes valen «automatico» (-1; 0 en max_blk_count y dma_seg_max_pages) y se resuelven al cargar segun la familia
+ * del chip: en la 6625 son los valores buenos medidos (use_dma=1, uhs=104, dma_mode=2, dma_bounce=2, max_blk_count=8192,
+ * dma_seg_max_pages=1024, dma_mode2_writes=1); en otro chip, los seguros de siempre (PIO, sin UHS). Un valor puesto a mano manda.
+ * /sys/module/alcor/parameters/ muestra el valor ya resuelto.
+ */
+static int use_dma = -1;
 module_param(use_dma, int, 0444);
-MODULE_PARM_DESC(use_dma, "alcor-fix: 0=PIO (def.), 1=DMA en lecturas Y escrituras elegibles (CMD18/CMD25), 2=DMA solo en lecturas (NOTAS 4)");
+MODULE_PARM_DESC(use_dma, "alcor-fix: -1=automatico (def.: 1 en la familia 6625, 0 en otro chip), 0=PIO, 1=DMA en lecturas Y escrituras elegibles (CMD18/CMD25), 2=DMA solo en lecturas (NOTAS 4)");
 
 /*
  * Prueba controlada del DMA (solo con use_dma=2, lecturas). Con
@@ -114,9 +121,9 @@ MODULE_PARM_DESC(dma_max_pages, "alcor-fix: SOLO en modo armado: paginas de 4 Ki
  * En modo 2 el IOMMU puede fusionar las paginas de una peticion en un segmento de DMA largo; con
  * dma_mode=0 tambien se aceptan segmentos fusionados, pero se parten en paginas.
  */
-static int dma_mode;
+static int dma_mode = -1;
 module_param(dma_mode, int, 0444);
-MODULE_PARM_DESC(dma_mode, "alcor-fix: DMA: 0=una pagina por IRQ (def.), 2=tramos de hasta dma_seg_max_pages paginas contiguas por IRQ (sin tocar 0x0c; experimental)");
+MODULE_PARM_DESC(dma_mode, "alcor-fix: DMA: -1=automatico (def.: 2 en la 6625 con DMA, si no 0), 0=una pagina por IRQ, 2=tramos de hasta dma_seg_max_pages paginas contiguas por IRQ (sin tocar 0x0c)");
 
 /*
  * Tope duro de paginas por tramo: MMIO 0x05 es de 16 bits (se escribe y se lee con 16 bits), pero
@@ -124,9 +131,9 @@ MODULE_PARM_DESC(dma_mode, "alcor-fix: DMA: 0=una pagina por IRQ (def.), 2=tramo
  * mas. Ademas, un tramo nunca pasa de las paginas de la peticion (max_blk_count: 2048 bloques = 256).
  */
 #define ALCOR_DMA_SEG_HARD_MAX	4096
-static uint dma_seg_max_pages = 1;
+static uint dma_seg_max_pages;
 module_param(dma_seg_max_pages, uint, 0644);
-MODULE_PARM_DESC(dma_seg_max_pages, "alcor-fix: dma_mode=2: paginas de 4 KiB maximas por tramo (def. 1 = como el modo 0; tope 4096)");
+MODULE_PARM_DESC(dma_seg_max_pages, "alcor-fix: dma_mode=2: paginas de 4 KiB maximas por tramo (def. 0 = automatico: 1024 con dma_mode=2; 1 = como el modo 0; tope 4096)");
 
 /*
  * Diagnostico del mapeo (def. 0, sin efecto): con N > 0 se imprimen (dev_info) las N primeras peticiones
@@ -145,13 +152,13 @@ MODULE_PARM_DESC(dma_map_dbg, "alcor-fix: imprimir el resultado de dma_map_sg de
  * IOMMU en traduccion. Sin IOMMU el DMA va SIEMPRE por el bufer (o por PIO si no se pudo reservar), nunca directo
  * a paginas dispersas, salvo dma_sin_iommu=1 cuando no hay bufer. Solo con use_dma=1.
  */
-static int dma_bounce;
+static int dma_bounce = -1;
 module_param(dma_bounce, int, 0444);
-MODULE_PARM_DESC(dma_bounce, "alcor-fix: bufer intermedio para el DMA: 0=no (def.), 1=siempre (tambien con IOMMU), 2=solo sin IOMMU de traduccion; exige use_dma=1");
+MODULE_PARM_DESC(dma_bounce, "alcor-fix: bufer intermedio para el DMA: -1=automatico (def.: 2 con use_dma=1, si no 0), 0=no, 1=siempre (tambien con IOMMU), 2=solo sin IOMMU de traduccion; exige use_dma=1");
 
-static bool dma_mode2_writes;
-module_param(dma_mode2_writes, bool, 0644);
-MODULE_PARM_DESC(dma_mode2_writes, "alcor-fix: dma_mode=2: usar tramos tambien en escrituras (def. 0: las escrituras siguen en una pagina por IRQ)");
+static int dma_mode2_writes = -1;
+module_param(dma_mode2_writes, int, 0644);
+MODULE_PARM_DESC(dma_mode2_writes, "alcor-fix: dma_mode=2: usar tramos tambien en escrituras (def. -1 = automatico: 1 con dma_mode=2; 0: las escrituras siguen en una pagina por IRQ)");
 
 /*
  * Tamano maximo de una peticion (bloques de 512 B). 240 es el valor del driver
@@ -173,9 +180,10 @@ MODULE_PARM_DESC(dma_mode2_writes, "alcor-fix: dma_mode=2: usar tramos tambien e
  * armado y alcor_finish_data() lo convierte en -EIO y en modo 0 (lectura primero: ver docs/escalera-dma-mode2.md).
  */
 #define ALCOR_BLK_COUNT_MAX_M2	8192
-static uint max_blk_count = ALCOR_BLK_COUNT_DEF;
+static uint max_blk_count;	/* 0 = automatico: 8192 con dma_mode=2 efectivo, si no 240 */
+static bool mbc_auto;
 module_param(max_blk_count, uint, 0444);
-MODULE_PARM_DESC(max_blk_count, "alcor-fix: bloques de 512 B maximos por peticion (def. 240 = 30 paginas; multiplo de 8; tope 2048, o 8192 = 4 MiB solo con dma_mode=2, EXPERIMENTAL). Valores > 240 son experimentales: probar con dma_prueba*.sh");
+MODULE_PARM_DESC(max_blk_count, "alcor-fix: bloques de 512 B maximos por peticion (def. 0 = automatico: 8192 = 4 MiB con dma_mode=2, si no 240 = 30 paginas; multiplo de 8; tope 2048, o 8192 solo con dma_mode=2)");
 
 /*
  * UHS-I (NOTAS.md 8). 0 = como siempre (sin UHS, la tarjeta se queda en High
@@ -183,9 +191,9 @@ MODULE_PARM_DESC(max_blk_count, "alcor-fix: bloques de 512 B maximos por peticio
  * 104 = ademas SDR104 (208 MHz, tuning de 16 fases); si el tuning falla cae a SDR50.
  * DDR50 no esta soportado (NOTAS 8.3: Windows tampoco lo completa).
  */
-static int uhs;
+static int uhs = -1;
 module_param(uhs, int, 0444);
-MODULE_PARM_DESC(uhs, "alcor-fix: UHS-I: 0=desactivado (def.), 50=SDR12/25/50 (experimental), 104=ademas SDR104 a 208 MHz (experimental; si el tuning falla, SDR50)");
+MODULE_PARM_DESC(uhs, "alcor-fix: UHS-I: -1=automatico (def.: 104 en la familia 6625, 0 en otro chip), 0=desactivado, 50=SDR12/25/50, 104=ademas SDR104 a 208 MHz (si el tuning falla, SDR50)");
 
 /*
  * Diagnostico del cambio a 1,8 V (NOTAS 8.1; log 160734: "en alto" fallaba en los
@@ -2854,7 +2862,9 @@ static void alcor_init_mmc(struct alcor_sdmmc_host *host)
 				 max_blk_count, tope, host->dma_m2 ? "" : "; mas de 2048 solo con dma_mode=2", v);
 			max_blk_count = v;
 		}
-		if (v > ALCOR_BLK_COUNT_DEF)
+		if (v > ALCOR_BLK_COUNT_DEF && mbc_auto)
+			dev_info(host->dev, "alcor-fix: max_blk_count=%u (automatico): peticiones de hasta %u KiB\n", v, v / 2);
+		else if (v > ALCOR_BLK_COUNT_DEF)
 			dev_warn(host->dev, "alcor-fix: max_blk_count=%u (> %d del driver original): peticiones de hasta %u KiB, EXPERIMENTAL\n",
 				 v, ALCOR_BLK_COUNT_DEF, v / 2);
 	}
@@ -2920,6 +2930,30 @@ static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
 	struct alcor_sdmmc_host *host;
 	bool bounce_want = false, sin_traduccion = false;
 	int ret;
+
+	/* valores automaticos (NOTAS 11.7): se resuelven una vez, por familia de chip; lo puesto a mano manda */
+	{
+		bool f6625 = priv->variant != ALCOR_VAR_NONE;
+
+		if (use_dma == -1)
+			use_dma = f6625 ? 1 : 0;
+		if (uhs == -1)
+			uhs = f6625 ? 104 : 0;
+		if (dma_mode == -1)
+			dma_mode = (f6625 && use_dma) ? 2 : 0;
+		if (dma_bounce == -1)
+			dma_bounce = use_dma == 1 ? 2 : 0;
+		if (dma_mode2_writes == -1)
+			dma_mode2_writes = dma_mode == 2;
+		if (dma_seg_max_pages == 0)
+			dma_seg_max_pages = dma_mode == 2 ? 1024 : 1;
+		if (max_blk_count == 0) {
+			max_blk_count = dma_mode == 2 ? ALCOR_BLK_COUNT_MAX_M2 : ALCOR_BLK_COUNT_DEF;
+			mbc_auto = true;
+		}
+		dev_info(&pdev->dev, "alcor-fix: parametros efectivos: use_dma=%d uhs=%d dma_mode=%d dma_bounce=%d max_blk_count=%u dma_seg_max_pages=%u dma_mode2_writes=%d\n",
+			 use_dma, uhs, dma_mode, dma_bounce, max_blk_count, dma_seg_max_pages, dma_mode2_writes);
+	}
 
 	/* use_dma: 0=PIO, 1=DMA lecturas y escrituras, 2=DMA solo lecturas */
 	if (use_dma < 0 || use_dma > 2) {
@@ -3007,12 +3041,16 @@ static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
 			dev_warn(&pdev->dev, "alcor-fix: dma_mode=2 necesita un dominio IOMMU de traduccion o dma_bounce; uso dma_mode=0\n");
 		else {
 			host->dma_m2 = 1;
-			dev_warn(&pdev->dev, "alcor-fix: dma_mode=2 (EXPERIMENTAL): tramos de hasta %u paginas%s; lecturas%s\n",
+			dev_info(&pdev->dev, "alcor-fix: dma_mode=2: tramos de hasta %u paginas%s; lecturas%s\n",
 				 clamp_t(uint, dma_seg_max_pages, 1, ALCOR_DMA_SEG_HARD_MAX),
 				 dma_seg_max_pages > ALCOR_DMA_SEG_HARD_MAX ? " (limitado al tope)" : "",
 				 dma_mode2_writes ? " y escrituras" : " solamente");
 		}
 	}
+
+	/* max_blk_count automatico: 4 MiB solo si dma_mode=2 quedo efectivo; si no, 240 (sin avisos de tope) */
+	if (mbc_auto && !host->dma_m2)
+		max_blk_count = ALCOR_BLK_COUNT_DEF;
 
 	dev_dbg(&pdev->dev, "alcor-fix: %s sdmmc probe, CHIP=0x%02x REV=0x%02x variante=%d\n",
 		ALCOR_FIX_VERSION, priv->chip, priv->rev, priv->variant);

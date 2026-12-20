@@ -63,7 +63,11 @@ USE_DMA="$(printf '%s\n' $PARAMS_ALCOR | sed -n 's/^use_dma=//p' | tail -n1)"
 SIN_IOMMU="$(printf '%s\n' $PARAMS_ALCOR | sed -n 's/^dma_sin_iommu=//p' | tail -n1)"
 case "$SIN_IOMMU" in 1|Y|y) SIN_IOMMU=1;; *) SIN_IOMMU=0;; esac
 BOUNCE="$(printf '%s\n' $PARAMS_ALCOR | sed -n 's/^dma_bounce=//p' | tail -n1)"
-case "$BOUNCE" in 1|2) ;; *) BOUNCE=0;; esac
+# 0.7: sin parametros el modulo decide solo (familia 6625: use_dma=1 y dma_bounce=2). Para las comprobaciones se asume eso;
+# para probar PIO hay que pasar use_dma=0 expresamente.
+[ -z "$USE_DMA" ] && USE_DMA=1
+[ -z "$BOUNCE" ] && [ "$USE_DMA" = 1 ] && BOUNCE=2
+case "$BOUNCE" in 1|2) ;; -1) BOUNCE=0;; *) BOUNCE=0;; esac
 if [ -n "$USE_DMA" ] && [ "$USE_DMA" != 0 ] && [ "$BOUNCE" != 0 ]; then
     # dma_bounce: el chip solo ve un bufer propio por debajo de 4 GiB; no se exige IOMMU de traduccion (sin ella, o con
     # dma_bounce=2, el modulo usa el bufer; si no puede reservarlo cae a PIO y esto se comprueba mas abajo).
