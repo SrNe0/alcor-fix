@@ -41,6 +41,20 @@ de cada página, exactamente lo que hace hoy; solo cambia que las direcciones sa
 sudo PARAMS_ALCOR="use_dma=1 max_blk_count=2048 uhs=104 pio_stats=1 dma_timing=1 dma_mode=2 dma_seg_max_pages=1" ./probar.sh
 ./dma2_lectura.sh leer
 ```
+**Repetir el escalón 1 (diagnóstico del mapeo).** La primera vez no fusionó porque el núcleo MMC volvía a poner el
+límite de segmento a 4 KiB al crear la cola de la tarjeta (NOTAS.md §10.8, «Corrección»). Con el módulo corregido y
+`dma_map_dbg=3`, las 3 primeras peticiones imprimen en el dmesg el mapeo real:
+
+```
+sudo PARAMS_ALCOR="use_dma=1 max_blk_count=2048 uhs=104 pio_stats=1 dma_timing=1 dma_mode=2 dma_seg_max_pages=1 dma_map_dbg=3" ./probar.sh
+./dma2_lectura.sh leer
+journalctl -k | grep 'dma_map_sg'      # (o dmesg | grep dma_map_sg)
+```
+Esperado: `nents=256 devuelto=1 max_seg=1048576 boundary=0xffffffff` y `[0] dma=0x... len=1048576`. Si `max_seg` sale
+4096, algo más lo está pisando; si `max_seg=1048576` pero `devuelto=256`, el camino es otro (swiotlb/untrusted, o el
+dispositivo no usa `iommu_dma_map_sg`): pásame esas líneas. `dma_seg_max_pages=1` hace que el chip siga viendo una
+página por armado, como hoy.
+
 Criterio: sha256 OK; línea `segmentos DMA mapeados: 1.0 por peticion (el IOMMU fusiona)` con casi todos los segmentos en
 `>=256`; `tramos: 256 por peticion, 1.0 paginas por tramo`; 0 fallbacks, 0 EIO; en el dmesg
 `dma_mode=2: segmento DMA maximo 1048576 B, limite de segmento 0xffffffff`. **Si dice `NO FUSIONA`, para aquí**: el
