@@ -2622,9 +2622,33 @@ static void alcor_init_mmc(struct alcor_sdmmc_host *host)
 	dma_set_max_seg_size(host->dev, mmc->max_seg_size);
 	if (use_dma || !force_pio) {
 		/* limites del DMA en el dispositivo que realmente lo hace (PCI) */
-		/* dma_mode=2: dejar que el IOMMU fusione hasta una peticion entera en un segmento */
-		dma_set_max_seg_size(alcor_dma_dev(host),
-				     host->dma_m2 ? max_blk_count * 512 : mmc->max_seg_size);
+		if (host->dma_m2) {
+			/*
+			 * dma_mode=2: __finalise_sg() del IOMMU solo concatena paginas con IOVA contigua
+			 * mientras el segmento no pase de dma_get_max_seg_size() del dispositivo del
+			 * mapeo (el PCI, que si tiene dma_parms; el hijo de plataforma no importa) y no
+			 * cruce dma_get_seg_boundary(). Se deja crecer el segmento hasta una peticion
+			 * entera y se fija el limite de 4 GiB (el chip solo direcciona 32 bits; el
+			 * valor ya es el de por defecto, pero no se depende de eso). El bloque
+			 * (mmc->max_seg_size) sigue en 4 KiB: la lista que recibimos no cambia.
+			 */
+			unsigned int lim = max_blk_count * 512;
+
+			/* ambas son void (y avisan con WARN si el dispositivo no tiene dma_parms): se comprueba leyendo */
+			dma_set_max_seg_size(alcor_dma_dev(host), lim);
+			dma_set_seg_boundary(alcor_dma_dev(host), 0xffffffff);
+			if (dma_get_max_seg_size(alcor_dma_dev(host)) != lim ||
+			    dma_get_seg_boundary(alcor_dma_dev(host)) != 0xffffffff) {
+				dev_warn(host->dev, "alcor-fix: dma_mode=2: no se pudo fijar el segmento maximo de DMA a %u B; uso dma_mode=0\n", lim);
+				host->dma_m2 = 0;
+				dma_set_max_seg_size(alcor_dma_dev(host), mmc->max_seg_size);
+			} else {
+				dev_info(host->dev, "alcor-fix: dma_mode=2: segmento DMA maximo %u B, limite de segmento 0x%lx\n",
+					 lim, dma_get_seg_boundary(alcor_dma_dev(host)));
+			}
+		} else {
+			dma_set_max_seg_size(alcor_dma_dev(host), mmc->max_seg_size);
+		}
 		/* si swiotlb rebota (>4 GiB con mascara de 32 bits), conservar la alineacion de 4 KiB */
 		dma_set_min_align_mask(alcor_dma_dev(host), AU6601_MAX_DMA_BLOCK_SIZE - 1);
 	}
