@@ -1146,3 +1146,8 @@ Cualquier valor puesto a mano (`.conf`, línea de comandos del kernel, `modprobe
 
 Fallo de script encontrado y corregido: `dma2_escritura.sh` (y la comprobación de `dma2_estabilidad.sh`) esperaban `dma_mode2_writes` = `Y` y desde la 0.7 el parámetro es entero (`1`); ahora aceptan `Y` o `1`. No era un fallo del driver.
 
+### 11.9 Segunda tarjeta (2026-12-20)
+Paquete DKMS 0.7 instalado, sin IOMMU y sin `.conf`, con una **Kingston SDHC 8 GB clase 4** (`manfid 0x02`, `oemid "TM"`, nombre `SA08G`), sin tabla de particiones (exFAT directamente en `/dev/mmcblk0`). La tarjeta no admite UHS, así que se queda en High Speed, 50 MHz, 3,3 V (comportamiento correcto: `uhs=104` es un tope, no una obligación). `fio` bs=4M: lectura (cola 8) **22,3 MB/s** (89 % de los ≈ 25 MB/s teóricos de High Speed), escritura **5,0 MB/s** (límite de la tarjeta). 300 MB aleatorios con `cp`, `umount`/`mount` y sha256 correcto; 0 errores en el journal. Esto cubre una tarjeta de otra marca, otro tamaño (SDHC frente a SDXC), otro sistema de archivos y sin particiones, en el camino sin UHS con el búfer intermedio.
+
+Los scripts `dma2_*.sh` y `bench.sh` ya partían del dispositivo real del punto de montaje (`findmnt`), pero tomaban por defecto el punto `/run/media/$USER/SDCARD`; ahora, sin argumento, usan el único `mmcblk` montado (con o sin particiones, cualquier etiqueta) y piden el punto de montaje si hay varios.
+
