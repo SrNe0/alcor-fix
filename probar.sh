@@ -62,7 +62,17 @@ done
 USE_DMA="$(printf '%s\n' $PARAMS_ALCOR | sed -n 's/^use_dma=//p' | tail -n1)"
 SIN_IOMMU="$(printf '%s\n' $PARAMS_ALCOR | sed -n 's/^dma_sin_iommu=//p' | tail -n1)"
 case "$SIN_IOMMU" in 1|Y|y) SIN_IOMMU=1;; *) SIN_IOMMU=0;; esac
-if [ -n "$USE_DMA" ] && [ "$USE_DMA" != 0 ] && [ "$SIN_IOMMU" = 1 ]; then
+BOUNCE="$(printf '%s\n' $PARAMS_ALCOR | sed -n 's/^dma_bounce=//p' | tail -n1)"
+# 0.7: sin parametros el modulo decide solo (familia 6625: use_dma=1 y dma_bounce=2). Para las comprobaciones se asume eso;
+# para probar PIO hay que pasar use_dma=0 expresamente.
+[ -z "$USE_DMA" ] && USE_DMA=1
+[ -z "$BOUNCE" ] && [ "$USE_DMA" = 1 ] && BOUNCE=2
+case "$BOUNCE" in 1|2) ;; -1) BOUNCE=0;; *) BOUNCE=0;; esac
+if [ -n "$USE_DMA" ] && [ "$USE_DMA" != 0 ] && [ "$BOUNCE" != 0 ]; then
+    # dma_bounce: el chip solo ve un bufer propio por debajo de 4 GiB; no se exige IOMMU de traduccion (sin ella, o con
+    # dma_bounce=2, el modulo usa el bufer; si no puede reservarlo cae a PIO y esto se comprueba mas abajo).
+    echo "dma_bounce=$BOUNCE: no se exige IOMMU de traduccion. Grupo IOMMU de 0000:$DEV: $(cat "/sys/bus/pci/devices/0000:$DEV/iommu_group/type" 2>/dev/null || echo 'sin grupo (sin IOMMU)')"
+elif [ -n "$USE_DMA" ] && [ "$USE_DMA" != 0 ] && [ "$SIN_IOMMU" = 1 ]; then
     echo "AVISO: dma_sin_iommu=1: se omite la comprobacion de la IOMMU; un DMA con direccion equivocada escribiria en RAM." >&2
 elif [ -n "$USE_DMA" ] && [ "$USE_DMA" != 0 ]; then
     if [ ! -e "/sys/bus/pci/devices/0000:$DEV/iommu_group" ]; then
@@ -203,6 +213,19 @@ printf '%s\n' '# creado por probar.sh; se borra al terminar' 'blacklist alcor' '
             exit 1
         fi
         echo "use_dma efectivo: $USE_DMA_REAL"
+    fi
+    # dma_bounce=1 (o 2 sin IOMMU de traduccion): el modulo debe haber reservado el bufer; si no, la prueba no vale
+    if [ "$BOUNCE" != 0 ]; then
+        BP="$(cat /sys/module/alcor/parameters/dma_bounce 2>/dev/null)"
+        BL="$(journalctl -k --since "$INICIO" --no-pager 2>/dev/null | grep -c 'alcor-fix: bufer intermedio de')"
+        TIPO_B="$(cat "/sys/bus/pci/devices/0000:$DEV/iommu_group/type" 2>/dev/null)"
+        echo "dma_bounce efectivo: ${BP:-?}; lineas 'bufer intermedio de' en el journal: $BL"
+        if [ "$BP" != "$BOUNCE" ]; then echo "ABORTO: pediste dma_bounce=$BOUNCE y el modulo quedo con ${BP:-?}."; exit 1; fi
+        case "$TIPO_B" in DMA|DMA-FQ) NEED=$([ "$BOUNCE" = 1 ] && echo 1 || echo 0);; *) NEED=1;; esac
+        if [ "$NEED" = 1 ] && [ "$BL" = 0 ]; then
+            echo "ABORTO: no hay bufer intermedio (mira 'alcor-fix' en el journal): sin el bufer y sin IOMMU de traduccion el modulo esta en PIO y la prueba no vale."
+            exit 1
+        fi
     fi
     # Refuerzo (si hay debugfs) y comprobacion de que el mensaje por bloque esta apagado
     if [ -e "$CTL" ]; then

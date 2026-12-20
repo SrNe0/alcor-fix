@@ -3,5 +3,5 @@
 set -eu
 D="$(dirname "$(readlink -f "$0")")"
 for f in alcor.c alcor_pci.c alcor_pci.h; do
-    cp -v "$D/../src/$f" "$D/alcor-au6625-0.6/$f"
+    cp -v "$D/../src/$f" "$D/alcor-au6625-0.7/$f"
 done

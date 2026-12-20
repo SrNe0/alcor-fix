@@ -35,9 +35,16 @@
  * lecturas (produccion). Se fuerza a 0 al cargar si no hay IOMMU de traduccion.
  * Se fija al cargar el modulo. Con 0 rige force_pio como antes.
  */
-static int use_dma;
+/*
+ * VALORES POR DEFECTO (0.7, NOTAS 11.7): use_dma, uhs, dma_mode, dma_bounce, max_blk_count, dma_seg_max_pages y
+ * dma_mode2_writes valen «automatico» (-1; 0 en max_blk_count y dma_seg_max_pages) y se resuelven al cargar segun la familia
+ * del chip: en la 6625 son los valores buenos medidos (use_dma=1, uhs=104, dma_mode=2, dma_bounce=2, max_blk_count=8192,
+ * dma_seg_max_pages=1024, dma_mode2_writes=1); en otro chip, los seguros de siempre (PIO, sin UHS). Un valor puesto a mano manda.
+ * /sys/module/alcor/parameters/ muestra el valor ya resuelto.
+ */
+static int use_dma = -1;
 module_param(use_dma, int, 0444);
-MODULE_PARM_DESC(use_dma, "alcor-fix: 0=PIO (def.), 1=DMA en lecturas Y escrituras elegibles (CMD18/CMD25), 2=DMA solo en lecturas (NOTAS 4)");
+MODULE_PARM_DESC(use_dma, "alcor-fix: -1=automatico (def.: 1 en la familia 6625, 0 en otro chip), 0=PIO, 1=DMA en lecturas Y escrituras elegibles (CMD18/CMD25), 2=DMA solo en lecturas (NOTAS 4)");
 
 /*
  * Prueba controlada del DMA (solo con use_dma=2, lecturas). Con
@@ -114,9 +121,9 @@ MODULE_PARM_DESC(dma_max_pages, "alcor-fix: SOLO en modo armado: paginas de 4 Ki
  * En modo 2 el IOMMU puede fusionar las paginas de una peticion en un segmento de DMA largo; con
  * dma_mode=0 tambien se aceptan segmentos fusionados, pero se parten en paginas.
  */
-static int dma_mode;
+static int dma_mode = -1;
 module_param(dma_mode, int, 0444);
-MODULE_PARM_DESC(dma_mode, "alcor-fix: DMA: 0=una pagina por IRQ (def.), 2=tramos de hasta dma_seg_max_pages paginas contiguas por IRQ (sin tocar 0x0c; experimental)");
+MODULE_PARM_DESC(dma_mode, "alcor-fix: DMA: -1=automatico (def.: 2 en la 6625 con DMA, si no 0), 0=una pagina por IRQ, 2=tramos de hasta dma_seg_max_pages paginas contiguas por IRQ (sin tocar 0x0c)");
 
 /*
  * Tope duro de paginas por tramo: MMIO 0x05 es de 16 bits (se escribe y se lee con 16 bits), pero
@@ -124,9 +131,9 @@ MODULE_PARM_DESC(dma_mode, "alcor-fix: DMA: 0=una pagina por IRQ (def.), 2=tramo
  * mas. Ademas, un tramo nunca pasa de las paginas de la peticion (max_blk_count: 2048 bloques = 256).
  */
 #define ALCOR_DMA_SEG_HARD_MAX	4096
-static uint dma_seg_max_pages = 1;
+static uint dma_seg_max_pages;
 module_param(dma_seg_max_pages, uint, 0644);
-MODULE_PARM_DESC(dma_seg_max_pages, "alcor-fix: dma_mode=2: paginas de 4 KiB maximas por tramo (def. 1 = como el modo 0; tope 4096)");
+MODULE_PARM_DESC(dma_seg_max_pages, "alcor-fix: dma_mode=2: paginas de 4 KiB maximas por tramo (def. 0 = automatico: 1024 con dma_mode=2; 1 = como el modo 0; tope 4096)");
 
 /*
  * Diagnostico del mapeo (def. 0, sin efecto): con N > 0 se imprimen (dev_info) las N primeras peticiones
@@ -137,9 +144,21 @@ static int dma_map_dbg;
 module_param(dma_map_dbg, int, 0644);
 MODULE_PARM_DESC(dma_map_dbg, "alcor-fix: imprimir el resultado de dma_map_sg de las N primeras peticiones (def. 0 = nada)");
 
-static bool dma_mode2_writes;
-module_param(dma_mode2_writes, bool, 0644);
-MODULE_PARM_DESC(dma_mode2_writes, "alcor-fix: dma_mode=2: usar tramos tambien en escrituras (def. 0: las escrituras siguen en una pagina por IRQ)");
+/*
+ * dma_bounce: bufer intermedio contiguo (como sdhci_allocate_bounce_buffer) para que el DMA no dependa de la IOMMU.
+ * El chip solo ve ESE bufer (reservado una vez, por debajo de 4 GiB): las lecturas se copian a las paginas del bloque
+ * al terminar y las escrituras se copian al bufer antes del comando. 0 = no (def.; todo como en la 0.6),
+ * 1 = siempre, tambien con IOMMU en traduccion (para probar con la red de seguridad de la IOMMU), 2 = solo si no hay
+ * IOMMU en traduccion. Sin IOMMU el DMA va SIEMPRE por el bufer (o por PIO si no se pudo reservar), nunca directo
+ * a paginas dispersas, salvo dma_sin_iommu=1 cuando no hay bufer. Solo con use_dma=1.
+ */
+static int dma_bounce = -1;
+module_param(dma_bounce, int, 0444);
+MODULE_PARM_DESC(dma_bounce, "alcor-fix: bufer intermedio para el DMA: -1=automatico (def.: 2 con use_dma=1, si no 0), 0=no, 1=siempre (tambien con IOMMU), 2=solo sin IOMMU de traduccion; exige use_dma=1");
+
+static int dma_mode2_writes = -1;
+module_param(dma_mode2_writes, int, 0644);
+MODULE_PARM_DESC(dma_mode2_writes, "alcor-fix: dma_mode=2: usar tramos tambien en escrituras (def. -1 = automatico: 1 con dma_mode=2; 0: las escrituras siguen en una pagina por IRQ)");
 
 /*
  * Tamano maximo de una peticion (bloques de 512 B). 240 es el valor del driver
@@ -161,9 +180,10 @@ MODULE_PARM_DESC(dma_mode2_writes, "alcor-fix: dma_mode=2: usar tramos tambien e
  * armado y alcor_finish_data() lo convierte en -EIO y en modo 0 (lectura primero: ver docs/escalera-dma-mode2.md).
  */
 #define ALCOR_BLK_COUNT_MAX_M2	8192
-static uint max_blk_count = ALCOR_BLK_COUNT_DEF;
+static uint max_blk_count;	/* 0 = automatico: 8192 con dma_mode=2 efectivo, si no 240 */
+static bool mbc_auto;
 module_param(max_blk_count, uint, 0444);
-MODULE_PARM_DESC(max_blk_count, "alcor-fix: bloques de 512 B maximos por peticion (def. 240 = 30 paginas; multiplo de 8; tope 2048, o 8192 = 4 MiB solo con dma_mode=2, EXPERIMENTAL). Valores > 240 son experimentales: probar con dma_prueba*.sh");
+MODULE_PARM_DESC(max_blk_count, "alcor-fix: bloques de 512 B maximos por peticion (def. 0 = automatico: 8192 = 4 MiB con dma_mode=2, si no 240 = 30 paginas; multiplo de 8; tope 2048, o 8192 solo con dma_mode=2)");
 
 /*
  * UHS-I (NOTAS.md 8). 0 = como siempre (sin UHS, la tarjeta se queda en High
@@ -171,9 +191,9 @@ MODULE_PARM_DESC(max_blk_count, "alcor-fix: bloques de 512 B maximos por peticio
  * 104 = ademas SDR104 (208 MHz, tuning de 16 fases); si el tuning falla cae a SDR50.
  * DDR50 no esta soportado (NOTAS 8.3: Windows tampoco lo completa).
  */
-static int uhs;
+static int uhs = -1;
 module_param(uhs, int, 0444);
-MODULE_PARM_DESC(uhs, "alcor-fix: UHS-I: 0=desactivado (def.), 50=SDR12/25/50 (experimental), 104=ademas SDR104 a 208 MHz (experimental; si el tuning falla, SDR50)");
+MODULE_PARM_DESC(uhs, "alcor-fix: UHS-I: -1=automatico (def.: 104 en la familia 6625, 0 en otro chip), 0=desactivado, 50=SDR12/25/50, 104=ademas SDR104 a 208 MHz (si el tuning falla, SDR50)");
 
 /*
  * Diagnostico del cambio a 1,8 V (NOTAS 8.1; log 160734: "en alto" fallaba en los
@@ -287,6 +307,7 @@ static struct {
 	u64 data_reqs, data_ns, data_blocks;	/* peticiones con datos: pared (cmd -> fin datos) */
 	u64 dma_reqs, dma_pages, dma_same_addr, dma_fallbacks, dma_armed_done;
 	u64 dma_ptr_mismatch, dma_cnt_mismatch, dma_eio;
+	u64 bnc_reqs, bnc_bytes, bnc_ns, bnc_pio;	/* bounce: peticiones, bytes copiados, tiempo de copia (ns), peticiones no elegibles (PIO) */
 } st;
 #define ALCOR_STAT(n) module_param_named(stat_##n, st.n, ullong, 0444)
 ALCOR_STAT(dma_runs); ALCOR_STAT(dma_segs); ALCOR_STAT(dma_seg_reqs);
@@ -306,6 +327,7 @@ ALCOR_STAT(rd_blocks); ALCOR_STAT(rd_ns); ALCOR_STAT(wr_blocks); ALCOR_STAT(wr_n
 ALCOR_STAT(data_reqs); ALCOR_STAT(data_ns); ALCOR_STAT(data_blocks);
 ALCOR_STAT(dma_reqs); ALCOR_STAT(dma_pages); ALCOR_STAT(dma_same_addr); ALCOR_STAT(dma_fallbacks); ALCOR_STAT(dma_armed_done);
 ALCOR_STAT(dma_ptr_mismatch); ALCOR_STAT(dma_cnt_mismatch); ALCOR_STAT(dma_eio);
+ALCOR_STAT(bnc_reqs); ALCOR_STAT(bnc_bytes); ALCOR_STAT(bnc_ns); ALCOR_STAT(bnc_pio);
 
 enum alcor_cookie {
 	COOKIE_UNMAPPED,
@@ -340,6 +362,16 @@ struct alcor_sdmmc_host {
 	u16 dma_seg_off;		/* paginas ya armadas del segmento DMA actual */
 	unsigned int dma_m2:1;		/* dma_mode=2 efectivo (IOMMU en traduccion y familia 6625) */
 	unsigned int dma_m2_off:1;	/* anomalia en un tramo: modo 0 el resto de la sesion */
+	/* dma_bounce: bufer intermedio contiguo (NULL = no hay) */
+	void *bounce_buf;
+	dma_addr_t bounce_addr;
+	unsigned int bounce_size;	/* bytes utiles (<= max_blk_count * 512) */
+	struct page *bounce_pg;
+	unsigned int bounce_order;
+	struct scatterlist bounce_sg;	/* un solo segmento DMA: el bufer */
+	unsigned int bounce_req:1;	/* esta peticion usa el bufer */
+	unsigned int bounce_rd:1;	/* ... y es una lectura que aun hay que copiar a las paginas del bloque */
+	struct work_struct bounce_work;	/* copia de salida de las lecturas, en contexto de proceso */
 
 	struct mutex cmd_mutex;
 
@@ -700,16 +732,29 @@ static unsigned int alcor_dma_watchdog_ms(struct alcor_sdmmc_host *host, struct 
  * elegible no gasta el armado.
  */
 /* pio_stats/dma_timing: segmentos DMA mapeados de esta peticion y su longitud en paginas */
-static void alcor_dma_seg_stats(struct mmc_data *data)
+/* lista de segmentos que el chip va a recorrer: la del bloque (mapeada) o el unico segmento del bufer intermedio */
+static struct scatterlist *alcor_dma_sgl(struct alcor_sdmmc_host *host, struct mmc_data *data, int *n)
 {
-	struct scatterlist *sg;
+	if (host->bounce_req) {
+		*n = 1;
+		return &host->bounce_sg;
+	}
+	*n = data->sg_count;
+	return data->sg;
+}
+
+static void alcor_dma_seg_stats(struct alcor_sdmmc_host *host, struct mmc_data *data)
+{
+	struct scatterlist *sg, *sgl;
 	unsigned int i, n;
+	int cnt;
 
 	if (!pio_stats && !dma_timing)
 		return;
+	sgl = alcor_dma_sgl(host, data, &cnt);
 	st.dma_seg_reqs++;
-	st.dma_segs += data->sg_count;
-	for_each_sg(data->sg, sg, data->sg_count, i) {
+	st.dma_segs += cnt;
+	for_each_sg(sgl, sg, cnt, i) {
 		n = sg_dma_len(sg) / AU6601_MAX_DMA_BLOCK_SIZE;
 		if (n <= 1)
 			st.dma_sgh0++;
@@ -726,12 +771,14 @@ static void alcor_dma_seg_stats(struct mmc_data *data)
 	}
 }
 
-static unsigned int alcor_dma_total_pages(struct mmc_data *data)
+static unsigned int alcor_dma_total_pages(struct alcor_sdmmc_host *host, struct mmc_data *data)
 {
-	struct scatterlist *sg;
+	struct scatterlist *sg, *sgl;
 	unsigned int i, pages = 0;
+	int cnt;
 
-	for_each_sg(data->sg, sg, data->sg_count, i)
+	sgl = alcor_dma_sgl(host, data, &cnt);
+	for_each_sg(sgl, sg, cnt, i)
 		pages += sg_dma_len(sg) / AU6601_MAX_DMA_BLOCK_SIZE;
 	return pages;
 }
@@ -740,13 +787,16 @@ static bool alcor_dma_gate(struct alcor_sdmmc_host *host, struct mmc_data *data)
 {
 	unsigned int pages;
 
-	if (data->sg_count < 1)
+	int cnt;
+
+	alcor_dma_sgl(host, data, &cnt);
+	if (cnt < 1)
 		return false;
-	pages = alcor_dma_total_pages(data);
+	pages = alcor_dma_total_pages(host, data);
 	if (data->blocks * data->blksz != pages * AU6601_MAX_DMA_BLOCK_SIZE)
 		return false;
 	if (!alcor_dma_solo_armado()) {
-		alcor_dma_seg_stats(data);
+		alcor_dma_seg_stats(host, data);
 		return true;
 	}
 	if (pages > clamp(dma_max_pages, 1, (int)mmc_from_priv(host)->max_segs))
@@ -755,7 +805,7 @@ static bool alcor_dma_gate(struct alcor_sdmmc_host *host, struct mmc_data *data)
 	if (cmpxchg((data->flags & MMC_DATA_WRITE) ? &dma_arm_write : &dma_arm, 1, 0) != 1)
 		return false;
 	host->dma_armed_req = 1;
-	alcor_dma_seg_stats(data);
+	alcor_dma_seg_stats(host, data);
 	return true;
 }
 
@@ -768,14 +818,15 @@ static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
 	if (data->flags & MMC_DATA_WRITE)
 		ctrl |= AU6601_DATA_WRITE;
 
-	if (data->host_cookie == COOKIE_MAPPED && !host->dma_fallback &&
+	if ((data->host_cookie == COOKIE_MAPPED || host->bounce_req) && !host->dma_fallback &&
 	    !alcor_dma_gate(host, data)) {
 		/* no elegible (o no armada): esta peticion va por PIO (no cuenta como fallo) */
 		host->dma_fallback = 1;
+		host->bounce_req = host->bounce_rd = 0;	/* PIO escribe/lee las paginas del bloque directamente */
 		alcor_prepare_sg_miter(host);
 	}
 
-	if (data->host_cookie == COOKIE_MAPPED && !host->dma_fallback) {
+	if ((data->host_cookie == COOKIE_MAPPED || host->bounce_req) && !host->dma_fallback) {
 		/*
 		 * For DMA transfers, this function is called just once,
 		 * at the start of the operation. The hardware can only
@@ -796,6 +847,7 @@ static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
 		}
 		/* la lectura de vuelta no coincide: esta peticion va por PIO */
 		host->dma_fallback = 1;
+		host->bounce_req = host->bounce_rd = 0;
 		host->dma_armed_req = 0;
 		st.dma_fallbacks++;
 		alcor_prepare_sg_miter(host);
@@ -890,8 +942,8 @@ static void alcor_prepare_data(struct alcor_sdmmc_host *host,
 	host->data = data;
 	host->data->bytes_xfered = 0;
 	host->blocks = data->blocks;
-	host->sg = data->sg;
-	host->sg_count = data->sg_count;
+	host->sg = host->bounce_req ? &host->bounce_sg : data->sg;
+	host->sg_count = host->bounce_req ? 1 : data->sg_count;
 	host->dma_fallback = 0;
 	host->dma_armed_req = 0;
 	host->dma_used = 0;
@@ -910,7 +962,7 @@ static void alcor_prepare_data(struct alcor_sdmmc_host *host,
 	dev_dbg(host->dev, "prepare DATA: sg %i, blocks: %i\n",
 			host->sg_count, host->blocks);
 
-	if (data->host_cookie != COOKIE_MAPPED)
+	if (data->host_cookie != COOKIE_MAPPED && !host->bounce_req)
 		alcor_prepare_sg_miter(host);
 
 	alcor_write8(priv, 0, AU6601_DATA_XFER_CTRL);
@@ -1018,6 +1070,126 @@ static void alcor_uhs_disable(struct alcor_sdmmc_host *host, const char *why)
 static void alcor_set_clock(struct alcor_sdmmc_host *host, unsigned int clock);
 
 static int alcor_get_cd(struct mmc_host *mmc);
+static void alcor_request_complete(struct alcor_sdmmc_host *host, bool cancel_timeout);
+
+/*
+ * dma_bounce: bufer intermedio. Patron de sdhci_allocate_bounce_buffer(): un bufer contiguo reservado UNA vez y mapeado con
+ * dma_map_single (BIDIRECTIONAL); las escrituras se copian al bufer antes del DMA y las lecturas desde el bufer despues,
+ * con dma_sync_single_* en cada traspaso de propiedad. A diferencia de sdhci (64 KiB, cada peticion de una vez), aqui el
+ * bufer es del tamano de una peticion (hasta 4 MiB) y el chip lo ve como UN segmento contiguo (tramos de dma_seg_max_pages
+ * paginas, o una pagina por IRQ con dma_mode=0). Se reserva con GFP_DMA32: por debajo de 4 GiB (el chip solo direcciona
+ * 32 bits); con IOMMU en traduccion tambien vale. Si no hay memoria contigua se prueba con 1 MiB y si no, sin bufer.
+ */
+static void alcor_bounce_free(void *data)
+{
+	struct alcor_sdmmc_host *host = data;
+
+	if (!host->bounce_buf)
+		return;
+	dma_unmap_single(alcor_dma_dev(host), host->bounce_addr, host->bounce_size, DMA_BIDIRECTIONAL);
+	__free_pages(host->bounce_pg, host->bounce_order);
+	host->bounce_buf = NULL;
+	host->bounce_pg = NULL;
+}
+
+static bool alcor_bounce_alloc(struct alcor_sdmmc_host *host, unsigned int want)
+{
+	unsigned int sizes[2] = { want, SZ_1M }, i;
+
+	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
+		unsigned int size = sizes[i], order = get_order(size);
+		struct page *pg;
+		dma_addr_t a;
+
+		if (i && size >= want)
+			break;
+		pg = alloc_pages(GFP_KERNEL | GFP_DMA32 | __GFP_NOWARN | __GFP_NORETRY, order);
+		if (!pg)
+			continue;
+		a = dma_map_single(alcor_dma_dev(host), page_address(pg), size, DMA_BIDIRECTIONAL);
+		if (dma_mapping_error(alcor_dma_dev(host), a) || (a & (AU6601_MAX_DMA_BLOCK_SIZE - 1)) ||
+		    (u64)a + size > BIT_ULL(32)) {
+			if (!dma_mapping_error(alcor_dma_dev(host), a))
+				dma_unmap_single(alcor_dma_dev(host), a, size, DMA_BIDIRECTIONAL);
+			__free_pages(pg, order);
+			continue;
+		}
+		host->bounce_pg = pg;
+		host->bounce_order = order;
+		host->bounce_buf = page_address(pg);
+		host->bounce_addr = a;
+		host->bounce_size = size;
+		if (devm_add_action_or_reset(host->dev, alcor_bounce_free, host))
+			return false;
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Al empezar una peticion con datos: decide si va por el bufer y, en escrituras, copia los datos. Se llama desde
+ * alcor_request() (contexto de proceso, nada en vuelo: el bufer es unico y la peticion anterior ya termino, incluida la
+ * copia de salida de las lecturas, que se hace antes de completarla). pre_req() no toca nada en este modo.
+ */
+static void alcor_bounce_start(struct alcor_sdmmc_host *host, struct mmc_request *mrq)
+{
+	struct mmc_data *data = mrq->data;
+	struct mmc_command *cmd = mrq->cmd;
+	unsigned int bytes;
+	u64 t0;
+
+	host->bounce_req = host->bounce_rd = 0;
+	if (!host->bounce_buf || !data)
+		return;
+	if (cmd->opcode != MMC_READ_MULTIPLE_BLOCK && cmd->opcode != MMC_WRITE_MULTIPLE_BLOCK)
+		return;
+	bytes = data->blocks * data->blksz;
+	/* el chip mueve paginas enteras de 4 KiB: lo demas (1 bloque, restos) va por PIO como siempre */
+	if ((data->blksz & 3) || bytes < AU6601_MAX_DMA_BLOCK_SIZE || (bytes & (AU6601_MAX_DMA_BLOCK_SIZE - 1)) ||
+	    bytes > host->bounce_size) {
+		st.bnc_pio++;
+		return;
+	}
+	if (data->flags & MMC_DATA_WRITE) {
+		t0 = ktime_get_ns();
+		dma_sync_single_for_cpu(alcor_dma_dev(host), host->bounce_addr, bytes, DMA_BIDIRECTIONAL);
+		if (sg_copy_to_buffer(data->sg, data->sg_len, host->bounce_buf, bytes) != bytes) {
+			st.bnc_pio++;
+			return;
+		}
+		dma_sync_single_for_device(alcor_dma_dev(host), host->bounce_addr, bytes, DMA_TO_DEVICE);
+		st.bnc_ns += ktime_get_ns() - t0;
+		st.bnc_bytes += bytes;
+	} else {
+		dma_sync_single_for_device(alcor_dma_dev(host), host->bounce_addr, bytes, DMA_FROM_DEVICE);
+		host->bounce_rd = 1;
+	}
+	sg_init_one(&host->bounce_sg, host->bounce_buf, bytes);
+	sg_dma_address(&host->bounce_sg) = host->bounce_addr;
+	sg_dma_len(&host->bounce_sg) = bytes;
+	host->bounce_req = 1;
+	st.bnc_reqs++;
+}
+
+/* copia de salida de una lectura (proceso): bufer -> paginas del bloque, y recien entonces se completa la peticion */
+static void alcor_bounce_work(struct work_struct *work)
+{
+	struct alcor_sdmmc_host *host = container_of(work, struct alcor_sdmmc_host, bounce_work);
+	struct mmc_request *mrq = host->mrq;
+	struct mmc_data *data = mrq ? mrq->data : NULL;
+
+	if (data) {
+		unsigned int bytes = data->blocks * data->blksz;
+		u64 t0 = ktime_get_ns();
+
+		dma_sync_single_for_cpu(alcor_dma_dev(host), host->bounce_addr, bytes, DMA_FROM_DEVICE);
+		if (sg_copy_from_buffer(data->sg, data->sg_len, host->bounce_buf, bytes) != bytes)
+			data->error = -EIO;
+		st.bnc_ns += ktime_get_ns() - t0;
+		st.bnc_bytes += bytes;
+	}
+	alcor_request_complete(host, 1);
+}
 
 static void alcor_request_complete(struct alcor_sdmmc_host *host,
 				   bool cancel_timeout)
@@ -1035,6 +1207,15 @@ static void alcor_request_complete(struct alcor_sdmmc_host *host,
 		cancel_delayed_work(&host->timeout_work);
 
 	mrq = host->mrq;
+
+	/* lectura por el bufer sin errores: copiar a las paginas del bloque (en proceso) antes de completar */
+	if (host->bounce_rd && mrq->data && !mrq->cmd->error && !mrq->data->error) {
+		host->bounce_rd = 0;
+		queue_work(system_dfl_wq, &host->bounce_work);
+		return;
+	}
+	host->bounce_rd = 0;
+	host->bounce_req = 0;
 
 	if (dma_timing && host->tm_req0) {
 		u64 now = ktime_get_ns();
@@ -2098,6 +2279,7 @@ static void alcor_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	/* estado de DMA de la peticion anterior: no debe verlo un comando sin datos (CMD13, etc.) */
 	host->dma_used = 0;
 	host->dma_run_max = 1;
+	alcor_bounce_start(host, mrq);
 	if (dma_timing) {
 		host->tm_req0 = ktime_get_ns();
 		/* intervalo entre peticiones de datos (se ignora si > 1 s: usuario parado) */
@@ -2139,6 +2321,10 @@ static void alcor_pre_req(struct mmc_host *mmc,
 		return;
 
 	data->host_cookie = COOKIE_UNMAPPED;
+
+	/* dma_bounce: no se mapea nada aqui (el bufer es unico y la peticion anterior aun lo puede estar usando) */
+	if (host->bounce_buf)
+		return;
 
 	/* alcor-fix, NOTAS.md 7.C.18 y 4: PIO salvo use_dma (o force_pio=0, como antes) */
 	if (use_dma == 0 && force_pio)
@@ -2676,9 +2862,16 @@ static void alcor_init_mmc(struct alcor_sdmmc_host *host)
 				 max_blk_count, tope, host->dma_m2 ? "" : "; mas de 2048 solo con dma_mode=2", v);
 			max_blk_count = v;
 		}
-		if (v > ALCOR_BLK_COUNT_DEF)
+		if (v > ALCOR_BLK_COUNT_DEF && mbc_auto)
+			dev_info(host->dev, "alcor-fix: max_blk_count=%u (automatico): peticiones de hasta %u KiB\n", v, v / 2);
+		else if (v > ALCOR_BLK_COUNT_DEF)
 			dev_warn(host->dev, "alcor-fix: max_blk_count=%u (> %d del driver original): peticiones de hasta %u KiB, EXPERIMENTAL\n",
 				 v, ALCOR_BLK_COUNT_DEF, v / 2);
+	}
+	if (host->bounce_buf && max_blk_count * 512 > host->bounce_size) {
+		dev_warn(host->dev, "alcor-fix: dma_bounce: el bufer es de %u KiB: max_blk_count %u -> %u\n",
+			 host->bounce_size / 1024, max_blk_count, host->bounce_size / 512);
+		max_blk_count = host->bounce_size / 512;
 	}
 	/* una pagina de 4 KiB por segmento: max_segs debe cubrir la peticion entera */
 	mmc->max_segs = max_t(uint, AU6601_MAX_DMA_SEGMENTS, max_blk_count / 8);
@@ -2735,20 +2928,58 @@ static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
 	struct alcor_pci_priv *priv = pdev->dev.platform_data;
 	struct mmc_host *mmc;
 	struct alcor_sdmmc_host *host;
+	bool bounce_want = false, sin_traduccion = false;
 	int ret;
+
+	/* valores automaticos (NOTAS 11.7): se resuelven una vez, por familia de chip; lo puesto a mano manda */
+	{
+		bool f6625 = priv->variant != ALCOR_VAR_NONE;
+
+		if (use_dma == -1)
+			use_dma = f6625 ? 1 : 0;
+		if (uhs == -1)
+			uhs = f6625 ? 104 : 0;
+		if (dma_mode == -1)
+			dma_mode = (f6625 && use_dma) ? 2 : 0;
+		if (dma_bounce == -1)
+			dma_bounce = use_dma == 1 ? 2 : 0;
+		if (dma_mode2_writes == -1)
+			dma_mode2_writes = dma_mode == 2;
+		if (dma_seg_max_pages == 0)
+			dma_seg_max_pages = dma_mode == 2 ? 1024 : 1;
+		if (max_blk_count == 0) {
+			max_blk_count = dma_mode == 2 ? ALCOR_BLK_COUNT_MAX_M2 : ALCOR_BLK_COUNT_DEF;
+			mbc_auto = true;
+		}
+		dev_info(&pdev->dev, "alcor-fix: parametros efectivos: use_dma=%d uhs=%d dma_mode=%d dma_bounce=%d max_blk_count=%u dma_seg_max_pages=%u dma_mode2_writes=%d\n",
+			 use_dma, uhs, dma_mode, dma_bounce, max_blk_count, dma_seg_max_pages, dma_mode2_writes);
+	}
 
 	/* use_dma: 0=PIO, 1=DMA lecturas y escrituras, 2=DMA solo lecturas */
 	if (use_dma < 0 || use_dma > 2) {
 		dev_warn(&pdev->dev, "alcor-fix: use_dma=%d no valido (0=PIO, 1=DMA lectura y escritura, 2=DMA solo lectura); uso use_dma=0\n", use_dma);
 		use_dma = 0;
 	}
+	if (dma_bounce < 0 || dma_bounce > 2) {
+		dev_warn(&pdev->dev, "alcor-fix: dma_bounce=%d no valido (0=no, 1=siempre, 2=solo sin IOMMU de traduccion); uso 0\n", dma_bounce);
+		dma_bounce = 0;
+	}
+	if (dma_bounce && use_dma != 1) {
+		dev_warn(&pdev->dev, "alcor-fix: dma_bounce=%d exige use_dma=1 (use_dma=%d); uso dma_bounce=0\n", dma_bounce, use_dma);
+		dma_bounce = 0;
+	}
 	if (use_dma) {
 		struct device *dd = &priv->pdev->dev;
 		struct iommu_domain *dom = iommu_get_domain_for_dev(dd);
 		bool traduce = dom && (dom->type & __IOMMU_DOMAIN_DMA_API);
 
+		bounce_want = dma_bounce == 1 || (dma_bounce == 2 && !traduce);
+		sin_traduccion = !traduce;
 		if (traduce) {
 			dev_info(&pdev->dev, "alcor-fix: IOMMU en traduccion (dominio tipo 0x%x); DMA permitido\n", dom->type);
+		} else if (bounce_want) {
+			dev_info(&pdev->dev, "alcor-fix: sin IOMMU de traduccion (%s): el DMA ira por el bufer intermedio (dma_bounce=%d) si se puede reservar\n",
+				 dom ? "dominio identity u otro" : "sin IOMMU", dma_bounce);
 		} else if (dma_sin_iommu) {
 			dev_warn(&pdev->dev, "alcor-fix: use_dma=%d SIN IOMMU de traduccion (%s) por dma_sin_iommu=1: un DMA con direccion equivocada escribiria en RAM\n",
 				 use_dma, dom ? "dominio identity u otro" : "sin IOMMU");
@@ -2776,6 +3007,23 @@ static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
 	host->dev = &pdev->dev;
 	host->cur_power_mode = MMC_POWER_UNDEFINED;
 	host->alcor_pci = priv;
+	INIT_WORK(&host->bounce_work, alcor_bounce_work);
+
+	if (bounce_want) {
+		/* tamano pedido: lo que max_blk_count dara (8192 solo si se pide dma_mode=2), con 1 MiB de segunda opcion */
+		unsigned int blk = clamp(round_down(max_blk_count, 8u), 8u, dma_mode == 2 ? (uint)ALCOR_BLK_COUNT_MAX_M2 : (uint)ALCOR_BLK_COUNT_MAX);
+
+		if (alcor_bounce_alloc(host, blk * 512)) {
+			dev_info(&pdev->dev, "alcor-fix: bufer intermedio de %u KiB (dma 0x%llx, por debajo de 4 GiB); las peticiones se copian de/hacia el\n",
+				 host->bounce_size / 1024, (u64)host->bounce_addr);
+		} else if (sin_traduccion && !dma_sin_iommu) {
+			dev_warn(&pdev->dev, "alcor-fix: no se pudo reservar el bufer intermedio y no hay IOMMU de traduccion: uso use_dma=0 (PIO)\n");
+			use_dma = 0;
+		} else {
+			dev_warn(&pdev->dev, "alcor-fix: no se pudo reservar el bufer intermedio: sigo con el camino normal%s\n",
+				 sin_traduccion ? " (dma_sin_iommu=1)" : " (IOMMU en traduccion)");
+		}
+	}
 
 	/* dma_mode=2 solo con DMA, familia 6625 e IOMMU en traduccion (dma_sin_iommu NO lo permite) */
 	if (dma_mode != 0 && dma_mode != 2) {
@@ -2789,16 +3037,20 @@ static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
 			dev_warn(&pdev->dev, "alcor-fix: dma_mode=2 necesita use_dma != 0; uso dma_mode=0\n");
 		else if (priv->variant == ALCOR_VAR_NONE)
 			dev_warn(&pdev->dev, "alcor-fix: dma_mode=2 solo en la familia 6625; uso dma_mode=0\n");
-		else if (!dom || !(dom->type & __IOMMU_DOMAIN_DMA_API))
-			dev_warn(&pdev->dev, "alcor-fix: dma_mode=2 necesita un dominio IOMMU de traduccion; uso dma_mode=0\n");
+		else if (!host->bounce_buf && (!dom || !(dom->type & __IOMMU_DOMAIN_DMA_API)))
+			dev_warn(&pdev->dev, "alcor-fix: dma_mode=2 necesita un dominio IOMMU de traduccion o dma_bounce; uso dma_mode=0\n");
 		else {
 			host->dma_m2 = 1;
-			dev_warn(&pdev->dev, "alcor-fix: dma_mode=2 (EXPERIMENTAL): tramos de hasta %u paginas%s; lecturas%s\n",
+			dev_info(&pdev->dev, "alcor-fix: dma_mode=2: tramos de hasta %u paginas%s; lecturas%s\n",
 				 clamp_t(uint, dma_seg_max_pages, 1, ALCOR_DMA_SEG_HARD_MAX),
 				 dma_seg_max_pages > ALCOR_DMA_SEG_HARD_MAX ? " (limitado al tope)" : "",
 				 dma_mode2_writes ? " y escrituras" : " solamente");
 		}
 	}
+
+	/* max_blk_count automatico: 4 MiB solo si dma_mode=2 quedo efectivo; si no, 240 (sin avisos de tope) */
+	if (mbc_auto && !host->dma_m2)
+		max_blk_count = ALCOR_BLK_COUNT_DEF;
 
 	dev_dbg(&pdev->dev, "alcor-fix: %s sdmmc probe, CHIP=0x%02x REV=0x%02x variante=%d\n",
 		ALCOR_FIX_VERSION, priv->chip, priv->rev, priv->variant);
@@ -2853,6 +3105,7 @@ static void alcor_pci_sdmmc_drv_remove(struct platform_device *pdev)
 	/* ahora si: apagar el hardware, esperar a que acabe cualquier IRQ y cancelar trabajos */
 	alcor_hw_uninit(host);
 	synchronize_irq(host->alcor_pci->irq);
+	cancel_work_sync(&host->bounce_work);
 	cancel_delayed_work_sync(&host->cd_work);
 	if (cancel_delayed_work_sync(&host->timeout_work))
 		alcor_request_complete(host, 0);

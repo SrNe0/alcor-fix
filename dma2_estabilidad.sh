@@ -24,7 +24,7 @@ DEV="$(findmnt -no SOURCE -T "$MNT")"; case "$DEV" in /dev/mmcblk*) ;; *) die "$
 mkdir -p "$DIR/logs"
 estado() {
     echo "alcor: use_dma=$(p use_dma) dma_mode=$(p dma_mode) dma_seg_max_pages=$(p dma_seg_max_pages) dma_mode2_writes=$(p dma_mode2_writes) uhs=$(p uhs) max_blk_count=$(p max_blk_count)"
-    [ "$(p use_dma)" = 1 ] && [ "$(p dma_mode)" = 2 ] && [ "$(p dma_mode2_writes)" = Y ] && [ "$(p dma_seg_max_pages)" -ge 256 ] 2>/dev/null \
+    [ "$(p use_dma)" = 1 ] && [ "$(p dma_mode)" = 2 ] && case "$(p dma_mode2_writes)" in Y|1) true;; *) false;; esac && [ "$(p dma_seg_max_pages)" -ge 256 ] 2>/dev/null \
         || { echo "AVISO: no es la configuracion de la prueba (use_dma=1 dma_mode=2 dma_seg_max_pages=256 dma_mode2_writes=1): los resultados no valen como prueba de dma_mode=2 N=256."; [ "${FORZAR:-0}" = 1 ] || die "ponla (probar.sh) o FORZAR=1."; }
 }
 remontar() {   # desmonta y vuelve a montar con udisksctl (vacia la cache de paginas sin sudo); si no, se leera con O_DIRECT

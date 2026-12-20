@@ -2,8 +2,10 @@
 # ALERTA_RE: lo que indica un fallo de enlace/TLP/IOMMU/driver. EXCLUIR_RE: lineas NORMALES de inicializacion que contienen
 # las mismas palabras ("AER: enabled with IRQ", "DPC: enabled", resumen de capacidades de DPC, "DMAR: Host address width"...)
 # y que no son alertas (en una prueba que dura minutos tras un arranque reciente, o al reanudar, salian como falsos positivos).
-ALERTA_RE="AER:|DPC|MalfTLP|Malformed|DMAR.*(fault|DMA Read|DMA Write)|DMAR: \\[|IO_PAGE_FAULT|AMD-Vi.*(Event|fault)|not ready|can't recover|D3cold|CHIP[ =]*(0x)?ff|INT_STATUS=0xffffffff|alcor-fix: dma_mode=2: anomalia|alcor-fix: DMA: (puntero|contador|no pude|el chip termino)"
+ALERTA_RE="AER:|DPC|MalfTLP|Malformed|DMAR.*(fault|DMA Read|DMA Write)|DMAR: \\[|IO_PAGE_FAULT|AMD-Vi.*(Event|fault)|not ready|can't recover|D3cold|CHIP[ =]*(0x)?ff|INT_STATUS=0xffffffff|alcor-fix: dma_mode=2: anomalia|alcor-fix: DMA: (puntero|contador|no pude|el chip termino)|BUG:|Oops|Bad page state|general protection|page dumped because|KASAN|Kernel panic"
 EXCLUIR_RE="PME# supported|_OSC:|OS native features|(AER|DPC): [Ee]nabled|DPC: error containment capabilities|AER: .*capab|DMAR: (Host address width|DRHD|RMRR|ATSR|Intel\\(R\\)|Using|Queued|Enabled|IOMMU feature|Unknown|No ATSR|Interrupt|dmar[0-9]|Setting|Prepare|Restrict|Tick|Passthrough|Lazy|Domain)|DMAR-IR:|AMD-Vi: (Found|Extended|Interrupt|Virtual|Using|Detected|IOMMU)"
+
+# (BUG/Oops/Bad page/general protection: sin IOMMU un DMA a una direccion equivocada se veria como corrupcion de memoria, no como un fallo del IOMMU.)
 
 # alertas_desde "<fecha para journalctl --since>": imprime el recuento y, si hay, las primeras lineas. Devuelve 0 si hay 0 alertas
 # o si el journal no es legible (sin sudo puede no serlo: entonces lo dice y lo mira el vigilante).

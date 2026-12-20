@@ -106,7 +106,7 @@ echo "tamanos: $SIZES  repeticiones: $REPS"
 echo
 
 # ---- contadores ----
-NAMES="irqs irq_ns irq_buf irq_dend irq_dmaend irq_cmd irq_wake thr_runs thr_ns rd_blocks rd_ns wr_blocks wr_ns data_reqs data_ns data_blocks dma_reqs dma_pages dma_same_addr dma_fallbacks dma_ptr_mismatch dma_cnt_mismatch dma_eio tm_reqs tm_req_ns tm_first_n tm_first_ns tm_cyc_n tm_cyc_ns tm_rearm_n tm_rearm_ns tm_dend_n tm_dend_ns tm_tail_n tm_tail_ns tm_stread_n tm_stread_ns tm_busy_n tm_busy_ns tm_c13_n tm_c13_ns tm_gap_n tm_gap_ns tm_h0 tm_h1 tm_h2 tm_h3 tm_h4 tm_h5 tm_h6 tm_h7 dma_runs dma_segs dma_seg_reqs dma_sgh0 dma_sgh1 dma_sgh2 dma_sgh3 dma_sgh4 dma_sgh5 tm_first_pg tm_cyc_pg tm_rearm_pg"
+NAMES="irqs irq_ns irq_buf irq_dend irq_dmaend irq_cmd irq_wake thr_runs thr_ns rd_blocks rd_ns wr_blocks wr_ns data_reqs data_ns data_blocks dma_reqs dma_pages dma_same_addr dma_fallbacks dma_ptr_mismatch dma_cnt_mismatch dma_eio tm_reqs tm_req_ns tm_first_n tm_first_ns tm_cyc_n tm_cyc_ns tm_rearm_n tm_rearm_ns tm_dend_n tm_dend_ns tm_tail_n tm_tail_ns tm_stread_n tm_stread_ns tm_busy_n tm_busy_ns tm_c13_n tm_c13_ns tm_gap_n tm_gap_ns tm_h0 tm_h1 tm_h2 tm_h3 tm_h4 tm_h5 tm_h6 tm_h7 dma_runs dma_segs dma_seg_reqs dma_sgh0 dma_sgh1 dma_sgh2 dma_sgh3 dma_sgh4 dma_sgh5 tm_first_pg tm_cyc_pg tm_rearm_pg bnc_reqs bnc_bytes bnc_ns bnc_pio"
 snap() { local n; for n in $NAMES; do echo -n "$(cat "$PAR/stat_$n" 2>/dev/null || echo 0) "; done; echo; }
 # informe de una fase: $1 etiqueta, $2 snapshot antes, $3 despues, $4 us de pared
 informe() {
@@ -176,6 +176,17 @@ informe_tm() {
 # Media de bytes por peticion de una fase (para ver que las peticiones crecen con max_blk_count).
 # Con DMA: paginas*4096/reqs (siempre disponible). Con pio_stats=1 tambien: data_blocks*512/data_reqs
 # (todas las peticiones con datos, DMA o PIO). $1 etiqueta, $2 snapshot antes, $3 despues.
+# dma_bounce: bytes copiados al/del bufer intermedio y lo que cuesta la copia. $1 etiqueta, $2/$3 snapshots, $4 us de pared.
+informe_bounce() {
+    awk -v lab="$1" -v names="$NAMES" -v a="$2" -v b="$3" -v wall="$4" 'BEGIN{
+        n=split(names,N," "); split(a,A," "); split(b,B," ");
+        for(i=1;i<=n;i++) d[N[i]]=B[i]-A[i];
+        if (d["bnc_reqs"]==0 && d["bnc_pio"]==0) exit;
+        mib=d["bnc_bytes"]/1048576;
+        printf "    [%s] bounce: %d peticiones por el bufer, %.1f MiB copiados en %.1f ms (%.2f ms por MiB%s), %d peticiones no elegibles -> PIO\n", lab, d["bnc_reqs"], mib, d["bnc_ns"]/1e6, (mib>0 ? d["bnc_ns"]/1e6/mib : 0), (wall>0 ? sprintf("; %.1f%% de la pared", 100*d["bnc_ns"]/1000/wall) : ""), d["bnc_pio"];
+    }'
+}
+
 informe_bytes_req() {
     awk -v lab="$1" -v names="$NAMES" -v a="$2" -v b="$3" 'BEGIN{
         n=split(names,N," "); split(a,A," "); split(b,B," ");
@@ -223,7 +234,7 @@ for size in $SIZES; do
     wus=$((t1 - t0)); [ "$wus" -gt 0 ] || { fallo "tiempo de escritura invalido ($wus us)"; break 2; }
     wmb=$(mbs "$size" "$wus")
     echo "    escritura: ${wmb} MB/s  ($((wus / 1000)) ms)"
-    informe escritura "$s0" "$s1" "$wus"; informe_dma escritura "$s0" "$s1"; informe_bytes_req escritura "$s0" "$s1"; informe_tm escritura "$s0" "$s1" "$wus"
+    informe escritura "$s0" "$s1" "$wus"; informe_dma escritura "$s0" "$s1"; informe_bytes_req escritura "$s0" "$s1"; informe_bounce escritura "$s0" "$s1" "$wus"; informe_tm escritura "$s0" "$s1" "$wus"
     sync -f "$MNT" 2>/dev/null || sync
 
     # lectura + hash (iflag=direct: lee de la tarjeta, no de la cache)
@@ -245,7 +256,7 @@ for size in $SIZES; do
     if [ "$hus" -gt 0 ] && [ "$rus" -gt "$hus" ]; then
         echo "    (el hash de este tamano cuesta ~$((hus / 1000)) ms en esta CPU: lectura descontandolo ~$(mbs "$size" $((rus - hus))) MB/s)"
     fi
-    informe lectura "$s0" "$s1" "$rus"; informe_dma lectura "$s0" "$s1"; informe_bytes_req lectura "$s0" "$s1"; informe_tm lectura "$s0" "$s1" "$rus"
+    informe lectura "$s0" "$s1" "$rus"; informe_dma lectura "$s0" "$s1"; informe_bytes_req lectura "$s0" "$s1"; informe_bounce lectura "$s0" "$s1" "$rus"; informe_tm lectura "$s0" "$s1" "$rus"
 
     if [ "$h0" = "$h1" ]; then
         echo "    sha256 OK  ${h0:0:16}…"
