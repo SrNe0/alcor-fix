@@ -2141,7 +2141,9 @@ static void alcor_pre_req(struct mmc_host *mmc,
 		return;
 
 	for_each_sg(data->sg, sg, data->sg_len, i) {
-		if (sg->length != AU6601_MAX_DMA_BLOCK_SIZE)
+		/* modo 0: una pagina por segmento; dma_mode=2: tiradas de paginas enteras (el bloque puede unir paginas contiguas) */
+		if (host->dma_m2 ? (!sg->length || sg->length & (AU6601_MAX_DMA_BLOCK_SIZE - 1))
+				 : sg->length != AU6601_MAX_DMA_BLOCK_SIZE)
 			return;
 		if (sg->offset != 0)
 			return;
@@ -2151,12 +2153,14 @@ static void alcor_pre_req(struct mmc_host *mmc,
 
 	/*
 	 * dma_mode=2: el hijo de plataforma comparte el dma_parms del PCI (mfd_add_device) y el nucleo MMC
-	 * fija en mmc_init_queue() el segmento maximo del dispositivo del host a mmc->max_seg_size (4 KiB)
-	 * cada vez que crea la cola de una tarjeta: pisa el valor del probe. Se vuelve a fijar justo antes
-	 * de mapear; sin esto el IOMMU nunca fusiona (__finalise_sg usa dma_get_max_seg_size()).
+	 * fija en mmc_init_queue() el segmento maximo de ese dispositivo a mmc->max_seg_size cada vez que
+	 * crea la cola de una tarjeta. Por eso en modo 2 mmc->max_seg_size = max_blk_count * 512 (ver
+	 * alcor_init_mmc) y el IOMMU puede fusionar (__finalise_sg usa dma_get_max_seg_size()). Si algo lo
+	 * pisara, no habria error (los segmentos se parten en paginas): solo se avisa una vez.
 	 */
-	if (host->dma_m2)
-		dma_set_max_seg_size(alcor_dma_dev(host), max_blk_count * 512);
+	if (host->dma_m2 && dma_get_max_seg_size(alcor_dma_dev(host)) < max_blk_count * 512)
+		dev_warn_once(host->dev, "alcor-fix: dma_mode=2: el segmento DMA maximo del PCI es %u B (< %u): el IOMMU no fusionara\n",
+			      dma_get_max_seg_size(alcor_dma_dev(host)), max_blk_count * 512);
 	sg_len = dma_map_sg(alcor_dma_dev(host), data->sg, data->sg_len,
 			    mmc_get_dma_dir(data));
 	if (READ_ONCE(dma_map_dbg) > 0) {
@@ -2165,11 +2169,11 @@ static void alcor_pre_req(struct mmc_host *mmc,
 
 		dma_map_dbg--;
 		dev_info(host->dev,
-			 "alcor-fix: dma_map_sg: CMD%u nents=%u devuelto=%d max_seg=%u boundary=0x%lx dma_mode=%d (mmc->max_seg_size=%u)\n",
+			 "alcor-fix: dma_map_sg: CMD%u nents=%u devuelto=%d max_seg=%u boundary=0x%lx modo efectivo: %s (mmc->max_seg_size=%u)\n",
 			 cmd->opcode, data->sg_len, sg_len,
 			 dma_get_max_seg_size(alcor_dma_dev(host)),
 			 dma_get_seg_boundary(alcor_dma_dev(host)),
-			 host->dma_m2, mmc->max_seg_size);
+			 host->dma_m2 ? "tramos (dma_mode=2)" : "una pagina (dma_mode=0)", mmc->max_seg_size);
 		for_each_sg(data->sg, dsg, min_t(int, sg_len, 4), di)
 			dev_info(host->dev, "alcor-fix: dma_map_sg:   [%d] dma=0x%llx len=%u\n",
 				 di, (u64)sg_dma_address(dsg), sg_dma_len(dsg));
@@ -2648,7 +2652,11 @@ static void alcor_init_mmc(struct alcor_sdmmc_host *host)
 	}
 	/* una pagina de 4 KiB por segmento: max_segs debe cubrir la peticion entera */
 	mmc->max_segs = max_t(uint, AU6601_MAX_DMA_SEGMENTS, max_blk_count / 8);
-	mmc->max_seg_size = AU6601_MAX_DMA_BLOCK_SIZE;
+	/*
+	 * dma_mode=2: el bloque puede unir paginas fisicamente contiguas hasta una peticion entera, y el nucleo
+	 * MMC copia este valor al segmento maximo de DMA del PCI (ver alcor_pre_req). Modo 0: una pagina.
+	 */
+	mmc->max_seg_size = host->dma_m2 ? max_blk_count * 512 : AU6601_MAX_DMA_BLOCK_SIZE;
 	mmc->max_blk_count = max_blk_count;
 	mmc->max_req_size = mmc->max_blk_count * mmc->max_blk_size;
 	dma_set_max_seg_size(host->dev, mmc->max_seg_size);
@@ -2661,8 +2669,7 @@ static void alcor_init_mmc(struct alcor_sdmmc_host *host)
 			 * mapeo (el PCI, que si tiene dma_parms; el hijo de plataforma no importa) y no
 			 * cruce dma_get_seg_boundary(). Se deja crecer el segmento hasta una peticion
 			 * entera y se fija el limite de 4 GiB (el chip solo direcciona 32 bits; el
-			 * valor ya es el de por defecto, pero no se depende de eso). El bloque
-			 * (mmc->max_seg_size) sigue en 4 KiB: la lista que recibimos no cambia.
+			 * valor ya es el de por defecto, pero no se depende de eso).
 			 */
 			unsigned int lim = max_blk_count * 512;
 
@@ -2673,6 +2680,7 @@ static void alcor_init_mmc(struct alcor_sdmmc_host *host)
 			    dma_get_seg_boundary(alcor_dma_dev(host)) != 0xffffffff) {
 				dev_warn(host->dev, "alcor-fix: dma_mode=2: no se pudo fijar el segmento maximo de DMA a %u B; uso dma_mode=0\n", lim);
 				host->dma_m2 = 0;
+				mmc->max_seg_size = AU6601_MAX_DMA_BLOCK_SIZE;
 				dma_set_max_seg_size(alcor_dma_dev(host), mmc->max_seg_size);
 			} else {
 				dev_info(host->dev, "alcor-fix: dma_mode=2: segmento DMA maximo %u B, limite de segmento 0x%lx\n",
