@@ -30,7 +30,23 @@ Criterio: `crear` termina con `referencia OK` (se relee en modo 0 con el mismo s
 correctas`, `fallbacks a PIO 0`, `EIO 0`. El hash queda en `logs/dma2-ref.sha256` (local, ignorado por git).
 Desmontar antes del siguiente escalón: `umount /run/media/$USER/SDCARD` (o `udisksctl unmount -b /dev/mmcblk0p1`).
 
-## 2. Escalones 1-5: `dma_seg_max_pages` = 2, 4, 16, 64 y 256
+## 1b. Escalón 1: dma_mode=2 con `dma_seg_max_pages=1` (comprueba la fusión sin cambiar lo que ve el chip)
+
+En modo 0 el driver limita el segmento de DMA del PCI a 4 KiB a propósito, así que el escalón 0 **no puede** mostrar
+fusión (`no fusiona ... a proposito`): no es un fallo. Con `dma_mode=2` el límite sube a 1 MiB y, con
+`dma_seg_max_pages=1`, el driver parte cada segmento en tramos de **una** página y escribe 0x05 = 1 y 0x00 = dirección
+de cada página, exactamente lo que hace hoy; solo cambia que las direcciones salen de segmentos fusionados.
+
+```
+sudo PARAMS_ALCOR="use_dma=1 max_blk_count=2048 uhs=104 pio_stats=1 dma_timing=1 dma_mode=2 dma_seg_max_pages=1" ./probar.sh
+./dma2_lectura.sh leer
+```
+Criterio: sha256 OK; línea `segmentos DMA mapeados: 1.0 por peticion (el IOMMU fusiona)` con casi todos los segmentos en
+`>=256`; `tramos: 256 por peticion, 1.0 paginas por tramo`; 0 fallbacks, 0 EIO; en el dmesg
+`dma_mode=2: segmento DMA maximo 1048576 B, limite de segmento 0xffffffff`. **Si dice `NO FUSIONA`, para aquí**: el
+modo 2 no sirve en este equipo tal cual y hay que mirar por qué antes de subir N.
+
+## 2. Escalones 2-6: `dma_seg_max_pages` = 2, 4, 16, 64 y 256
 
 256 es el máximo útil con `max_blk_count=2048` (1 MiB = 256 páginas por petición); el tope duro del driver (4096,
 lo que usa Windows) solo importaría con peticiones mayores. Para cada N:

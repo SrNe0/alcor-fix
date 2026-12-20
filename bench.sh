@@ -128,14 +128,14 @@ informe() {
 # contadores DMA (siempre activos, no dependen de pio_stats): $1 etiqueta, $2 snapshot antes, $3 despues
 # Con use_dma != 0 se imprime siempre (tambien "0 reqs": esa fase fue por PIO).
 informe_dma() {
-    awk -v lab="$1" -v names="$NAMES" -v a="$2" -v b="$3" -v ud="$(p use_dma)" 'BEGIN{
+    awk -v lab="$1" -v names="$NAMES" -v a="$2" -v b="$3" -v ud="$(p use_dma)" -v dm="$(p dma_mode)" 'BEGIN{
         n=split(names,N," "); split(a,A," "); split(b,B," ");
         for(i=1;i<=n;i++) d[N[i]]=B[i]-A[i];
         if ((ud!="0" && ud!="?") || d["dma_reqs"]>0 || d["dma_pages"]>0 || d["dma_fallbacks"]>0 || d["dma_ptr_mismatch"]>0 || d["dma_cnt_mismatch"]>0 || d["dma_eio"]>0)
             printf "    [%s] DMA: %d reqs, %d paginas, fallbacks a PIO %d, puntero!=esperado %d, contador!=escrito %d, EIO %d%s\n", lab, d["dma_reqs"], d["dma_pages"], d["dma_fallbacks"], d["dma_ptr_mismatch"], d["dma_cnt_mismatch"], d["dma_eio"], (d["dma_ptr_mismatch"]+d["dma_cnt_mismatch"]+d["dma_eio"]>0 ? "   <-- REVISAR" : "");
         if (d["dma_runs"]>0 && d["dma_reqs"]>0) {
             printf "    [%s] tramos: %d (%.1f por peticion, %.1f paginas por tramo; IRQ DMA_END %d = %.1f por peticion)\n", lab, d["dma_runs"], d["dma_runs"]/d["dma_reqs"], d["dma_pages"]/d["dma_runs"], d["irq_dmaend"], d["irq_dmaend"]/d["dma_reqs"];
-            if (d["dma_seg_reqs"]>0) printf "    [%s] segmentos DMA mapeados: %.1f por peticion (el IOMMU %s); longitud en paginas: 1: %d | 2-3: %d | 4-15: %d | 16-63: %d | 64-255: %d | >=256: %d\n", lab, d["dma_segs"]/d["dma_seg_reqs"], (d["dma_segs"]/d["dma_seg_reqs"] < d["dma_pages"]/d["dma_reqs"] ? "fusiona" : "NO fusiona"), d["dma_sgh0"], d["dma_sgh1"], d["dma_sgh2"], d["dma_sgh3"], d["dma_sgh4"], d["dma_sgh5"];
+            if (d["dma_seg_reqs"]>0) printf "    [%s] segmentos DMA mapeados: %.1f por peticion (el IOMMU %s); longitud en paginas: 1: %d | 2-3: %d | 4-15: %d | 16-63: %d | 64-255: %d | >=256: %d\n", lab, d["dma_segs"]/d["dma_seg_reqs"], (dm!="2" ? (d["dma_segs"]/d["dma_seg_reqs"] < d["dma_pages"]/d["dma_reqs"] ? "fusiona" : "no fusiona: con dma_mode=" dm " el driver limita el segmento a 4 KiB a proposito") : (d["dma_segs"]/d["dma_seg_reqs"] < d["dma_pages"]/d["dma_reqs"] ? "fusiona" : "NO FUSIONA: dma_mode=2 no sirve asi")), d["dma_sgh0"], d["dma_sgh1"], d["dma_sgh2"], d["dma_sgh3"], d["dma_sgh4"], d["dma_sgh5"];
         }
     }'
 }
