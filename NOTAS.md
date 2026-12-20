@@ -8,14 +8,12 @@ hipótesis como **[HIPÓTESIS]**.
 
 | Qué | Dónde |
 |---|---|
-| Proyecto Ghidra (12.2, analyzeHeadless) | `análisis local, no incluido` |
-| Script de exportación | `análisis local, no incluido` |
-| Código descompilado (338 funciones) | `análisis local, no incluido`, índice en `análisis local, no incluido` |
-| Cadenas con sus referencias | `análisis local, no incluido` |
-| Fuentes Linux v7.3.9 (kernel.org stable) | `linux-7.3.9/alcor.c`, `alcor_pci.c`, `alcor_pci.h` y `linux-7.3.9/core/` (núcleo MMC, solo para consultarlo) |
+| Análisis estático del binario (Ghidra 12.2, `objdump`) | análisis local, no incluido en este repositorio |
+| Código descompilado (338 funciones), cadenas y referencias | análisis local, no incluido (y no se reproduce) |
+| Fuentes Linux v7.3.9 (kernel.org stable) | `drivers/mmc/host/alcor.c`, `drivers/misc/cardreader/alcor_pci.c`, `include/linux/alcor_pci.h` y `drivers/mmc/core/` (no incluidos; descargables de kernel.org) |
 
-Las rutas internas del binario (`rutas internas de depuración del binario (no se reproducen)`)
-sirven para saber de qué módulo es cada función. Comprobé con `objdump` el cálculo de 0x1a5 (§2.3).
+Las cadenas de depuración del binario (rutas internas de sus módulos de código fuente, no reproducidas)
+sirven para saber de qué módulo es cada rutina. Las rutinas se describen por lo que hacen, no por su dirección. Comprobé con `objdump` el cálculo de 0x1a5 (§2.3).
 
 Convenciones:
 - «MMIO 0xNN» es un desplazamiento desde BAR0 (4 KiB). Nombre Linux = `alcor_pci.h` v7.3.9.
@@ -454,15 +452,15 @@ Ordenada por probabilidad de arreglar cada síntoma. En cada uno, el criterio de
 
 ## 8. UHS-I (SDR50, SDR104, DDR50): análisis de AmPeStorU.sys
 
-Alcance: solo lectura del binario (descompilación de Ghidra de `análisis local, no incluido` y, donde se indica,
+Alcance: solo lectura del binario (descompilación de Ghidra (análisis local, no incluido) y, donde se indica,
 desensamblado con `objdump`). Todo está descrito con mis palabras; no se copia código. Direcciones = VA de la imagen
 (base 0x140000000). Nivel de confianza en cada punto: **[SEGURO]** (leído directamente, y comprobado en el
 ensamblador cuando se dice), **[PROBABLE]** (la lectura es clara pero el significado de algún campo es
 deducido), **[HIPÓTESIS]** (inferencia sin comprobar), **[NO DETERMINADO]**.
 
-### 8.0 Mapa de funciones (módulo `sd.c` salvo indicación; la rutina de programación del reloj de SD, la rutina de selección del perfil de PLL 400/416 y la rutina de ajuste inicial de 0xF1 no tienen cadenas que revelen su módulo)
+### 8.0 Mapa de rutinas (módulo de SD salvo indicación; la programación del reloj, la selección del perfil de PLL y el ajuste inicial de 0xF1 no tienen cadenas que revelen su módulo)
 
-| VA | Qué hace | Conf. |
+| Rutina | Qué hace | Conf. |
 |---|---|---|
 | la rutina de enumeración completa de la tarjeta SD | Enumeración/reinicio completo de la tarjeta SD: apagado, encendido, CMD8, ACMD41, CMD11, CMD2/3/9/7, SCR, ancho de bus, modo de velocidad, tuning y reintentos con reloj reducido | seguro |
 | la rutina de CMD8 | CMD8 (arg 0x1AA; espera eco 0xAA) | seguro |

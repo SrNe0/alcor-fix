@@ -8,7 +8,7 @@ upstream actual, `scripts/checkpatch.pl`, `Signed-off-by` y probar en el hardwar
 ## A. Correcciones independientes del AU6625 (no dependen del resto)
 
 1. **`mmc: alcor: remove the host before masking interrupts`** — `alcor_pci_sdmmc_drv_remove()` hace
-   `alcor_hw_uninit(host); mmc_remove_host(mmc);` (`linux-7.3.9/alcor.c:1127-1128`): apaga el hardware antes de
+   `alcor_hw_uninit(host); mmc_remove_host(mmc);` (`drivers/mmc/host/alcor.c (Linux 7.3.9):1127-1128`): apaga el hardware antes de
    que el núcleo MMC deje de usar el host (una petición o la inicialización en curso queda esperando una IRQ que
    ya no llegará). Orden correcto: cancelar `cd_work` → `mmc_remove_host()` → `alcor_hw_uninit()` →
    `synchronize_irq()` → cancelar `cd_work`/`timeout_work`. Commit `b95fe2b`; análisis en `CAMBIOS.md` 10.1.

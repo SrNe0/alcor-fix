@@ -153,4 +153,4 @@ mensajes por petición son `dev_dbg` o solo del modo de diagnóstico armado), `p
 ## Contenido
 
 `src/` fuentes (`make`); `dkms/` paquete DKMS; `NOTAS.md` hardware; `CAMBIOS.md` historial de cambios;
-`UPSTREAM.md` cambios candidatos a parches para el kernel; `linux-7.3.9/` fuentes originales de referencia.
+`UPSTREAM.md` cambios candidatos a parches para el kernel; (las fuentes originales de Linux 7.3.9 de referencia no se incluyen: están en kernel.org).
