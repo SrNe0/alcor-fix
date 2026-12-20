@@ -186,3 +186,41 @@ la tarjeta y el camino de DMA.) Para ver qué hace el driver durante la medida, 
 entre peticiones es `gap_ns/gap_n`. Con Q8 se espera menos hueco (la siguiente petición ya está en cola) y con Q1
 más; si Q1 ≈ Q8, el hueco es del driver o del núcleo MMC y no del método. La comparación con Windows debe hacerse con
 CrystalDiskMark SEQ1M en el mismo equipo y tarjeta, que usa exactamente este patrón.
+
+## 7. Estabilidad de `dma_mode=2`, N = 256, lecturas y escrituras (`dma2_estabilidad.sh`)
+
+**Requisitos:** escaleras de lectura y de escritura completas (hecho: N = 2, 16 y 256 limpios); copia de seguridad de lo que importe de la
+tarjeta; vigilante en otra terminal (`sudo ./dma2_vigilante.sh`). Configuración exacta de la prueba:
+```
+sudo PARAMS_ALCOR="use_dma=1 max_blk_count=2048 uhs=104 pio_stats=1 dma_timing=1 dma_mode=2 dma_mode2_writes=1 dma_seg_max_pages=256" ./probar.sh
+```
+(el script se niega a empezar con otra configuración, salvo `FORZAR=1`). Solo crea `.dma2-estab/` en la tarjeta (y el manifiesto
+`logs/dma2-estab.manifest`, que no se sube); no toca nada más.
+
+**Paso 1 — copia y 1 GB (sin sudo, ~5-10 min):**
+```
+./dma2_estabilidad.sh escribir
+```
+A) copia `~/Documents/sd` (206 MB, 56 ficheros) a la tarjeta, guardando el sha256 de cada original; los nombres no válidos para FAT/exFAT
+fallan en `cp` y se anotan aparte (no son del driver). B) escribe 1 GiB aleatorio (`dd oflag=direct conv=fsync`, hash al vuelo, sin ocupar
+disco local). C) desmonta y vuelve a montar con `udisksctl` (vacía la caché sin sudo; si no puede, lee con O_DIRECT), compara el sha256 de **todo**
+y hace `diff -rq` del árbol. Criterios: `RESULTADO: escritura y verificacion CORRECTAS`, `fallos: 0`, ningún `AER/DPC/TLP/anomalia` en el
+journal, vigilante en silencio, sin `ABORTADO-REQUIERE-APAGADO.txt`. Con un fallo de datos, **no borres nada y pásame la salida**.
+Variables: `SRC=` otro origen, `GB_MIB=` otro tamaño de la parte B, `REMOUNT=0` para leer solo con O_DIRECT.
+
+**Paso 2 — reinserción de la tarjeta (manual):**
+1. `umount /run/media/$USER/SDCARD` (o `udisksctl unmount -b /dev/mmcblk0p1`); quitar la tarjeta; esperar 10 s; insertarla.
+2. Comprobar el modo: `journalctl -k -b | grep -E 'alcor-fix: UHS|new .*card|dma_mode=2'` (debe volver a SDR104 a 1,8 V sin `anomalia`) y
+   `grep . /sys/module/alcor/parameters/{dma_mode,dma_seg_max_pages,dma_mode2_writes}` (siguen igual: si el módulo cayó a modo 0 por una
+   anomalía, `dma_mode` sigue en 2 pero el journal lo dice).
+3. `./dma2_estabilidad.sh verificar`. Repetir el ciclo 3 veces.
+
+**Paso 3 — suspender y reanudar (manual):**
+1. **Para el vigilante antes** (`Ctrl-C` en su terminal): `setpci` cada segundo durante la suspensión puede dar falsos avisos; vuélvelo a arrancar al volver.
+2. Con la tarjeta montada y sin escribir: `systemctl suspend`; reanudar con una tecla (≥ 10 s dormido).
+3. `journalctl -k -b | tail -60`: sin AER/DPC/MalfTLP ni `alcor-fix: DMA` ni `anomalia`; el módulo debe haber vuelto a SDR104 (o dejar `alcor-fix: UHS` con la razón).
+4. `./dma2_estabilidad.sh verificar`. Después escribir otra vez algo pequeño: `SIZE=104857600 ./dma2_escritura.sh`. Repetir 3 veces; una de ellas, suspender **justo después** de `escribir`.
+
+**Paso 4 — limpiar:** `./dma2_estabilidad.sh limpiar` (verifica una última vez y solo entonces borra `.dma2-estab/`).
+Si todo es correcto, ya se puede considerar la 0.5 (`docs/propuesta-0.5.md`).
+
