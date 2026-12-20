@@ -1,3 +1,70 @@
+# alcor-fix: Linux fix for the Alcor Micro AU6625 SD card reader (PCI 1aea:6625)
+
+**English summary** (the full documentation is in Spanish below).
+
+## What this is
+
+Modified versions of the `alcor_pci` and `alcor` kernel modules that make the Alcor Micro **AU6625** card
+reader work well on Linux: reliable detection and initialization, **DMA** transfers, requests of up to 1 MiB,
+and **UHS-I (SDR50 / SDR104)** with 1.8 V signalling and tuning. Internal version `alcor-fix-0.4`, DKMS package
+`alcor-au6625` 0.4. Developed and tested on Linux 7.3.9 (EndeavourOS) with an AU6625 (CHIP 0x25, REV 0xb8) in an
+HP Pavilion Gaming Laptop 15-cx0xxx and one Samsung EVO Select U3 (239 GB SDXC) card.
+
+| Stage | Bus mode | Read | Write |
+|---|---|---|---|
+| In-tree driver (PIO) | High Speed, 50 MHz, 3.3 V | 1.35 MB/s | 3.76 MB/s |
+| alcor-fix 0.3 (`use_dma=1 max_blk_count=2048`) | High Speed, 50 MHz, 3.3 V | 21.2 MB/s | 17.0 MB/s |
+| + `uhs=50` | SDR50, 100 MHz, 1.8 V | 39 MB/s | 32 MB/s |
+| + `uhs=104` | **SDR104, 208 MHz, 1.8 V** | **60-61.5 MB/s** | **46 MB/s** |
+| Windows (official driver, same card and laptop) | SDR104 | 83 MB/s | 74 MB/s |
+
+100 MB with `bench.sh`, sha256 verified, no kernel errors; a 206 MB copy was verified with `diff`; card
+re-insertion and suspend/resume work (the card stays in SDR104 at 1.8 V).
+
+## Install (DKMS)
+
+```
+sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.4
+sudo dkms build alcor-au6625/0.4
+sudo dkms install alcor-au6625/0.4
+sudo install -m 644 ~/alcor-fix/dkms/modprobe-alcor-fix.conf /etc/modprobe.d/alcor-fix.conf
+# regenerate the initramfs (dracut on the test system; use your distribution's tool)
+```
+The `.conf` sets `options alcor use_dma=1 max_blk_count=2048 uhs=104`. To disable UHS (for example if a card
+misbehaves) set `uhs=0`, regenerate the initramfs and reload the modules; the default of the module itself
+(no options) is PIO, High Speed, 3.3 V.
+
+## Warning: experimental
+
+This is **out-of-tree, experimental** code, tested with a single reader model/revision and one card. Use it at
+your own risk and keep backups of the card contents.
+- **DMA needs a translating IOMMU** (`intel_iommu=on` on Intel). Without it the module falls back to PIO by itself.
+- UHS-I is opt-in (`uhs=50` / `uhs=104`); if tuning or I/O fails the module falls back to SDR50, then to High
+  Speed at 3.3 V.
+
+## Upstream
+
+The first upstream patch (fixing the order of `remove`, which made `rmmod` take 41 s with a card inserted) was
+sent to the linux-mmc list: https://lore.kernel.org/all/20261220031231.7594-1-diegosistemas29@gmail.com/
+Further candidate patches are listed in `UPSTREAM.md`.
+
+## Method
+
+The chip behaviour was obtained by **reverse engineering the behaviour** of the vendor's Windows driver (static
+analysis of the binary, plus register dumps read with RW-Everything) and from the Linux source. **No vendor code
+is included**: `NOTAS.md` describes registers and sequences in my own words (vendor configuration names are
+replaced by neutral descriptions) and the Linux changes were written from those descriptions. The analysis
+files themselves (decompiler output, binaries, INF) are not part of this repository.
+
+## License
+
+GPL-2.0 (see `LICENSE`). The modules derive from the kernel's Alcor drivers (SPDX `GPL-2.0+`, Copyright (C) 2018
+Oleksij Rempel); the original headers are kept.
+
+---
+
+## Español
+
 # alcor-fix: lector SD Alcor AU6625 (PCI 1aea:6625) en Linux
 
 Versión de los módulos `alcor_pci` y `alcor` con soporte del AU6625, hecha a partir de `NOTAS.md`
