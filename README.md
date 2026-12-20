@@ -1,6 +1,6 @@
 # alcor-fix: Linux fix for the Alcor Micro AU6625 SD card reader (PCI 1aea:6625)
 
-**What it is:** modified `alcor_pci` / `alcor` kernel modules (DKMS) that make the Alcor Micro **AU6625** SD card reader (PCI `1aea:6625`, found in many HP laptops) work well on Linux: reliable detection, **DMA** (with or without an IOMMU, through a bounce buffer) and **UHS-I SDR104**. The in-tree driver does not work on the test laptop.
+**What it is:** modified `alcor_pci` / `alcor` kernel modules (DKMS) that make the Alcor Micro **AU6625** SD card reader (PCI `1aea:6625`, reportedly used in several HP laptops) work well on Linux: reliable detection, **DMA** (with or without an IOMMU, through a bounce buffer) and **UHS-I SDR104**. The in-tree driver does not work on the test laptop.
 
 | Linux, alcor-fix 0.7 vs Windows (same laptop and card) | Read | Write |
 |---|---|---|
@@ -130,7 +130,7 @@ Oleksij Rempel); the original headers are kept.
 
 ## Español
 
-**Qué es:** módulos `alcor_pci` / `alcor` modificados (DKMS) para que el lector SD Alcor Micro **AU6625** (PCI `1aea:6625`, presente en muchos portátiles HP) funcione bien en Linux: detección fiable, **DMA** (con o sin IOMMU, mediante un búfer intermedio) y **UHS-I SDR104**. El driver del kernel no funciona en el portátil de pruebas.
+**Qué es:** módulos `alcor_pci` / `alcor` modificados (DKMS) para que el lector SD Alcor Micro **AU6625** (PCI `1aea:6625`, según se cree, usado en varios portátiles HP) funcione bien en Linux: detección fiable, **DMA** (con o sin IOMMU, mediante un búfer intermedio) y **UHS-I SDR104**. El driver del kernel no funciona en el portátil de pruebas.
 
 | Linux, alcor-fix 0.7 frente a Windows (mismo portátil y tarjeta) | Lectura | Escritura |
 |---|---|---|
