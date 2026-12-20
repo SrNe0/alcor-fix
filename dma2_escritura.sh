@@ -35,7 +35,7 @@ case "$SRC_DEV" in /dev/mmcblk*) ;; *) die "$MNT no es un mmcblk." ;; esac
 [ -r "$REF" ] && [ -f "$REFF" ] || die "falta la referencia de lectura ($REF y $REFF): ejecuta './dma2_lectura.sh crear' con dma_mode=0."
 [ "$(p use_dma)" = 1 ] || die "use_dma=$(p use_dma): las escrituras por DMA exigen use_dma=1."
 [ "$(p dma_mode)" = 2 ] || die "dma_mode=$(p dma_mode): esto prueba dma_mode=2."
-[ "$(p dma_mode2_writes)" = Y ] || die "dma_mode2_writes=$(p dma_mode2_writes): carga con dma_mode2_writes=1."
+case "$(p dma_mode2_writes)" in Y|1) ;; *) false;; esac || die "dma_mode2_writes=$(p dma_mode2_writes): carga con dma_mode2_writes=1."
 LIBRE=$(df --output=avail -B1 "$MNT" | tail -1)
 [ "$LIBRE" -gt $((SIZE + SIZE / 5 + 1048576)) ] || die "poco espacio libre ($LIBRE B)."
 NAMES="$(grep -o 'NAMES="[^"]*"' "$DIR/bench.sh" | head -1 | sed 's/NAMES="//;s/"//')"
