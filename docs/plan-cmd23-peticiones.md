@@ -56,10 +56,8 @@ CMD23 y la tarjeta sabe cuándo acaba la ráfaga). Ver §6 para la forma de comp
 
 ## 6. Orden de trabajo propuesto (cada paso es un commit y una prueba)
 1. **Sin código, con un solo comando por tarjeta:** ¿soporta la tarjeta CMD23? (`scr=$(cat /sys/block/mmcblk0/device/scr); echo $(( 0x${scr:7:1} & 2 ))`;
-   1 = sí; el SCR son 16 dígitos hexadecimales y el bit 33 está en el dígito 8º). Si no, el plan de CMD23 se cae.
-2. **Sin código nuevo en el módulo:** medir cuánto cuesta realmente el CMD12: `fio` de escritura con bloques de 1 MiB frente a 2, 4 y 8 MiB **con
-   `bs` mayor que la petición** no sirve (el núcleo parte); hace falta el cambio de `max_blk_count` (paso 3).
-3. `max_blk_count` hasta 8192 con `dma_mode=2` (solo ese cambio). Escalera: 4096 (2 MiB), después 8192 (4 MiB), escritura y lectura, con el mismo
+   1 = sí; el SCR son 16 dígitos hexadecimales y el bit 33 está en el dígito 8º). Si no, el plan de CMD23 se cae. **Resultado en este equipo** (tarjeta insertada en `mmcblk0`, lectura de sysfs sin sudo): `scr = 0205848300000000`, dígito 8º = 3 → bits CMD20 y CMD23 activos: **la tarjeta soporta CMD23**.
+2. `max_blk_count` hasta 8192 con `dma_mode=2` (solo ese cambio). Escalera: 4096 (2 MiB), después 8192 (4 MiB), escritura y lectura, con el mismo
    vigilante. Éxito: los 2,9 ms por petición se reparten entre menos peticiones: ≈ 140-70 ms por 100 MB (frente a ≈ 290) → ≈ 65-70 MB/s. [HIPÓTESIS]
-4. Solo si el paso 3 no basta: `use_cmd23` (envío de `sbc` en `alcor_request()`), primero una lectura (el comando extra no cambia datos), luego escritura.
-5. Documentar en `NOTAS.md` §10 con las mismas tablas y sin cambiar ningún valor por defecto.
+3. Solo si el paso 2 no basta: `use_cmd23` (envío de `sbc` en `alcor_request()`), primero una lectura (el comando extra no cambia datos), luego escritura.
+4. Documentar en `NOTAS.md` §10 con las mismas tablas y sin cambiar ningún valor por defecto.
