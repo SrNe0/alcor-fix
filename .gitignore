@@ -10,5 +10,10 @@ Module.symvers
 modules.order
 .module-common.o
 ..module-common.o.cmd
-# registros de las pruebas (se conservan en local; se pueden anadir a mano con git add -f)
+# registros de las pruebas (locales; contienen datos del equipo y de la tarjeta: no se publican)
 logs/
+# parches y arboles de trabajo locales
+parches/
+*.orig
+*.rej
+*.ko.zst
