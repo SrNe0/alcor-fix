@@ -187,14 +187,16 @@ MODULE_PARM_DESC(uhs_tries, "alcor-fix: UHS: fallos del cambio a 1,8 V tras los 
  *  bit 3 (8): LTR como Windows (NOTAS 8.11), solo si el dispositivo tiene LTR_EN: 0x54=0x9008,
  *             0x56=0x9005, config 0x104=0x90059008 (si la capacidad LTR esta en 0x100) y 0x53=0x01.
  *  bit 4 (16): 0x51 = 0x03 (control del LED de actividad; Windows lo deja asi).
- *  bit 5 (32): EXPERIMENTAL, diagnostico: tras el cambio a 1,8 V se registra 0x84 pero NO se
- *             aborta si las lineas leen bajo (devuelve exito al nucleo, que sigue con CMD19/tuning).
- * Los bits 2 en adelante (salvo el 5) son configuracion de arranque (se aplican en hw_init, el punto de
+ *  bit 5 (32): OBSOLETO (comportamiento por defecto desde NOTAS 8.13): tras el cambio a 1,8 V
+ *             no se usa 0x84 para decidir; el tuning valida. Se acepta por compatibilidad.
+ *  bit 6 (64): comprobacion ESTRICTA como antes (abortar el cambio si 0x84 no lee todo en alto);
+ *             en este chip siempre falla a 1,8 V (NOTAS 8.13), solo para comparar.
+ * Los bits 2 a 4 son configuracion de arranque (se aplican en hw_init, el punto de
  * Windows) y se restauran como uhs_f1: al descargar y cuando uhs_tries agota el 1,8 V.
  */
 static unsigned int uhs_win;
 module_param(uhs_win, uint, 0644);
-MODULE_PARM_DESC(uhs_win, "alcor-fix: UHS: imitar a Windows: bit0=reloj de identificacion justo tras 0x83=0x80, bit1=pads Sdr100 antes de CMD11, bit2=0x52|=0x10, bit3=LTR 0x54/0x56/0x53/cfg 0x104, bit4=0x51=3 (los tres en el arranque), bit5=ignorar la comprobacion en alto tras el cambio (def. 0)");
+MODULE_PARM_DESC(uhs_win, "alcor-fix: UHS: imitar a Windows: bit0=reloj de identificacion justo tras 0x83=0x80, bit1=pads Sdr100 antes de CMD11, bit2=0x52|=0x10, bit3=LTR 0x54/0x56/0x53/cfg 0x104, bit4=0x51=3 (los tres en el arranque), bit5=obsoleto (ya es el comportamiento por defecto), bit6=comprobacion estricta de 0x84 a 1,8 V (def. 0)");
 
 /*
  * EXPERIMENTAL (NOTAS 8.10). Mascara OR para MMIO 0xf1 (variante B). Windows
@@ -1553,7 +1555,7 @@ static void alcor_winregs_apply(struct alcor_sdmmc_host *host, bool on, const ch
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
 
-	if (!(uhs_win & ~3u) || priv->variant != ALCOR_VAR_B)
+	if (!(uhs_win & 0x1cu) || priv->variant != ALCOR_VAR_B)
 		return;
 	if (on == host->wregs_on)
 		return;
@@ -1767,6 +1769,8 @@ static void alcor_uhs_hidump(struct alcor_sdmmc_host *host, const char *tag)
 	}
 }
 
+#define ALCOR_WIN_STRICT	64	/* uhs_win bit 6: comprobacion estricta de lineas en alto */
+
 static bool alcor_lines_all(struct alcor_sdmmc_host *host, bool high)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
@@ -1800,18 +1804,21 @@ static int alcor_card_busy(struct mmc_host *mmc)
 			busy = alcor_lines_all(host, false);
 		else
 			busy = !alcor_lines_all(host, true);
-		if (vchk == ALCOR_VCHK_HIGH && busy && (uhs_win & 32)) {
+		if (vchk == ALCOR_VCHK_HIGH && !(uhs_win & ALCOR_WIN_STRICT)) {
 			/*
-			 * uhs_win bit 5 (EXPERIMENTAL): comprobar si la lectura de 0x84 a 1,8 V es
-			 * fiable. Se registra el valor y se sigue como si las lineas estuvieran en alto;
-			 * si la tarjeta de verdad no conmuto, el tuning/E-S fallara y actuara el fallback
-			 * normal (caps UHS fuera / 3,3 V). No cuenta como fallo de uhs_tries.
+			 * NOTAS 8.13: a 1,8 V la lectura de 0x84 NO refleja las lineas en este chip
+			 * (la EVO entra en SDR50 y SDR104 con 0x84 leyendo 0x01f0 todo el rato), asi
+			 * que no se usa para decidir: se registra y se sigue; la validacion es el
+			 * tuning (CMD19) y, si falla, el fallback a 3,3 V. uhs_win bit 6 devuelve
+			 * la comprobacion estricta de antes.
 			 */
-			dev_warn(host->dev,
-				 "alcor-fix: UHS: uhs_win bit5: lineas en BAJO (0x84=0x%02x%02x) tras el cambio; se IGNORA y se sigue con la inicializacion UHS\n",
-				 alcor_read8(priv, AU6601_OPT), alcor_read8(priv, AU6601_DATA_PIN_STATE));
+			if (busy)
+				dev_info(host->dev,
+					 "alcor-fix: UHS: 0x84=0x%02x%02x tras el cambio a 1,8 V (lineas no en alto): informativo, no se usa para decidir (NOTAS 8.13)\n",
+					 alcor_read8(priv, AU6601_OPT), alcor_read8(priv, AU6601_DATA_PIN_STATE));
 			busy = false;
 			host->uhs_bypass = true;
+			host->uhs_fails = 0;
 		} else if ((vchk == ALCOR_VCHK_LOW) != busy) {
 			host->uhs_fails++;
 		} else if (vchk == ALCOR_VCHK_HIGH) {
@@ -1828,7 +1835,7 @@ static int alcor_card_busy(struct mmc_host *mmc)
 		dev_info(host->dev, "alcor-fix: UHS: lineas CMD/DAT0-3 %s tras %s: %s\n",
 			 vchk == ALCOR_VCHK_LOW ? "en bajo" : "en alto",
 			 vchk == ALCOR_VCHK_LOW ? "CMD11" : "el cambio de tension",
-			 (vchk == ALCOR_VCHK_LOW) == busy ? (host->uhs_bypass && vchk == ALCOR_VCHK_HIGH ? "IGNORADO (uhs_win bit5)" : "correcto") : "FALLO");
+			 (vchk == ALCOR_VCHK_LOW) == busy ? (host->uhs_bypass && vchk == ALCOR_VCHK_HIGH ? "no se usa para decidir (NOTAS 8.13)" : "correcto") : "FALLO");
 		return busy;
 	}
 
