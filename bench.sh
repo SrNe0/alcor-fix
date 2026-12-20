@@ -233,6 +233,11 @@ for size in $SIZES; do
     rus=$((t1 - t0)); [ "$rus" -gt 0 ] || { fallo "tiempo de lectura invalido ($rus us)"; break 2; }
     rmb=$(mbs "$size" "$rus")
     echo "    lectura:   ${rmb} MB/s  ($((rus / 1000)) ms)"
+    # el tiempo de lectura incluye el hash (dd | sha256sum no solapa lectura y hash): se estima su coste con el archivo local
+    ahora_us; hh0=$T; sha256sum "$src" > /dev/null 2>&1; ahora_us; hus=$((T - hh0))
+    if [ "$hus" -gt 0 ] && [ "$rus" -gt "$hus" ]; then
+        echo "    (el hash de este tamano cuesta ~$((hus / 1000)) ms en esta CPU: lectura descontandolo ~$(mbs "$size" $((rus - hus))) MB/s)"
+    fi
     informe lectura "$s0" "$s1" "$rus"; informe_dma lectura "$s0" "$s1"; informe_bytes_req lectura "$s0" "$s1"; informe_tm lectura "$s0" "$s1" "$rus"
 
     if [ "$h0" = "$h1" ]; then

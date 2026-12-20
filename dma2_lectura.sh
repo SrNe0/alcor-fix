@@ -3,8 +3,8 @@
 # la tarjeta salvo en "crear".
 #   ./dma2_lectura.sh crear [punto_de_montaje]   con el modulo cargado en dma_mode=0: escribe un fichero aleatorio
 #        de 100 MiB en la tarjeta (dd oflag=direct conv=fsync), lo relee y guarda su sha256 en logs/dma2-ref.sha256.
-#   ./dma2_lectura.sh leer  [punto_de_montaje]   (REPS=2 lecturas) lee ese fichero con iflag=direct y compara el sha256
-#        con el de referencia; muestra tramos, segmentos DMA, IRQ y (con dma_timing=1) los tiempos por pagina.
+#   ./dma2_lectura.sh leer  [punto_de_montaje]   (REPS=2 veces) lee ese fichero con iflag=direct: una pasada SIN hash (dd a /dev/null: velocidad
+#        real; aqui salen los tiempos) y otra con sha256 contra el de referencia (la comparable con bench.sh); muestra tramos, segmentos DMA, IRQ y (con dma_timing=1) los tiempos por pagina.
 # Aborta si existe ABORTADO-REQUIERE-APAGADO.txt, si la tarjeta no esta montada o si los parametros no son los esperados.
 set -u
 export LC_ALL=C
@@ -54,14 +54,27 @@ BUS_MHZ="${BUS_MHZ:-208}"; BUS_BITS="${BUS_BITS:-4}"
 for f in informe informe_dma informe_tm; do eval "$(sed -n "/^$f() {/,/^}/p" "$DIR/bench.sh")"; done
 mbs() { awk -v b="$1" -v us="$2" 'BEGIN{ if(us<=0) us=1; printf "%.2f", b/us }'; }
 FALLO=0
+# Coste del hash en esta CPU (sha256sum de un fichero local de la misma longitud): en "dd | sha256sum" dd no empieza la
+# siguiente lectura de 4 MiB hasta que el hash ha consumido la anterior, asi que ese tiempo se suma al de la tarjeta.
+TMPH="$(mktemp)"; trap 'rm -f "$TMPH"' EXIT
+head -c "$SIZE" /dev/zero > "$TMPH"
+ahora_us; h0=$T; sha256sum "$TMPH" > /dev/null; ahora_us; HUS=$((T - h0))
+echo "coste del hash de $SIZE B en esta CPU: $((HUS / 1000)) ms (si la lectura se mide con hash, se resta de la velocidad real)"
 for r in $(seq 1 "$REPS"); do
     [ -e "$DIR/ABORTADO-REQUIERE-APAGADO.txt" ] && die "el vigilante creo ABORTADO-REQUIERE-APAGADO.txt: paro."
+    # pasada A: velocidad SIN hash (dd a /dev/null, O_DIRECT); aqui se miden las estadisticas
     s0="$(snap)"; ahora_us; t0=$T
-    H1="$(dd if="$FILE" bs=4M iflag=direct status=none 2>/dev/null | sha256sum | cut -d' ' -f1)"
+    dd if="$FILE" of=/dev/null bs=4M iflag=direct status=none 2>/dev/null || { echo "    *** dd fallo ***"; FALLO=1; break; }
     ahora_us; t1=$T; s1="$(snap)"
     us=$((t1 - t0))
-    echo "--- lectura $r: $(mbs "$SIZE" "$us") MB/s ($((us / 1000)) ms) ---"
+    echo "--- lectura $r, sin hash: $(mbs "$SIZE" "$us") MB/s ($((us / 1000)) ms) ---"
     informe lectura "$s0" "$s1" "$us"; informe_dma lectura "$s0" "$s1"; informe_tm lectura "$s0" "$s1" "$us"
+    # pasada B: verificacion por hash (esta es la lectura comparable con bench.sh)
+    ahora_us; t0=$T
+    H1="$(dd if="$FILE" bs=4M iflag=direct status=none 2>/dev/null | sha256sum | cut -d' ' -f1)"
+    ahora_us; t1=$T
+    us=$((t1 - t0))
+    echo "--- lectura $r, con hash (como bench.sh): $(mbs "$SIZE" "$us") MB/s ($((us / 1000)) ms) ---"
     if [ "$H1" = "$H0" ]; then echo "    sha256 OK"; else echo "    *** SHA256 DISTINTO ***  esperado $H0  leido $H1"; FALLO=1; break; fi
 done
 if J="$(journalctl -k --since "-2min" --no-pager -o short-monotonic 2>/dev/null)" && [ -n "$J" ]; then
