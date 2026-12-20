@@ -42,17 +42,17 @@ re-insertion and suspend/resume work (the card stays in SDR104 at 1.8 V).
 
 ## Install
 
-### From the AUR (recommended on Arch and derivatives)
+### Arch package from this repository (recommended on Arch and derivatives)
 
 ```
-yay -S alcor-au6625-dkms        # or paru -S alcor-au6625-dkms, or: git clone https://aur.archlinux.org/alcor-au6625-dkms.git && cd alcor-au6625-dkms && makepkg -si
+git clone https://github.com/SrNe0/alcor-fix.git && cd alcor-fix/aur && makepkg -si
 ```
-It needs `dkms` and the headers of your kernel (`linux-headers`, `linux-lts-headers`…). The package installs the DKMS tree in `/usr/src/alcor-au6625-0.7`; the pacman hooks build the modules for every installed kernel and the standard initramfs hooks (mkinitcpio, EndeavourOS's dracut) rebuild the initramfs by themselves. No `/etc/modprobe.d` file and no `intel_iommu=on` are needed. Check afterwards:
+This builds and installs the same package that will be published in the AUR (**AUR: coming soon**; until then use this). Remove it with `sudo pacman -R alcor-au6625-dkms`. It needs `dkms` and the headers of your kernel (`linux-headers`, `linux-lts-headers`…). The package installs the DKMS tree in `/usr/src/alcor-au6625-0.7`; the pacman hooks build the modules for every installed kernel and the standard initramfs hooks (mkinitcpio, EndeavourOS's dracut) rebuild the initramfs by themselves. No `/etc/modprobe.d` file and no `intel_iommu=on` are needed. Check afterwards:
 ```
 cat /sys/module/alcor/version                         # alcor-fix-0.7 (after a reboot, or: sudo rmmod alcor alcor_pci && sudo modprobe alcor with the card unmounted)
 lsinitcpio /boot/initramfs-linux.img | grep alcor     # mkinitcpio; with dracut: sudo lsinitrd /boot/initramfs-linux.img | grep alcor
 ```
-If the initramfs does not contain the new modules, rebuild it (`mkinitcpio -P`, or `dracut-rebuild` on EndeavourOS). Only tested on an AU6625 in an HP laptop; any other Alcor chip stays in PIO. Remove with `sudo pacman -Rns alcor-au6625-dkms` (the kernel's own modules come back).
+If the initramfs does not contain the new modules, rebuild it (`mkinitcpio -P`, or `dracut-rebuild` on EndeavourOS). Only tested on an AU6625 in an HP laptop; any other Alcor chip stays in PIO. Remove with `sudo pacman -Rns alcor-au6625-dkms` (the kernel's own modules come back). If you installed the modules by hand with `dkms add` first, remove them before (`sudo dkms remove alcor-au6625/0.7 --all` and delete the `/usr/src/alcor-au6625-0.7` symlink), otherwise pacman reports a file conflict.
 
 ### Manual (DKMS from this repository)
 
@@ -212,17 +212,17 @@ Para quitar `intel_iommu=on` de GRUB (EndeavourOS): ver los pasos de `docs/escal
 
 ## Instalar
 
-### Desde el AUR (recomendado en Arch y derivadas)
+### Paquete de Arch desde este repositorio (recomendado en Arch y derivadas)
 
 ```
-yay -S alcor-au6625-dkms        # o paru -S alcor-au6625-dkms, o: git clone https://aur.archlinux.org/alcor-au6625-dkms.git && cd alcor-au6625-dkms && makepkg -si
+git clone https://github.com/SrNe0/alcor-fix.git && cd alcor-fix/aur && makepkg -si
 ```
-Necesita `dkms` y las cabeceras del kernel que uses (`linux-headers`, `linux-lts-headers`…). El paquete instala el árbol DKMS en `/usr/src/alcor-au6625-0.7`; los hooks de pacman compilan los módulos para cada kernel instalado y los hooks estándar del initramfs (mkinitcpio, el dracut de EndeavourOS) lo regeneran solos. No hace falta archivo en `/etc/modprobe.d` ni `intel_iommu=on`. Comprobar después:
+Construye e instala el mismo paquete que se publicará en el AUR (**AUR: próximamente**; mientras tanto, usa este método). Se quita con `sudo pacman -R alcor-au6625-dkms`. Necesita `dkms` y las cabeceras del kernel que uses (`linux-headers`, `linux-lts-headers`…). El paquete instala el árbol DKMS en `/usr/src/alcor-au6625-0.7`; los hooks de pacman compilan los módulos para cada kernel instalado y los hooks estándar del initramfs (mkinitcpio, el dracut de EndeavourOS) lo regeneran solos. No hace falta archivo en `/etc/modprobe.d` ni `intel_iommu=on`. Comprobar después:
 ```
 cat /sys/module/alcor/version                         # alcor-fix-0.7 (tras reiniciar, o: sudo rmmod alcor alcor_pci && sudo modprobe alcor con la tarjeta desmontada)
 lsinitcpio /boot/initramfs-linux.img | grep alcor     # mkinitcpio; con dracut: sudo lsinitrd /boot/initramfs-linux.img | grep alcor
 ```
-Si el initramfs no lleva los módulos nuevos, regenéralo (`mkinitcpio -P`, o `dracut-rebuild` en EndeavourOS). Solo probado en un AU6625 de un portátil HP; cualquier otro chip Alcor se queda en PIO. Quitar: `sudo pacman -Rns alcor-au6625-dkms` (vuelven los módulos del kernel).
+Si el initramfs no lleva los módulos nuevos, regenéralo (`mkinitcpio -P`, o `dracut-rebuild` en EndeavourOS). Solo probado en un AU6625 de un portátil HP; cualquier otro chip Alcor se queda en PIO. Quitar: `sudo pacman -Rns alcor-au6625-dkms` (vuelven los módulos del kernel). Si antes instalaste los módulos a mano con `dkms add`, quítalos primero (`sudo dkms remove alcor-au6625/0.7 --all` y borra el enlace `/usr/src/alcor-au6625-0.7`); si no, pacman da un conflicto de ficheros.
 
 ### Manual (DKMS desde este repositorio; lo ejecutas tú, con sudo)
 
