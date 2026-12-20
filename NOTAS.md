@@ -1098,3 +1098,39 @@ Exige `use_dma=1` (con `use_dma=2` se ignora con aviso). Combina con `dma_mode=0
 ### 11.5 Coste y estadísticas
 Cada petición añade una copia de memoria: de las páginas del bloque al bufer (escritura) o al revés (lectura), no solapada con el DMA. [HIPÓTESIS] Con ≈ 4 GB/s de copia son ≈ 0,25 ms por MiB, ≈ 2-3 % de lo que tarda la tarjeta a 90 MB/s (≈ 11 ms por MiB), y en lectura la copia de salida bloquea la petición siguiente. Se mide: `stat_bnc_reqs`, `stat_bnc_bytes`, `stat_bnc_ns`, `stat_bnc_pio`; `bench.sh` y `dma2_*.sh` imprimen «bounce: N peticiones, X MiB copiados en Y ms (Z ms por MiB; W % de la pared), K no elegibles → PIO».
 
+### 11.6 Resultado en hardware (2026-12-20)
+Verificado con sha256 correcto, 0 `EIO`, 0 `contador!=escrito`, 0 `puntero!=esperado` y 0 alertas del vigilante ni de `dma2_comun.sh`:
+
+| Fase | IOMMU | Lectura | Escritura (REMOUNT) | `fio` bs=4M | Copia |
+|---|---|---|---|---|---|
+| 0.6 de referencia | traducción (`intel_iommu=on`), sin bufer | 88-93 MB/s | 72,5 | 74,8 (Q1) | — |
+| A: `dma_bounce=1` | traducción | 88,5 | 72,9 | 74,2 | 0,14 ms/MiB (1,2 % de la pared) |
+| C real: `dma_bounce=2` | **ninguna** (sin grupo IOMMU) | 88,4 | 72,7 | escritura 74,3; lectura Q8 92,0 | bufer de 4 MiB en `0x5f800000` (< 4 GiB) |
+
+Estabilidad sin IOMMU (copia de 57 ficheros + 1 GiB, `diff` limpio, 0 alertas) correcta. El coste de la copia (≈ 0,14 ms/MiB, **mejor** que la hipótesis de 0,25) no se nota en la velocidad con bs=4M.
+
+**`iommu=pt` solo, en Arch, deja el IOMMU apagado del todo.** Sin `intel_iommu=on`, el kernel de Arch no activa el IOMMU de Intel (no hay `DMAR` en traducción ni grupo para `02:00.0`), por mucho que se pase `iommu=pt`. Eso es lo que se probó como «fase C real»; no hace falta `intel_iommu=off`. Quien quite `intel_iommu=on` de la línea de arranque está, por tanto, en el caso «sin IOMMU» de §11.2 y `dma_bounce=2` activa el bufer solo.
+
+### 11.7 Valores por defecto del módulo en la 0.7 (riesgos y parche upstream)
+Hasta la 0.6 los valores por defecto eran los seguros (PIO, `dma_mode=0`, sin UHS) y lo rápido se activaba con `/etc/modprobe.d/alcor-fix.conf`. En la 0.7 el módulo **decide solo**: los parámetros `use_dma`, `uhs`, `dma_mode`, `dma_bounce`, `max_blk_count`, `dma_seg_max_pages` y `dma_mode2_writes` tienen un valor «automático» (`-1`, o `0` en los dos numéricos) que se resuelve al cargar, **por familia de chip**:
+
+| Parámetro | Chip de la familia 6625 (CHIP 0x25) | Otro chip (6601/6621) |
+|---|---|---|
+| `use_dma` | 1 | 0 (PIO, como siempre) |
+| `uhs` | 104 | 0 |
+| `dma_mode` | 2 (si `use_dma` ≠ 0) | 0 |
+| `dma_bounce` | 2 (si `use_dma=1`) | 0 |
+| `max_blk_count` | 8192 con `dma_mode=2` efectivo, si no 240 | 240 |
+| `dma_seg_max_pages` | 1024 con `dma_mode=2` | 1 |
+| `dma_mode2_writes` | 1 con `dma_mode=2` | 0 |
+
+Cualquier valor puesto a mano (`.conf`, línea de comandos del kernel, `modprobe alcor use_dma=0`) manda sobre el automático, y los parámetros de `/sys/module/alcor/parameters/` muestran el valor ya resuelto. **Las salvaguardas no cambian**: sin IOMMU de traducción y sin bufer → PIO; sin bufer pero con IOMMU → camino de la 0.6; anomalía en un tramo → modo 0 el resto de la sesión; fallo de tuning → SDR50; la tarjeta que no soporte 1,8 V o UHS se queda en High Speed.
+
+**Riesgos de cambiar los defaults** (por eso son por familia y están documentados):
+- Solo hay hardware verificado en **un** equipo (HP Pavilion Gaming 15-cx0xxx, AU6625, una tarjeta Samsung EVO Select U3). Otras revisiones de la 6625 (variante A frente a B), otros portátiles HP o tarjetas distintas **no están probados**; un fallo se traduciría en lectura/escritura con errores o en que la tarjeta no se detecte, no (hasta donde se ha visto) en corrupción silenciosa, porque cada tramo se contrasta con contador y puntero, pero sin IOMMU eso es una comprobación del driver, no una barrera (§11.2).
+- Quien tenía un `.conf` con valores antiguos conserva exactamente esos valores (los explícitos mandan).
+- Sin IOMMU, el modo por defecto tiene **menos protección** que con IOMMU (§11.2). Para desactivarlo: `options alcor use_dma=0` (PIO) o `dma_bounce=0`.
+- El bufer fija 4 MiB de RAM contigua por debajo de 4 GiB mientras el módulo está cargado; si no se encuentran (memoria fragmentada) se prueba con 1 MiB y, si tampoco, PIO.
+
+**Parche upstream.** Un parche para el kernel **no** debería cambiar estos defaults: el núcleo exige que un cambio de driver sea conservador y esté probado en más equipos. Lo que sí encajaría: (1) los arreglos de la 0.3-0.4 (reloj, detección, UHS) con `uhs` activado por *quirk*/ID de PCI para modelos verificados, no para toda la familia; (2) el bufer intermedio como mecanismo estándar (como `sdhci_allocate_bounce_buffer()`), con el DMA directo solo cuando `dma_get_required_mask`/la IOMMU lo permitan, sin parámetros de módulo (los parámetros `use_dma`, `dma_mode`… son de este árbol de pruebas, no de upstream); (3) `max_blk_count`/tramos derivados de la capacidad medida del chip (4 MiB verificado), no de un parámetro; (4) quitar `dma_sin_iommu` y todo el código de diagnóstico (`pio_stats`, `dma_timing`, `dma_map_dbg`, traza); y (5) repartir el cambio en una serie de parches pequeños, cada uno justificado con medidas. Los defaults por familia de la 0.7 son una **comodidad del paquete DKMS**, no una propuesta upstream.
+

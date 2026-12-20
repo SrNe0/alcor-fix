@@ -283,12 +283,13 @@ REMOUNT=1 ./dma2_escritura.sh            # escritura verificada tras desmontar y
 ```
 A1: lectura (dos pasadas, sha256). A2: escritura con REMOUNT. A3: `fio`, igual que en §8 (bs=4M, lectura Q1/Q8 y escritura Q1). Comparar con la 0.6 (lectura ≈ 88-93 MB/s, escritura ≈ 72-75 MB/s): la diferencia es el coste de la copia (esperado ≈ 2-3 %; si es mayor, mirar `ms por MiB`). Variante A0 más prudente, si se quiere: `dma_mode=0 max_blk_count=240 dma_bounce=1`.
 
-### B. Un arranque con `iommu=pt` (dominio *identity*: sin traducción) y `dma_bounce=2`
+### B. Un arranque con `iommu=pt` y `dma_bounce=2` (**en Arch esto deja el IOMMU apagado del todo, igual que la fase C**)
+**Resultado real (2026-12-20):** en este equipo (Arch/EndeavourOS, kernel 7.3.9) `iommu=pt` **sin** `intel_iommu=on` no deja un dominio *identity*: el IOMMU de Intel no se activa, no hay grupo IOMMU para `0000:02:00.0` y `iommu_group` no existe. Es, por tanto, el caso «sin IOMMU» de verdad (lo que aquí se llamó fase C), y **no hace falta `intel_iommu=off`**. `iommu=pt` solo sirve de modo identity si `intel_iommu=on` sigue puesto.
 No se toca `/etc/default/grub`: se edita **solo esta vez** la línea del menú.
 1. Reiniciar; en el menú de GRUB, con la entrada de Linux seleccionada, pulsar **`e`**.
 2. Bajar a la línea que empieza por `linux` (o `linuxefi`) y, al final de esa línea, **quitar `intel_iommu=on`** y añadir **`iommu=pt`** (si hay `iommu=` o `intel_iommu=` más, dejar solo `iommu=pt`).
 3. **Ctrl-X** (o F10) para arrancar. El siguiente reinicio vuelve a la configuración normal.
-4. Comprobar: `cat /sys/bus/pci/devices/0000:02:00.0/iommu_group/type` debe dar `identity`; `cat /proc/cmdline` sin `intel_iommu=on`.
+4. Comprobar: `cat /proc/cmdline` sin `intel_iommu=on`; `ls /sys/bus/pci/devices/0000:02:00.0/iommu_group` falla (sin grupo; con `intel_iommu=on` e `iommu=pt` daría tipo `identity`).
 5. Con DKMS 0.6 instalado el módulo se cargará solo en `use_dma=0`-forzado (PIO, esperado: sin IOMMU de traducción). Descargar y cargar el de `src/`:
 ```
 sudo PARAMS_ALCOR="use_dma=1 max_blk_count=8192 uhs=104 pio_stats=1 dma_timing=1 dma_mode=2 dma_seg_max_pages=1024 dma_mode2_writes=1 dma_bounce=2" ./probar.sh
@@ -296,6 +297,6 @@ sudo PARAMS_ALCOR="use_dma=1 max_blk_count=8192 uhs=104 pio_stats=1 dma_timing=1
 `probar.sh` aborta si el bufer no se reservó (sin él, en PIO, la prueba no valdría). Después igual que A: `./dma2_lectura.sh leer`, `REMOUNT=1 ./dma2_escritura.sh`, `fio`, y la estabilidad (`dma2_estabilidad.sh`). Una prueba negativa útil (opcional, solo de lectura): cargar con `dma_bounce=0` en este mismo arranque debe dejar `use_dma=0` y `stat_dma_reqs=0` (el DMA directo sigue prohibido sin IOMMU).
 
 ### C. (Opcional) `intel_iommu=off`
-Igual que B pero añadiendo `intel_iommu=off` en lugar de `iommu=pt` (`iommu_group/type` no existirá: `probar.sh` lo acepta con `dma_bounce`). Solo si B salió limpia. Con `intel_iommu=off` no hay dominio ni siquiera *identity*: es el caso más cercano a un portátil sin IOMMU.
+Igual que B pero añadiendo `intel_iommu=off`. En este equipo B ya es «sin IOMMU», así que C es redundante; se deja por si otro equipo/kernel sí activa un dominio *identity* con `iommu=pt` solo.
 
 Si algo falla: vigilante duro = apagado completo; blando = el driver ya ha vuelto a `dma_mode` 0 (§3). Para volver a la configuración habitual basta reiniciar sin editar el menú.
