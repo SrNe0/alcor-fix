@@ -172,8 +172,21 @@ printf '%s\n' '# creado por probar.sh; se borra al terminar' 'blacklist alcor' '
     # no deberia fallar con "File exists". Si falla, hay algo cargando alcor por otra
     # via: se aborta SIN hacer rmmod, porque descargar un alcor que esta inicializando
     # la tarjeta cuelga el rmmod (con el alcor de DKMS 0.1 hasta ~267 s).
-    insmod "$DIR/src/alcor.ko" "$DYN_ALCOR" $PARAMS_ALCOR 2>&1 \
-        || { echo "ABORTO: no pude cargar src/alcor.ko (srcversion cargado: $(cat /sys/module/alcor/srcversion 2>/dev/null || echo ninguno))"; exit 1; }
+    # A veces udev carga su alcor (DKMS/kernel) a pesar del bloqueo: su contexto de libkmod solo relee la
+    # configuracion si cambia un directorio que ya existia cuando arranco, y /run/modprobe.d puede no
+    # haber existido entonces (visto el 20-dic-2026, logs/20261220-083055.txt). Si "File exists" y lo cargado
+    # NO es el de src/, se descarga ese (con limite de tiempo: no se espera mas de 120 s) y se reintenta.
+    WANT="$(modinfo -F srcversion "$DIR/src/alcor.ko")"
+    cargado=0
+    for intento in 1 2 3; do
+        if insmod "$DIR/src/alcor.ko" "$DYN_ALCOR" $PARAMS_ALCOR 2>&1; then cargado=1; break; fi
+        HAVE="$(cat /sys/module/alcor/srcversion 2>/dev/null)"
+        if [ -z "$HAVE" ]; then echo "(insmod fallo y alcor no esta cargado: reintento $intento)"; sleep 1; continue; fi
+        if [ "$HAVE" = "$WANT" ]; then echo "ya estaba cargado el de src/ (srcversion $HAVE)"; cargado=1; break; fi
+        echo "alcor cargado por otra via (srcversion $HAVE, no es src/ $WANT): rmmod alcor y reintento $intento/3"
+        timeout 120 rmmod alcor 2>&1 || { echo "ABORTO: no pude descargar el alcor ajeno (rmmod fallo o tardo > 120 s)"; exit 1; }
+    done
+    [ "$cargado" = 1 ] || { echo "ABORTO: no pude cargar src/alcor.ko (srcversion cargado: $(cat /sys/module/alcor/srcversion 2>/dev/null || echo ninguno))"; exit 1; }
     echo "insmod src/alcor.ko: ok"
     # Verificacion: los dos modulos cargados deben ser los de src/ (mismo srcversion)
     echo "--- verificacion de los modulos cargados ---"
