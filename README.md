@@ -1,8 +1,8 @@
 # alcor-fix: lector SD Alcor AU6625 (PCI 1aea:6625) en Linux
 
 Versión de los módulos `alcor_pci` y `alcor` con soporte del AU6625, hecha a partir de `NOTAS.md`
-(comportamiento del hardware) y del código de Linux 7.3.9. Versión interna **`alcor-fix-0.3`**, paquete
-DKMS **`alcor-au6625` 0.3**. Detalle de cada cambio y su sección de NOTAS en `CAMBIOS.md`.
+(comportamiento del hardware) y del código de Linux 7.3.9. Versión interna **`alcor-fix-0.4`**, paquete
+DKMS **`alcor-au6625` 0.4**. Detalle de cada cambio y su sección de NOTAS en `CAMBIOS.md`.
 
 | Modo | Lectura | Escritura |
 |---|---|---|
@@ -20,6 +20,35 @@ Con una **Samsung EVO Select U3 de 239 GB** (SDXC, High Speed a 50 MHz), `use_dm
 La lectura ya está en el techo práctico de High Speed (~25 MB/s teóricos); la escritura mejoraba por tener
 menos peticiones (cada una cuesta un CMD12 y la espera de ocupado de la tarjeta). Además se copiaron 206 MB de
 archivos variados a la tarjeta con `max_blk_count=2048` y, tras `drop_caches`, `diff -r` los dio idénticos.
+
+### UHS-I (SDR50 / SDR104)
+
+Con `uhs=104` (en `modprobe-alcor-fix.conf`) la tarjeta se negocia a **1,8 V**: SDR104 a 208 MHz con tuning de 16 fases.
+Medido con la misma Samsung EVO Select U3 (100 MB con `bench.sh`, sha256 correcto, 0 errores; copia de 206 MB + `diff`
+idéntica; reinserción y suspend/resume correctos):
+
+| `uhs` | Modo | Lectura | Escritura |
+|---|---|---|---|
+| 0 (defecto del módulo) | High Speed, 50 MHz, 3,3 V | 21,2 MB/s | 17,0 MB/s |
+| 50 | SDR50, 100 MHz, 1,8 V | 39 MB/s | 32 MB/s |
+| **104** | **SDR104, 208 MHz, 1,8 V** | **60-61,5 MB/s** | **46 MB/s** |
+
+(Windows con la misma tarjeta: 83 / 74 MB/s.) Si el tuning de SDR104 no halla fase buena, el módulo reintenta en SDR50; si
+tampoco, o si hay un error de E/S, vuelve a High Speed a 3,3 V (o limita el reloj a 50 MHz) y lo anota en el journal
+(`alcor-fix: UHS …`). El modo final: `journalctl -k -b | grep -E 'new .*card|alcor-fix: UHS'` y
+`sudo cat /sys/kernel/debug/mmc0/ios`.
+
+**Si una tarjeta da problemas con UHS** (errores de E/S, no la detecta, cuelgues): desactívalo con `uhs=0` (vuelve a
+High Speed a 3,3 V, ~21/17 MB/s) sin perder el DMA:
+
+```
+sudo sed -i '/^options alcor/{s/ uhs=[0-9]*//;s/$/ uhs=0/}' /etc/modprobe.d/alcor-fix.conf   # o edita a mano: options alcor use_dma=1 max_blk_count=2048 uhs=0
+sudo dracut-rebuild                                                          # obligatorio
+sudo rmmod alcor alcor_pci && sudo modprobe alcor                            # con la tarjeta desmontada, o reinicia
+```
+Parámetros de diagnóstico (todos con valor por defecto que no hace nada): `uhs_diag=1` (traza y volcados del cambio de
+tensión), `uhs_tries` (fallos del cambio a 1,8 V antes de rendirse, def. 3), `uhs_check_ms`, `uhs_win` (bits 0, 1 y 6).
+Detalle y análisis en `NOTAS.md` §8 y `CAMBIOS.md`.
 
 ### `max_blk_count`
 Bloques de 512 B máximos por petición (parámetro del módulo `alcor`, solo al cargar). **Por defecto en el código:
@@ -51,10 +80,10 @@ Requiere `dkms` y `linux-headers` del kernel en uso. Los módulos de DKMS van a 
 prioridad sobre los del kernel (que no se tocan). Se recompilan solos con cada kernel nuevo.
 
 ```
-sudo dkms remove alcor-au6625/0.2 --all          # solo si tenias la 0.2 (o la 0.1) instalada
-sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.3
-sudo dkms build alcor-au6625/0.3
-sudo dkms install alcor-au6625/0.3
+sudo dkms remove alcor-au6625/0.3 --all          # solo si tenias la 0.3 (o anterior) instalada
+sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.4
+sudo dkms build alcor-au6625/0.4
+sudo dkms install alcor-au6625/0.4
 sudo install -m 644 ~/alcor-fix/dkms/modprobe-alcor-fix.conf /etc/modprobe.d/alcor-fix.conf
 sudo dracut-rebuild                              # OBLIGATORIO (ver abajo)
 sudo lsinitrd /boot/initramfs-linux.img | grep alcor
@@ -77,9 +106,9 @@ sudo lsinitrd /boot/initramfs-linux.img | grep alcor    # debe salir updates/dkm
 
 ```
 sudo lsinitrd /boot/initramfs-linux.img | grep alcor    # updates/dkms/alcor*.ko.zst y etc/modprobe.d/alcor-fix.conf (sin sudo no muestra nada)
-dkms status                                          # alcor-au6625/0.3 ... installed
+dkms status                                          # alcor-au6625/0.4 ... installed
 modinfo -n alcor alcor_pci                           # .../updates/dkms/...
-cat /sys/module/alcor/version                        # alcor-fix-0.3
+cat /sys/module/alcor/version                        # alcor-fix-0.4
 cat /sys/module/alcor/parameters/use_dma             # 1 (si sale 0, mira el journal: ¿sin IOMMU?)
 cat /sys/module/alcor/parameters/max_blk_count       # 2048
 journalctl -k -b | grep -E 'alcor|mmc0'              # 2-3 lineas: CHIP/REV, "IOMMU en traduccion", "new ... card"
@@ -103,7 +132,7 @@ Con `use_dma=2` se hace DMA solo en lecturas (escrituras por PIO).
 ## Desinstalar
 
 ```
-sudo dkms remove alcor-au6625/0.3 --all
+sudo dkms remove alcor-au6625/0.4 --all
 sudo rm -f /etc/modprobe.d/alcor-fix.conf
 sudo dracut-rebuild                                  # obligatorio: si no, el initramfs sigue llevando los módulos y el conf
 sudo rmmod alcor alcor_pci; sudo modprobe alcor      # vuelven los del kernel
