@@ -224,3 +224,45 @@ Variables: `SRC=` otro origen, `GB_MIB=` otro tamaño de la parte B, `REMOUNT=0`
 **Paso 4 — limpiar:** `./dma2_estabilidad.sh limpiar` (verifica una última vez y solo entonces borra `.dma2-estab/`).
 Si todo es correcto, ya se puede considerar la 0.5 (`docs/propuesta-0.5.md`).
 
+## 8. Peticiones de 2 y 4 MiB (rama `v0.6-exp`, solo con `dma_mode=2`)
+
+Objetivo: menos CMD12 por MB en escritura (NOTAS §10.12). **La 0.5 instalada no se toca**: `probar.sh` descarga el `alcor` de DKMS y carga `src/alcor.ko`
+(compilado de esta rama con `make` en `src/`; reinicia después, o `rmmod`/`modprobe`, para volver a la 0.5). Vigilante en otra terminal (`sudo ./dma2_vigilante.sh`),
+copia de la tarjeta hecha y, para lectura, el fichero de referencia de §2 (`./dma2_lectura.sh crear` con `dma_mode=0`) ya en la tarjeta.
+
+**Parte A — lectura primero (sha256), nunca escritura hasta que esta salga limpia.** Carga con (sustituye `MB` y `N` según el escalón):
+```
+sudo PARAMS_ALCOR="use_dma=1 max_blk_count=MB uhs=104 pio_stats=1 dma_timing=1 dma_mode=2 dma_seg_max_pages=N" ./probar.sh
+./dma2_lectura.sh leer
+```
+| Escalón | `MB` | `N` | Esperado en el informe |
+|---|---|---|---|
+| A1 | 4096 (2 MiB) | 256 | `bytes por peticion` = 2097152, 2 tramos por petición |
+| A2 | 4096 | 512 | 2097152 B por petición, **1 tramo** de 512 páginas |
+| A3 | 8192 (4 MiB) | 256 | 4194304 B por petición, 4 tramos |
+| A4 | 8192 | 1024 | 4194304 B por petición, **1 tramo** de 1024 páginas (0x05 = 1024; 0x6c = 0x400000) |
+
+Criterios de cada escalón: `sha256 OK` en las dos pasadas; `fallbacks a PIO 0`, `puntero!=esperado 0`, `contador!=escrito 0`, `EIO 0`; nada de `alcor-fix: dma_mode=2: anomalia`
+en el journal; segmentos DMA mapeados ≈ 1 por petición (fusiona); vigilante en silencio. **Si en A1 (primera vez que 0x6c supera 1 MiB) salen `-EIO` o «segmentos DMA sin armar»,
+0x6c no admite 2 MiB: no continuar, pasarme la salida** (el driver ya habrá vuelto solo a modo 0). Velocidad de lectura de cada escalón con `fio` (tamaño de bloque = tamaño de petición):
+```
+F=/run/media/$USER/SDCARD/.dma2-ref.bin
+fio --name=r --filename=$F --readonly --rw=read --bs=4M --direct=1 --ioengine=psync --size=100M --time_based --runtime=10 --ramp_time=1
+```
+
+**Parte B — escritura, solo si A1-A4 salieron limpios.** Carga con `dma_mode2_writes=1` (y `use_dma=1`) y el mejor par de la parte A (propuesto: B1 = 4096/512, B2 = 8192/1024):
+```
+sudo PARAMS_ALCOR="use_dma=1 max_blk_count=MB uhs=104 pio_stats=1 dma_timing=1 dma_mode=2 dma_mode2_writes=1 dma_seg_max_pages=N" ./probar.sh
+REMOUNT=1 ./dma2_escritura.sh                 # verificada: relee tras desmontar y montar; muestra bytes por petición y CMD12 por MB
+```
+Después, `fio` de escritura **sobre un fichero propio que no existe** (se crea y se borra; no toca nada más; `--end_fsync` fuerza el vaciado):
+```
+W=/run/media/$USER/SDCARD/.dma2-fio-write.bin; [ -e "$W" ] && echo "YA EXISTE $W: no sigas" || \
+  fio --name=w --filename=$W --rw=write --bs=4M --direct=1 --ioengine=psync --size=200M --end_fsync=1 --create_on_open=1 --unlink=1
+```
+(`--unlink=1` borra el fichero al terminar.) Criterios: igual que en la escalera de escritura de §5 más `CMD12 por MB` ≈ 0,5 (2 MiB) y ≈ 0,25 (4 MiB) frente a ≈ 1 con 1 MiB, y la
+velocidad comparada con la de la 0.5 (fio escritura Q1: 62,8 MB/s; `dma2_escritura.sh`: 59,1). **Hipótesis a contrastar:** si la espera de busy por CMD12 sigue en ≈ 3,3 ms,
+con 4 MiB desaparecen unos 250 ms de cada 100 MB y la escritura sube a ≈ 68-70 MB/s; si la espera crece con el tamaño de la petición (la tarjeta programa más datos antes de
+soltar el bus), la mejora será menor o nula. Watchdog de escritura: ahora 3 s + 4 ms por página del tramo; un `timeout` en B2 y no en B1 apunta a ese límite.
+Si algo falla: vigilante duro = apagado completo; blando = el driver ya está en modo 0 (ver §3).
+
