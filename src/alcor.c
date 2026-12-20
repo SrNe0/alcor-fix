@@ -153,9 +153,17 @@ MODULE_PARM_DESC(dma_mode2_writes, "alcor-fix: dma_mode=2: usar tramos tambien e
  */
 #define ALCOR_BLK_COUNT_DEF	240
 #define ALCOR_BLK_COUNT_MAX	2048
+/*
+ * Con dma_mode=2 la peticion puede ser mayor: 8192 bloques = 4 MiB = 1024 paginas. Limites revisados (NOTAS.md 10.12):
+ * MMIO 0x05 es de 16 bits (65535 paginas), el tope de pagina por tramo es 4096 (16 MiB, lo que usa Windows), max_segs
+ * sale de max_blk_count/8 (1024), MMIO 0x6c es de 32 bits en Windows pero SOLO se ha visto funcionar hasta 21 bits
+ * (1 MiB): por encima el ancho real es [NO CLARO]. Si el chip truncase la longitud, el fin de datos llegaria antes de lo
+ * armado y alcor_finish_data() lo convierte en -EIO y en modo 0 (lectura primero: ver docs/escalera-dma-mode2.md).
+ */
+#define ALCOR_BLK_COUNT_MAX_M2	8192
 static uint max_blk_count = ALCOR_BLK_COUNT_DEF;
 module_param(max_blk_count, uint, 0444);
-MODULE_PARM_DESC(max_blk_count, "alcor-fix: bloques de 512 B maximos por peticion (def. 240 = 30 paginas; multiplo de 8; tope 2048). Valores > 240 son experimentales: probar con dma_prueba*.sh");
+MODULE_PARM_DESC(max_blk_count, "alcor-fix: bloques de 512 B maximos por peticion (def. 240 = 30 paginas; multiplo de 8; tope 2048, o 8192 = 4 MiB solo con dma_mode=2, EXPERIMENTAL). Valores > 240 son experimentales: probar con dma_prueba*.sh");
 
 /*
  * UHS-I (NOTAS.md 8). 0 = como siempre (sin UHS, la tarjeta se queda en High
@@ -670,10 +678,18 @@ static bool alcor_dma_solo_armado(void)
  */
 #define ALCOR_DMA_WATCHDOG_WRITE_MS	3000
 
-static unsigned int alcor_dma_watchdog_ms(struct mmc_data *data)
+/*
+ * Limite de "sin progreso" del tramo recien armado. Con una pagina por IRQ (dma_mode=0) es fijo, como siempre. Con tramos
+ * de varias paginas (dma_mode=2) el progreso se ve una vez por tramo, asi que se suma un margen por pagina: 1 ms en
+ * lecturas (un tramo de 1024 paginas son ~50 ms a 85 MB/s) y 4 ms en escrituras (la tarjeta puede parar decenas de ms
+ * entre paginas mientras programa). pages = paginas del tramo armado (host->dma_last_pages).
+ */
+static unsigned int alcor_dma_watchdog_ms(struct alcor_sdmmc_host *host, struct mmc_data *data)
 {
-	return (data->flags & MMC_DATA_WRITE) ? ALCOR_DMA_WATCHDOG_WRITE_MS :
-						ALCOR_DMA_WATCHDOG_MS;
+	unsigned int pages = host->dma_run_max > 1 ? host->dma_last_pages : 0;
+
+	return (data->flags & MMC_DATA_WRITE) ? ALCOR_DMA_WATCHDOG_WRITE_MS + 4 * pages :
+						ALCOR_DMA_WATCHDOG_MS + pages;
 }
 
 /*
@@ -773,7 +789,7 @@ static void alcor_trigger_data_transfer(struct alcor_sdmmc_host *host)
 			host->dma_on = 1;
 			host->dma_used = 1;
 			mod_delayed_work(system_dfl_wq, &host->timeout_work,
-					 msecs_to_jiffies(alcor_dma_watchdog_ms(data)));
+					 msecs_to_jiffies(alcor_dma_watchdog_ms(host, data)));
 			alcor_write32(priv, data->blocks * data->blksz,
 				       AU6601_REG_BLOCK_SIZE);
 			goto start;
@@ -1319,7 +1335,7 @@ static int alcor_data_irq_done(struct alcor_sdmmc_host *host, u32 intmask)
 		}
 		/* hubo progreso: el limite vuelve a empezar (peticiones grandes) */
 		mod_delayed_work(system_dfl_wq, &host->timeout_work,
-				 msecs_to_jiffies(alcor_dma_watchdog_ms(host->data)));
+				 msecs_to_jiffies(alcor_dma_watchdog_ms(host, host->data)));
 		break;
 	default:
 		dev_err(host->dev, "Got READ_BUF_RDY and WRITE_BUF_RDY at same time\n");
@@ -2652,11 +2668,12 @@ static void alcor_init_mmc(struct alcor_sdmmc_host *host)
 	 * original vendor driver.
 	 */
 	if (max_blk_count != ALCOR_BLK_COUNT_DEF) {
-		uint v = clamp(round_down(max_blk_count, 8u), 8u, (uint)ALCOR_BLK_COUNT_MAX);
+		uint tope = host->dma_m2 ? ALCOR_BLK_COUNT_MAX_M2 : ALCOR_BLK_COUNT_MAX;
+		uint v = clamp(round_down(max_blk_count, 8u), 8u, tope);
 
 		if (v != max_blk_count) {
-			dev_warn(host->dev, "alcor-fix: max_blk_count=%u no valido (multiplo de 8, 8..%d); uso %u\n",
-				 max_blk_count, ALCOR_BLK_COUNT_MAX, v);
+			dev_warn(host->dev, "alcor-fix: max_blk_count=%u no valido (multiplo de 8, 8..%u%s); uso %u\n",
+				 max_blk_count, tope, host->dma_m2 ? "" : "; mas de 2048 solo con dma_mode=2", v);
 			max_blk_count = v;
 		}
 		if (v > ALCOR_BLK_COUNT_DEF)
@@ -2695,6 +2712,12 @@ static void alcor_init_mmc(struct alcor_sdmmc_host *host)
 				host->dma_m2 = 0;
 				mmc->max_seg_size = AU6601_MAX_DMA_BLOCK_SIZE;
 				dma_set_max_seg_size(alcor_dma_dev(host), mmc->max_seg_size);
+				if (max_blk_count > ALCOR_BLK_COUNT_MAX) {	/* sin dma_mode=2 el tope vuelve a 1 MiB */
+					max_blk_count = ALCOR_BLK_COUNT_MAX;
+					mmc->max_blk_count = max_blk_count;
+					mmc->max_req_size = max_blk_count * mmc->max_blk_size;
+					mmc->max_segs = max_t(uint, AU6601_MAX_DMA_SEGMENTS, max_blk_count / 8);
+				}
 			} else {
 				dev_info(host->dev, "alcor-fix: dma_mode=2: segmento DMA maximo %u B, limite de segmento 0x%lx\n",
 					 lim, dma_get_seg_boundary(alcor_dma_dev(host)));
