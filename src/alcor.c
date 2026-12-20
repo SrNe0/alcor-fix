@@ -187,12 +187,14 @@ MODULE_PARM_DESC(uhs_tries, "alcor-fix: UHS: fallos del cambio a 1,8 V tras los 
  *  bit 3 (8): LTR como Windows (NOTAS 8.11), solo si el dispositivo tiene LTR_EN: 0x54=0x9008,
  *             0x56=0x9005, config 0x104=0x90059008 (si la capacidad LTR esta en 0x100) y 0x53=0x01.
  *  bit 4 (16): 0x51 = 0x03 (control del LED de actividad; Windows lo deja asi).
- * Los bits 2 en adelante son configuracion de arranque (se aplican en hw_init, el punto de
+ *  bit 5 (32): EXPERIMENTAL, diagnostico: tras el cambio a 1,8 V se registra 0x84 pero NO se
+ *             aborta si las lineas leen bajo (devuelve exito al nucleo, que sigue con CMD19/tuning).
+ * Los bits 2 en adelante (salvo el 5) son configuracion de arranque (se aplican en hw_init, el punto de
  * Windows) y se restauran como uhs_f1: al descargar y cuando uhs_tries agota el 1,8 V.
  */
 static unsigned int uhs_win;
 module_param(uhs_win, uint, 0644);
-MODULE_PARM_DESC(uhs_win, "alcor-fix: UHS: imitar a Windows: bit0=reloj de identificacion justo tras 0x83=0x80, bit1=pads Sdr100 antes de CMD11, bit2=0x52|=0x10, bit3=LTR 0x54/0x56/0x53/cfg 0x104, bit4=0x51=3, todos en el arranque (def. 0)");
+MODULE_PARM_DESC(uhs_win, "alcor-fix: UHS: imitar a Windows: bit0=reloj de identificacion justo tras 0x83=0x80, bit1=pads Sdr100 antes de CMD11, bit2=0x52|=0x10, bit3=LTR 0x54/0x56/0x53/cfg 0x104, bit4=0x51=3 (los tres en el arranque), bit5=ignorar la comprobacion en alto tras el cambio (def. 0)");
 
 /*
  * EXPERIMENTAL (NOTAS 8.10). Mascara OR para MMIO 0xf1 (variante B). Windows
@@ -314,6 +316,7 @@ struct alcor_sdmmc_host {
 	bool			wregs_on;	/* uhs_win bits 2-4 aplicados */
 	u8			f1_orig;	/* 0xf1 antes de aplicar uhs_f1 */
 	bool			f1_on;		/* uhs_f1 aplicado */
+	bool			uhs_bypass;	/* uhs_win bit 5: se ignoro la comprobacion en alto */
 	bool			tuning;		/* barrido de tuning en curso (timeout de comando de 1 s) */
 	bool			uhs_mode;	/* SDR50 con reloj > 50 MHz activo */
 	bool			uhs_off;	/* UHS desactivado tras un fallo hasta quitar la tarjeta */
@@ -1797,10 +1800,23 @@ static int alcor_card_busy(struct mmc_host *mmc)
 			busy = alcor_lines_all(host, false);
 		else
 			busy = !alcor_lines_all(host, true);
-		if ((vchk == ALCOR_VCHK_LOW) != busy)
+		if (vchk == ALCOR_VCHK_HIGH && busy && (uhs_win & 32)) {
+			/*
+			 * uhs_win bit 5 (EXPERIMENTAL): comprobar si la lectura de 0x84 a 1,8 V es
+			 * fiable. Se registra el valor y se sigue como si las lineas estuvieran en alto;
+			 * si la tarjeta de verdad no conmuto, el tuning/E-S fallara y actuara el fallback
+			 * normal (caps UHS fuera / 3,3 V). No cuenta como fallo de uhs_tries.
+			 */
+			dev_warn(host->dev,
+				 "alcor-fix: UHS: uhs_win bit5: lineas en BAJO (0x84=0x%02x%02x) tras el cambio; se IGNORA y se sigue con la inicializacion UHS\n",
+				 alcor_read8(priv, AU6601_OPT), alcor_read8(priv, AU6601_DATA_PIN_STATE));
+			busy = false;
+			host->uhs_bypass = true;
+		} else if ((vchk == ALCOR_VCHK_LOW) != busy) {
 			host->uhs_fails++;
-		else if (vchk == ALCOR_VCHK_HIGH)
+		} else if (vchk == ALCOR_VCHK_HIGH) {
 			host->uhs_fails = 0;
+		}
 		if (uhs_diag && ((vchk == ALCOR_VCHK_LOW) != busy || vchk == ALCOR_VCHK_HIGH)) {
 			/* fin de la captura: tras la comprobacion final o al primer fallo */
 			alcor_mmio_rec_dump(host->dev, vchk == ALCOR_VCHK_LOW ? "CMD11 -> fallo tras CMD11" :
@@ -1812,7 +1828,7 @@ static int alcor_card_busy(struct mmc_host *mmc)
 		dev_info(host->dev, "alcor-fix: UHS: lineas CMD/DAT0-3 %s tras %s: %s\n",
 			 vchk == ALCOR_VCHK_LOW ? "en bajo" : "en alto",
 			 vchk == ALCOR_VCHK_LOW ? "CMD11" : "el cambio de tension",
-			 (vchk == ALCOR_VCHK_LOW) == busy ? "correcto" : "FALLO");
+			 (vchk == ALCOR_VCHK_LOW) == busy ? (host->uhs_bypass && vchk == ALCOR_VCHK_HIGH ? "IGNORADO (uhs_win bit5)" : "correcto") : "FALLO");
 		return busy;
 	}
 
@@ -2241,6 +2257,7 @@ static int alcor_signal_voltage_switch(struct mmc_host *mmc,
 		 * lo reanuda 10 ms antes de comprobar; el nucleo espera 10 ms parado
 		 * y 1 ms despues. [HIPOTESIS] que el chip tolera ese reparto.
 		 */
+		host->uhs_bypass = false;
 		alcor_aux18v_set(host, true);
 		alcor_write8(priv, 0x43, AU6601_PAD_DRIVE0);
 		alcor_write8(priv, 0x04, AU6601_PAD_DRIVE1);
