@@ -511,3 +511,11 @@ Nuevo paquete `dkms/alcor-au6625-0.5` (el 0.4 se conserva en el repositorio); `A
 - `probar.sh`: con `dma_bounce` no exige IOMMU de traducción y aborta si el bufer no se reservó o el parámetro no quedó como se pidió.
 - `NOTAS.md` §11 (motivos de seguridad vigentes y no vigentes, diseño, coste), `docs/escalera-dma-mode2.md` §9 (escalera A/B/C con los pasos de GRUB).
 
+## Trigesimoséptima tanda (2026-12-20): alcor-fix-0.7, DMA sin IOMMU y valores por defecto automáticos
+
+**Versión `alcor-fix-0.7`, paquete DKMS `alcor-au6625` 0.7.** Verificada en hardware con la IOMMU puesta (`dma_bounce=1`) y **sin IOMMU** (arranque sin `intel_iommu=on`, sin grupo IOMMU): sha256 correcto, 0 EIO / contador / puntero, 0 alertas; lectura 88,4-88,5 MB/s, escritura verificada 72,7-72,9 MB/s, `fio` bs=4M escritura 74,2-74,3 y lectura cola 8 92,0; estabilidad (57 archivos + 1 GiB, `diff` limpio). Copia del búfer 0,14 ms/MiB (1,2 %).
+- `dma_bounce` (0/1/2) y búfer intermedio contiguo por debajo de 4 GiB (de la rama `v0.7-exp`; `NOTAS.md` §11.1-11.6). Sin IOMMU de traducción el DMA solo va por el búfer; si no se reserva, PIO.
+- **Valores por defecto automáticos por familia de chip** (`NOTAS.md` §11.7): `use_dma`, `uhs`, `dma_mode`, `dma_bounce`, `max_blk_count`, `dma_seg_max_pages`, `dma_mode2_writes` valen «automático» y en la 6625 se resuelven a `1 / 104 / 2 / 2 / 8192 / 1024 / 1`; en otro chip, PIO sin UHS. Lo explícito manda; las salvaguardas no cambian. El módulo imprime `alcor-fix: parametros efectivos …`. `dma_mode2_writes` pasa de bool a int (acepta `-1`, `0`, `1`).
+- `dkms/alcor-au6625-0.7` (0.6 se conserva), `dkms/modprobe-alcor-fix.conf` pasa a ser solo un ejemplo (el de la 0.6 queda como `modprobe-alcor-fix-0.6.conf`), `dkms/sincronizar.sh` copia a 0.7.
+- `README.md` (en/es): `intel_iommu=on` ya no hace falta, búfer, coste medido y menor protección sin IOMMU, instalar = solo DKMS. `probar.sh` asume los valores automáticos al comprobar la IOMMU. `docs/escalera-dma-mode2.md` §9: `iommu=pt` solo en Arch deja el IOMMU apagado; §9.D quita `intel_iommu=on` de GRUB.
+
