@@ -34,7 +34,7 @@ upstream actual, `scripts/checkpatch.pl`, `Signed-off-by` y probar en el hardwar
    tocar MMIO (`alcor_aspm_off`). Tabla de «alcor_pci.c» de `CAMBIOS.md`.
 6. **`misc: alcor_pci: AU6625 chip init`** (PLL 0x1a5/0x1a8, 0x5a/0x52/0xf1, 0x74).
 7. **`mmc: alcor: AU6625 power-on and clock tables`** (`alcor_power_on_6625`, `alcor_set_clock_6625`, pads,
-   tiempos 100/50 ms medidos, sin UHS por ahora: `MMC_CAP2_NO_MMC`, se quitan los caps UHS).
+   tiempos 100/50 ms medidos, sin UHS en este parche (va en el punto 9): `MMC_CAP2_NO_MMC`, se quitan los caps UHS).
 8. **`mmc: alcor: page-counter DMA for the AU6625`** — contador de páginas en MMIO 0x05 y dirección en 0x00, **sin**
    escribir 0x0c; re-armado en cada `DMA_END`; fallback a PIO. Requiere que la IOMMU traduzca (el chip hace TLP mal
    formados con direcciones erróneas y la raíz PCIe los rechaza con DPC). Medido 16 MB/s lectura, 4,3 MB/s
@@ -46,9 +46,27 @@ upstream actual, `scripts/checkpatch.pl`, `Signed-off-by` y probar en el hardwar
    cuál es correcto con IOMMU en un AU6601/AU6621).
    **Es la parte con más riesgo de regresión; debe ir al final y con `Tested-by` en otros modelos.**
 
+## B2. UHS-I (SDR50/SDR104), encima de la serie B
+
+9. **`mmc: alcor: AU6625 UHS-I (SDR50/SDR104)`** — validado en hardware con una Samsung EVO Select U3
+   (SDR104: 60/46 MB/s con DMA; SDR50: 39/32 MB/s; reinserción y suspend/resume correctos). Contenido del parche:
+   - `start_signal_voltage_switch()` con la secuencia de CMD11 de `NOTAS.md` 8.1 (pads Sdr100, `0x83=0`, `0x85=0x01`,
+     `0x83=0x80`) y `card_busy()` que **solo comprueba «líneas en bajo» tras CMD11**.
+   - **No usar 0x84 tras el cambio a 1,8 V** (`NOTAS.md` 8.13): en este chip esa lectura no refleja las líneas con la
+     tarjeta ya a 1,8 V (lee `0x01f0` aunque opere bien); el núcleo valida con el tuning y, si falla, reinicia sin S18R.
+   - `execute_tuning()`: 16 fases en `0x86[3:0]` con `0x69=0x0c`, un CMD19 por fase (`mmc_send_tuning()`), centro del
+     tramo bueno más largo; solo con reloj > 50 MHz.
+   - Reloj/pads de SDR50 (100 MHz) y SDR104 (208 MHz, PLL 416) en `alcor_set_clock_6625()`; caps `UHS_SDR12/25/50/104`.
+   - Si el tuning de SDR104 falla, quitar solo `MMC_CAP_UHS_SDR104` (reintento en SDR50); si falla el de SDR50 o hay
+     error de E/S, quitar los caps UHS.
+   Para upstream: quitar los parámetros de módulo (`uhs`, `uhs_tries`, `uhs_check_ms`, `uhs_win`, `uhs_diag`) y el grabador
+   de accesos MMIO de `alcor_pci` (diagnóstico); decidir si los caps se anuncian siempre (como el AU6601) o solo en la
+   variante probada (B2, CHIP 0x25 REV 0xb8). Pedir `Tested-by` con otras tarjetas UHS-I (el tuning y el fallback solo
+   están probados con una).
+
 ## C. No son para upstream (solo para este árbol)
 
-- Parámetros de diagnóstico (`pio_stats`, `stat_*`, `trace`, `dma_arm*`, `dma_verify_addr`, `dma_max_pages`),
+- Parámetros de diagnóstico (`pio_stats`, `stat_*`, `trace`, `dma_arm*`, `dma_verify_addr`, `dma_max_pages`, `uhs_diag`, `uhs_win`),
   `alcor_trace()` y la detección de reinicio por BAR0, la restauración de BAR0, el handshake `ALCOR_FIX_ABI`
   entre los dos módulos, `force_variant`, `force_pio` y los scripts de prueba.
 - Los parámetros de tiempo (`pwr_off_ms`, `pwr_settle_ms`, `detect_delay_ms`, `cmd_delay_us`): upstream querría
