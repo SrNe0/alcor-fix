@@ -169,7 +169,7 @@ Bloques de 512 B máximos por petición (parámetro del módulo `alcor`, solo al
 240** (conservador, el valor del driver original del fabricante; no es un límite medido del chip). El archivo
 `modprobe-alcor-fix.conf` de la 0.6 lo sube a **8192** (4 MiB; con `dma_mode=2`, que es la única forma de pasar de 2048 = 1 MiB). El registro de longitud (MMIO 0x6c) se ha probado hasta 4 MiB; más no. Si el chip terminase una transferencia
 antes de lo programado, el módulo lo detecta (`-EIO`, contador `stat_dma_eio`). Para volver a 240: quitar
-`max_blk_count=2048` del archivo de `modprobe.d` y recargar el módulo (ver «Volver a PIO»).
+`max_blk_count=…` del archivo de `modprobe.d` y recargar el módulo (ver «Volver a PIO»).
 
 ## Requisito: IOMMU de traducción
 
