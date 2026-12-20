@@ -10,7 +10,7 @@ cuesta ≈ 2,9 ms; en 100 MB son ≈ 290 ms de 1756 ms. A 74 MB/s esos 100 MB ta
 del mismo orden. [HIPÓTESIS] Windows paga menos por petición (menos CMD12, porque las peticiones son más largas, o porque usa
 CMD23 y la tarjeta sabe cuándo acaba la ráfaga). Ver §6 para la forma de comprobarlo antes de programar nada.
 
-## 2. Qué se sabe de Windows (análisis privado en `~/alcor-re`; aquí solo el comportamiento)
+## 2. Qué se sabe de Windows (solo el comportamiento; el análisis detallado es privado)
 - El driver de Windows **no decide** la secuencia de comandos: recibe de la pila SD cada comando como un paquete (opcode, argumento,
   tipo de respuesta, y opcionalmente descriptor de datos) y lo ejecuta tal cual. Un comando con datos se prepara así: longitud total
   en MMIO 0x6c, modo en MMIO 0x83 (0x41 lectura / 0xC1 escritura con DMA), y después opcode (0x23), argumento (0x24) y tipo de
