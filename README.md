@@ -18,7 +18,7 @@ HP Pavilion Gaming Laptop 15-cx0xxx and one Samsung EVO Select U3 (239 GB SDXC) 
 | + `uhs=104` (alcor-fix 0.4, `dma_mode=0`, one 4 KiB page per interrupt) | **SDR104, 208 MHz, 1.8 V** | **70.5 MB/s** (`fio`; 60-61.5 with `bench.sh`, which includes the hash) | **~45 MB/s** |
 | alcor-fix 0.5 (`dma_mode=2`, 256 pages per interrupt, 1 MiB requests) ** | SDR104, 208 MHz, 1.8 V | 86.8 MB/s | 62.8 MB/s |
 | **alcor-fix 0.6** (`dma_mode=2`, 1024 pages per interrupt, **4 MiB requests**) ** | SDR104, 208 MHz, 1.8 V | **93.0 MB/s** | **74.8-75.5 MB/s** |
-| **alcor-fix 0.7**, defaults, **without IOMMU** (bounce buffer, `intel_iommu=on` removed) **** | SDR104, 208 MHz, 1.8 V | 88.4 MB/s (`dd`; `fio` queue depth 8: **92.0**) | 72.7 MB/s (verified, remount); `fio` `bs=4M`: **74.3** |
+| **alcor-fix 0.7**, defaults, **without IOMMU** (bounce buffer, `intel_iommu=on` removed) **** | SDR104, 208 MHz, 1.8 V | 88.4 MB/s (`dd`; `fio` queue depth 8: **91.8-92.0**) | 72.7 MB/s (verified, remount); `fio` `bs=4M`: **72.9-74.3** |
 | alcor-fix 0.7 with a translating IOMMU and `dma_bounce=1` (test of the buffer with the IOMMU safety net on) **** | SDR104, 208 MHz, 1.8 V | 88.5 MB/s | 72.9 MB/s (verified); `fio`: 74.2 |
 | Windows (official driver, same card and laptop) *** | SDR104 | 83 MB/s | 74 MB/s |
 
@@ -26,7 +26,7 @@ HP Pavilion Gaming Laptop 15-cx0xxx and one Samsung EVO Select U3 (239 GB SDXC) 
 
 \*\* `fio`, O_DIRECT, 100 MB, queue depth 1: 0.4 and 0.5 with 1 MiB blocks (0.5 with queue depth 8: 88.6 / 62.3 MB/s); **0.6 with 4 MiB blocks** (`bs=4M`: writes 74.8 queue depth 1 / 75.5 queue depth 8, reads 93.0 queue depth 8; `dd` reads and a verified `dma2_escritura.sh` write give 87.9-89.5 / 72.5 MB/s), sha256 verified, no kernel errors. `dma_mode=2` makes the chip transfer up to 1 MiB (0.5) or 4 MiB (0.6) per interrupt instead of one 4 KiB page; 4 MiB requests need 4x fewer stop commands (CMD12: 27 x 3.0 ms instead of 102 x 3.3 ms per 100 MB) (details: `docs/escalera-dma-mode2.md`, `NOTAS.md` §10). Method: `fio` is the reference; the older `bench.sh` figures use `dd | sha256sum`, which does not overlap reading and hashing (~0.2 s of hash per 100 MiB on this CPU) and therefore understate reads. Reads are now at the bus/card limit; writes are limited by the card and by the stop command after each request (~2.9 ms per MiB), not by DMA.
 
-\*\*\*\* 0.7 on the same laptop, card and request size as 0.6 (4 MiB), sha256 verified, 0 EIO, 0 pointer/counter mismatches, 0 kernel alerts, plus a stability run (57 files + 1 GiB copy, `diff` clean). The extra memory copy of the bounce buffer costs about **0.14 ms per MiB (1.2 % of the transfer time)** and is invisible in the speed figures (see `NOTAS.md` §11).
+\*\*\*\* 0.7 on the same laptop, card and request size as 0.6 (4 MiB), sha256 verified, 0 EIO, 0 pointer/counter mismatches, 0 kernel alerts, plus a stability run (57 files + 1 GiB copy, `diff` clean), and the **installed DKMS package with no `/etc/modprobe.d` file and `intel_iommu=on` removed from GRUB**: 500 MB of random data copied, unmounted/remounted and sha256 OK, reads unchanged after suspend/resume and after card re-insertion (88.4 MB/s, sha256 OK, no alerts). The extra memory copy of the bounce buffer costs about **0.14 ms per MiB (1.2 % of the transfer time)** and is invisible in the speed figures (see `NOTAS.md` §11).
 
 \*\*\* The Windows figures come from **a single CrystalDiskMark capture** (test profile and queue depth not recorded), not from a repeated measurement: treat them as an orientation, not as a benchmark.
 
@@ -147,7 +147,7 @@ Con `dma_mode=2` el chip mueve **tramos de hasta `dma_seg_max_pages` páginas (0
 | 0.4, `uhs=104`, `dma_mode=0` (una página por interrupción) | 70,5 MB/s | ~45 MB/s |
 | 0.5, `dma_mode=2`, 256 páginas por tramo, peticiones de 1 MiB (`fio` bs=1M) | 86,8 MB/s | 62,8 MB/s |
 | **0.6, `dma_mode=2`, 1024 páginas por tramo, peticiones de 4 MiB** (`fio` bs=4M, cola 1; lectura con cola 8) | **93,0 MB/s** | **74,8 MB/s** (cola 8: 75,5) |
-| **0.7, valores por defecto, SIN IOMMU** (búfer intermedio; `intel_iommu=on` quitado), peticiones de 4 MiB | 88,4 MB/s (`dd`); **92,0** (`fio`, cola 8) | 72,7 MB/s (verificada con remontaje); `fio` bs=4M: **74,3** |
+| **0.7, valores por defecto, SIN IOMMU** (búfer intermedio; `intel_iommu=on` quitado), peticiones de 4 MiB | 88,4 MB/s (`dd`); **91,8-92,0** (`fio`, cola 8) | 72,7 MB/s (verificada con remontaje); `fio` bs=4M: **72,9-74,3** |
 | 0.7 con IOMMU de traducción y `dma_bounce=1` (prueba del búfer con la red de seguridad de la IOMMU) | 88,5 MB/s | 72,9 MB/s (verificada); `fio`: 74,2 |
 | Windows (misma tarjeta y portátil) | 83 MB/s | 74 MB/s |
 

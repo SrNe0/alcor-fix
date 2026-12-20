@@ -1134,3 +1134,15 @@ Cualquier valor puesto a mano (`.conf`, línea de comandos del kernel, `modprobe
 
 **Parche upstream.** Un parche para el kernel **no** debería cambiar estos defaults: el núcleo exige que un cambio de driver sea conservador y esté probado en más equipos. Lo que sí encajaría: (1) los arreglos de la 0.3-0.4 (reloj, detección, UHS) con `uhs` activado por *quirk*/ID de PCI para modelos verificados, no para toda la familia; (2) el bufer intermedio como mecanismo estándar (como `sdhci_allocate_bounce_buffer()`), con el DMA directo solo cuando `dma_get_required_mask`/la IOMMU lo permitan, sin parámetros de módulo (los parámetros `use_dma`, `dma_mode`… son de este árbol de pruebas, no de upstream); (3) `max_blk_count`/tramos derivados de la capacidad medida del chip (4 MiB verificado), no de un parámetro; (4) quitar `dma_sin_iommu` y todo el código de diagnóstico (`pio_stats`, `dma_timing`, `dma_map_dbg`, traza); y (5) repartir el cambio en una serie de parches pequeños, cada uno justificado con medidas. Los defaults por familia de la 0.7 son una **comodidad del paquete DKMS**, no una propuesta upstream.
 
+### 11.8 Paquete DKMS 0.7 instalado, sin IOMMU y sin `/etc/modprobe.d` (2026-12-20)
+`intel_iommu=on` quitado de GRUB de forma permanente, sin `/etc/modprobe.d/alcor-fix.conf`, paquete `alcor-au6625` 0.7 por DKMS: `alcor-fix-0.7`, valores automáticos efectivos `use_dma=1 uhs=104 dma_mode=2 dma_bounce=2 max_blk_count=8192 dma_seg_max_pages=1024 dma_mode2_writes=1`, búfer de 4 MiB, SDR104. Con `probar.sh` sin parámetros salen los mismos valores.
+
+| Prueba | Resultado |
+|---|---|
+| `fio` bs=4M | escritura **72,9 MB/s**, lectura (cola 8) **91,8 MB/s** |
+| Integridad | 500 MB aleatorios con `cp`, `umount`/`mount`, sha256 correcto |
+| `dma2_lectura.sh` tras suspender/reanudar y tras reinsertar la tarjeta | 88,4 MB/s, sha256 correcto, 0 alertas |
+| Copia del búfer | 0,14 ms/MiB |
+
+Fallo de script encontrado y corregido: `dma2_escritura.sh` (y la comprobación de `dma2_estabilidad.sh`) esperaban `dma_mode2_writes` = `Y` y desde la 0.7 el parámetro es entero (`1`); ahora aceptan `Y` o `1`. No era un fallo del driver.
+
