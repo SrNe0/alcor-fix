@@ -25,6 +25,7 @@
 #include <linux/mmc/host.h>
 #include <linux/iommu.h>
 #include <linux/mmc/mmc.h>
+#include <linux/mmc/sd.h>
 
 #include "alcor_pci.h"
 
@@ -120,6 +121,64 @@ static uint max_blk_count = ALCOR_BLK_COUNT_DEF;
 module_param(max_blk_count, uint, 0444);
 MODULE_PARM_DESC(max_blk_count, "alcor-fix: bloques de 512 B maximos por peticion (def. 240 = 30 paginas; multiplo de 8; tope 2048). Valores > 240 son experimentales: probar con dma_prueba*.sh");
 
+/*
+ * UHS-I (NOTAS.md 8). 0 = como siempre (sin UHS, la tarjeta se queda en High
+ * Speed a 3,3 V). 50 = SDR12/SDR25/SDR50 (CMD11, 1,8 V, 100 MHz con tuning).
+ * 104 = ademas SDR104 (208 MHz, tuning de 16 fases); si el tuning falla cae a SDR50.
+ * DDR50 no esta soportado (NOTAS 8.3: Windows tampoco lo completa).
+ */
+static int uhs;
+module_param(uhs, int, 0444);
+MODULE_PARM_DESC(uhs, "alcor-fix: UHS-I: 0=desactivado (def.), 50=SDR12/25/50 (experimental), 104=ademas SDR104 a 208 MHz (experimental; si el tuning falla, SDR50)");
+
+/*
+ * Diagnostico del cambio a 1,8 V (NOTAS 8.1; log 160734: "en alto" fallaba en los
+ * 12 intentos). 1 = en cada intento, dev_info con el valor crudo de 0x84 (16 bits:
+ * bits 15 y 3:0 = CMD y DAT3-0), 0x85, 0xf1 y 0xeb en reposo antes de CMD11, justo
+ * despues de CMD11, a 1, 5, 10 y 20 ms tras el cambio, y en la comprobacion final.
+ * Anade ~20 ms al cambio. Solo tiene efecto con uhs=50.
+ */
+static int uhs_diag;
+module_param(uhs_diag, int, 0644);
+MODULE_PARM_DESC(uhs_diag, "alcor-fix: UHS: diagnostico del cambio a 1,8 V (def. 0 = apagado; 1 = traza, volcado 0x10-0xFF y bloque PLL 0x1A0-0x1AF; 2 = ademas el resto de 0x100-0x1FF, SIN VERIFICAR que leerlo sea inocuo)");
+
+/*
+ * Espera antes de la comprobacion "todo en alto" tras el cambio a 1,8 V. Windows
+ * comprueba ~10 ms despues de reanudar el reloj (NOTAS 8.1 paso 5); el nucleo solo
+ * espera 1 ms. El nucleo no deja controlarlo, asi que la espera va dentro de
+ * card_busy(), que el nucleo llama justo en ese punto (contexto que puede dormir).
+ */
+static unsigned int uhs_check_ms = 10;
+module_param(uhs_check_ms, uint, 0644);
+MODULE_PARM_DESC(uhs_check_ms, "alcor-fix: UHS: ms de espera antes de comprobar CMD/DAT0-3 en alto tras el cambio a 1,8 V (def. 10, como Windows)");
+
+/*
+ * Intentos de cambio a 1,8 V por tarjeta insertada. El nucleo repite hasta 10
+ * veces (con ciclo de alimentacion de ~0,5 s cada uno) mientras el error sea
+ * -EAGAIN; con cualquier otro error del CMD11 deja de pedir S18R y sigue a 3,3 V.
+ * Pasados uhs_tries fallos, el siguiente CMD11 no se envia y se devuelve
+ * -EOPNOTSUPP, lo que corta los reintentos (el nucleo hace el ciclo de
+ * alimentacion y sigue sin UHS). 0 = no limitar (el valor del nucleo).
+ */
+static unsigned int uhs_tries = 3;
+module_param(uhs_tries, uint, 0644);
+MODULE_PARM_DESC(uhs_tries, "alcor-fix: UHS: fallos del cambio a 1,8 V tras los cuales se rinde y sigue en High Speed (def. 3; 0 = reintentos del nucleo, ~10)");
+
+/*
+ * Diagnostico (NOTAS 8.9-8.13). Ninguno de estos bits hace falta: SDR50 y SDR104
+ * funcionan con uhs_win=0. Se conservan para comparar con Windows.
+ *  bit 0 (1): tras 0x83=0x80 del cambio de tension, reprogramar YA el reloj de identificacion
+ *             (Windows no pone 0x72 a 0; el nucleo si lo deja a 0 unos ms).
+ *  bit 1 (2): pads Sdr100 (0x43/0x04/0x00) ANTES de enviar CMD11, no durante el cambio.
+ *  bit 6 (64): comprobacion ESTRICTA de 0x84 tras el cambio a 1,8 V (abortar si no lee todo en
+ *             alto); en este chip siempre falla (NOTAS 8.13), solo para comparar.
+ * Los bits 2-5 de versiones anteriores (0x52, LTR, 0x51, comprobacion ignorada) se eliminaron:
+ * los ultimos eran irrelevantes y el 5 es ya el comportamiento por defecto.
+ */
+static unsigned int uhs_win;
+module_param(uhs_win, uint, 0644);
+MODULE_PARM_DESC(uhs_win, "alcor-fix: UHS diagnostico (def. 0, no hace falta): bit0=reloj de identificacion justo tras 0x83=0x80, bit1=pads Sdr100 antes de CMD11, bit6=comprobacion estricta de 0x84 a 1,8 V");
+
 static bool force_pio = true;
 module_param(force_pio, bool, 0444);
 MODULE_PARM_DESC(force_pio, "alcor-fix: no usar nunca DMA, solo PIO (def. 1)");
@@ -214,7 +273,29 @@ struct alcor_sdmmc_host {
 	u16			last_sel;	/* ultimo 0x72 escrito (0 = ninguno) */
 	bool			ident_clk;	/* reloj de identificacion activo */
 	unsigned char		cur_power_mode;
+	unsigned char		vchk;		/* VCHK_*: comprobacion de lineas pendiente (CMD11) */
+	unsigned int		uhs_fails;	/* cambios a 1,8 V fallidos desde que se inserto la tarjeta */
+	unsigned int		last_clock;	/* ultimo reloj no nulo pedido (el de identificacion en CMD11) */
+	bool			uhs_bypass;	/* la comprobacion en alto no se uso para decidir */
+	bool			tuning;		/* barrido de tuning en curso (timeout de comando de 1 s) */
+	bool			no104;		/* SDR104 desactivado tras fallar su tuning (hasta quitar la tarjeta) */
+	bool			uhs_mode;	/* SDR50 con reloj > 50 MHz activo */
+	bool			uhs_off;	/* UHS desactivado tras un fallo hasta quitar la tarjeta */
+	bool			clk_cap;	/* reloj limitado a 50 MHz tras errores de E/S en SDR50 */
+	u32			uhs_caps;	/* caps UHS que pide el parametro uhs */
 };
+
+/*
+ * alcor-fix, NOTAS.md 8.1: comprobaciones de lineas del cambio a 1,8 V.
+ * Tras la R1 de CMD11 la tarjeta baja CMD y DAT0-3 (ALCOR_VCHK_LOW); tras
+ * el cambio y el reloj de identificacion deben estar todas en alto
+ * (ALCOR_VCHK_HIGH). Solo se arma al enviar CMD11, asi que sin UHS (el
+ * nucleo nunca manda CMD11) card_busy() se comporta como siempre.
+ */
+#define ALCOR_VCHK_NONE		0
+#define ALCOR_VCHK_LOW		1
+#define ALCOR_VCHK_HIGH		2
+#define ALCOR_VLINES_MASK	0x0f	/* DAT3..DAT0 en 0x84 */
 
 static const struct alcor_pll_conf alcor_pll_cfg[] = {
 	/* MHZ,		CLK src,		max div, min div */
@@ -600,6 +681,8 @@ static void alcor_prepare_data(struct alcor_sdmmc_host *host,
 	alcor_write8(priv, 0, AU6601_DATA_XFER_CTRL);
 }
 
+static void alcor_uhs_dump(struct alcor_sdmmc_host *host, const char *tag);
+
 static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 			   struct mmc_command *cmd, bool set_timeout)
 {
@@ -610,6 +693,19 @@ static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 	host->cmd = cmd;
 	if (pio_stats && cmd->data)
 		host->req_t0 = ktime_get_ns();
+	if (cmd->opcode == SD_SWITCH_VOLTAGE) {
+		alcor_uhs_dump(host, "reposo antes de CMD11");
+		if (uhs_win & 2) {
+			/* NOTAS 8.1 paso 3 / 8.9: Windows pone los pads Sdr100 ANTES de CMD11 */
+			alcor_write8(priv, 0x43, AU6601_PAD_DRIVE0);
+			alcor_write8(priv, 0x04, AU6601_PAD_DRIVE1);
+			alcor_write8(priv, 0x00, AU6601_PAD_DRIVE2);
+			host->last_sel = 0;
+		}
+		if (uhs_diag)
+			alcor_mmio_rec_start();	/* se vuelca en card_busy(), tras la comprobacion final */
+		host->vchk = ALCOR_VCHK_LOW;	/* NOTAS 8.1 paso 3: lo comprobara card_busy() */
+	}
 	/* NOTAS 2.6 p.13: 20 us entre comandos a reloj de identificacion */
 	if (cmd_delay_us && host->ident_clk)
 		udelay(cmd_delay_us);
@@ -647,6 +743,9 @@ static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 			timeout = cmd->busy_timeout;
 		else
 			timeout = 10000;
+		/* NOTAS 8.5 paso 1: durante el tuning Windows usa 1 s por comando */
+		if (host->tuning)
+			timeout = 1000;
 
 		queue_delayed_work(system_dfl_wq, &host->timeout_work,
 				   msecs_to_jiffies(timeout));
@@ -656,6 +755,31 @@ static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 	alcor_write8(priv, ctrl | AU6601_CMD_START_XFER,
 				 AU6601_CMD_XFER_CTRL);
 }
+
+/*
+ * alcor-fix, NOTAS.md 8.3.1 / 8.5: Windows baja el reloj y reinicia la tarjeta
+ * ante un fallo de tuning o un error de E/S en UHS. Aqui:
+ *  - tuning fallido: se quitan los caps UHS y el nucleo, que apaga y reintenta
+ *    la inicializacion, ya no pide S18R/1,8 V: la tarjeta acaba en High Speed.
+ *  - error de E/S en SDR50: ademas se limita el reloj a 50 MHz sin reiniciar la
+ *    tarjeta (SDR50 a 50 MHz es valido; evita desmontar un sistema de ficheros
+ *    en uso, y mmc_claim_host/mmc_hw_reset no son accesibles a un driver de host).
+ *    Al siguiente encendido la tarjeta se inicia sin UHS.
+ * Se vuelve a permitir UHS al quitar la tarjeta (alcor_cd_work).
+ */
+#define ALCOR_UHS_CAPS_ALL	(MMC_CAP_UHS_SDR12 | MMC_CAP_UHS_SDR25 | MMC_CAP_UHS_SDR50 | MMC_CAP_UHS_SDR104)
+#define ALCOR_UHS_FALLBACK_HZ	50000000
+
+static void alcor_uhs_disable(struct alcor_sdmmc_host *host, const char *why)
+{
+	if (host->uhs_off)
+		return;
+	host->uhs_off = true;
+	mmc_from_priv(host)->caps &= ~ALCOR_UHS_CAPS_ALL;
+	dev_warn(host->dev, "alcor-fix: UHS desactivado (%s)\n", why);
+}
+
+static void alcor_set_clock(struct alcor_sdmmc_host *host, unsigned int clock);
 
 static void alcor_request_complete(struct alcor_sdmmc_host *host,
 				   bool cancel_timeout)
@@ -694,6 +818,17 @@ static void alcor_request_complete(struct alcor_sdmmc_host *host,
 			 host->aq_buf, host->aq_dend, host->aq_dmaend, host->aq_cmd, host->aq_other,
 			 host->aq_pages, host->aq_pages ? host->aq_pages - 1 : 0, host->dma_failed);
 		host->dma_armed_req = 0;
+	}
+
+	if (host->uhs_mode && !host->tuning && !host->clk_cap && mrq->data &&
+	    ((mrq->cmd->error && mrq->cmd->error != -ENOMEDIUM) ||
+	     (mrq->data->error && mrq->data->error != -ENOMEDIUM))) {
+		alcor_uhs_disable(host, "error de E/S en SDR50/SDR104");
+		host->clk_cap = true;
+		host->uhs_mode = false;
+		dev_warn(host->dev, "alcor-fix: UHS: error de E/S en SDR50/SDR104 (cmd=%d data=%d): reloj limitado a 50 MHz\n",
+			 mrq->cmd->error, mrq->data->error);
+		alcor_set_clock(host, ALCOR_UHS_FALLBACK_HZ);
 	}
 
 	host->mrq = NULL;
@@ -996,6 +1131,18 @@ static void alcor_cd_work(struct work_struct *work)
 
 	mutex_lock(&host->cmd_mutex);
 	WRITE_ONCE(host->cd_state, raw);
+	if (!raw)
+		host->uhs_fails = 0;	/* otra tarjeta: UHS vuelve a tener todos sus intentos */
+	if (!raw && host->uhs_off) {
+		/* tarjeta fuera: la siguiente puede volver a intentar UHS */
+		host->uhs_off = false;
+		host->clk_cap = false;
+		mmc_from_priv(host)->caps |= host->uhs_caps;
+	}
+	if (!raw && host->no104) {
+		host->no104 = false;
+		mmc_from_priv(host)->caps |= host->uhs_caps;
+	}
 
 	if (!raw && host->mrq) {
 		dev_dbg(host->dev, "cancel all pending tasks.\n");
@@ -1163,9 +1310,14 @@ static void alcor_set_clock_6625(struct alcor_sdmmc_host *host,
 				 unsigned int clock)
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
-	unsigned int khz = clock / 1000, mhz = clock / 1000000;
+	unsigned int khz, mhz;
 	u8 src, div, ext = 0, pd0, pd1;
 	u16 sel;
+
+	if (host->clk_cap && clock > ALCOR_UHS_FALLBACK_HZ)
+		clock = ALCOR_UHS_FALLBACK_HZ;
+	khz = clock / 1000;
+	mhz = clock / 1000000;
 
 	if (khz <= 50000) {
 		pd0 = 0x01; pd1 = 0x00;
@@ -1200,6 +1352,8 @@ static void alcor_set_clock_6625(struct alcor_sdmmc_host *host,
 	 * reloj cambia (NOTAS 2.3/2.4): no reescribirlos si ya estan puestos.
 	 */
 	host->ident_clk = mhz < 2;
+	if (clock)
+		host->last_clock = clock;
 	if (sel == host->last_sel)
 		return;
 	host->last_sel = sel;
@@ -1276,7 +1430,9 @@ static void alcor_set_timing(struct mmc_host *mmc, struct mmc_ios *ios)
 {
 	struct alcor_sdmmc_host *host = mmc_priv(mmc);
 
-	if (ios->timing == MMC_TIMING_LEGACY) {
+	/* uhs: SDR12 (y cualquier modo a <= 25 MHz) sin bits de flanco, como Windows */
+	if (ios->timing == MMC_TIMING_LEGACY ||
+	    (host->uhs_caps && ios->clock <= 25000000)) {
 		alcor_rmw8(host, AU6601_CLK_DELAY,
 			    AU6601_CLK_POSITIVE_EDGE_ALL, 0);
 	} else {
@@ -1300,16 +1456,305 @@ static void alcor_set_bus_width(struct mmc_host *mmc, struct mmc_ios *ios)
 
 }
 
+/*
+ * Estado de CMD (bit 15 de 0x84) y DAT0-3 (bits 3:0). El bit 15 es el bit 7 del
+ * byte 0x85 (AU6601_OPT_CMD_LINE_LEVEL al leerlo); no hay lectura de 16 bits en
+ * alcor_pci, asi que se leen los dos bytes.
+ */
+static void alcor_uhs_dump(struct alcor_sdmmc_host *host, const char *tag)
+{
+	struct alcor_pci_priv *priv = host->alcor_pci;
+	u8 lo, hi;
+
+	if (!uhs_diag)
+		return;
+	lo = alcor_read8(priv, AU6601_DATA_PIN_STATE);
+	hi = alcor_read8(priv, AU6601_OPT);	/* 0x85 = byte alto de 0x84 en lectura de 16 bits */
+	dev_info(host->dev,
+		 "alcor-fix: UHS diag [%s]: 0x84=0x%04x (CMD=%u DAT3-0=0x%x) 0x85=0x%02x 0xf1=0x%02x 0xeb=0x%02x\n",
+		 tag, hi << 8 | lo, hi >> 7, lo & ALCOR_VLINES_MASK, hi,
+		 alcor_read8(priv, AU6625_REG_OPT_F1), alcor_read8(priv, AU6625_REG_CFG_EB));
+}
+
+/*
+ * Estado del reloj y de la alimentacion (diagnostico). NOTAS no define un bit
+ * "SDCLK corriendo"; lo que se sabe: 0x72 bit 0 = habilitacion del reloj (0 =
+ * parado), 0x83 = 0 es lo que Windows llama "parar SDCLK" (NOTAS 8.1) y 0x7a /
+ * 0x70 = salida / alimentacion de la tarjeta.
+ */
+static void alcor_uhs_clkdump(struct alcor_sdmmc_host *host, const char *tag)
+{
+	struct alcor_pci_priv *priv = host->alcor_pci;
+
+	if (!uhs_diag)
+		return;
+	dev_info(host->dev,
+		 "alcor-fix: UHS clk [%s]: 0x83=0x%02x 0x72=0x%02x%02x 0x88=0x%02x 0x86=0x%02x 0x69=0x%02x 0x70=0x%02x 0x7a=0x%02x 0x82=0x%02x pads=%02x/%02x/%02x PLL 0x1a5=0x%02x 0x1a6=0x%02x%02x 0x1a8=0x%02x%02x 0x1aa=0x%02x\n",
+		 tag, alcor_read8(priv, AU6601_DATA_XFER_CTRL),
+		 alcor_read8(priv, AU6601_CLK_SELECT + 1), alcor_read8(priv, AU6601_CLK_SELECT),
+		 alcor_read8(priv, AU6625_REG_CLK_EXT), alcor_read8(priv, AU6601_CLK_DELAY),
+		 alcor_read8(priv, AU6601_TIME_OUT_CTRL), alcor_read8(priv, AU6601_POWER_CONTROL),
+		 alcor_read8(priv, AU6601_OUTPUT_ENABLE), alcor_read8(priv, AU6601_REG_BUS_CTRL),
+		 alcor_read8(priv, AU6601_PAD_DRIVE0), alcor_read8(priv, AU6601_PAD_DRIVE1),
+		 alcor_read8(priv, AU6601_PAD_DRIVE2),
+		 alcor_read8(priv, AU6625_REG_PLL_SSC), alcor_read8(priv, AU6625_REG_PLL_INIT + 1),
+		 alcor_read8(priv, AU6625_REG_PLL_INIT), alcor_read8(priv, AU6625_REG_PLL_STEP + 1),
+		 alcor_read8(priv, AU6625_REG_PLL_STEP), alcor_read8(priv, AU6625_REG_PLL_SDM));
+}
+
+/*
+ * Volcado de BAR0 0x00-0xFF de Windows en SDR104 (docs/windows-mmio-sdr104-20261219.txt;
+ * tarjeta montada en UHS, en reposo). Solo para el diff de uhs_diag.
+ */
+static const u8 alcor_win_mmio[256] = {
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,	/* 00 */
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,	/* 10 */
+	0x00, 0x00, 0x00, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,	/* 20 */
+	0x00, 0x00, 0x09, 0x00, 0xBF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,	/* 30 */
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,	/* 40 */
+	0x20, 0x03, 0x10, 0x00, 0x08, 0x90, 0x05, 0x90, 0x00, 0x72, 0x00, 0x03, 0x78, 0x84, 0x3C, 0x10,	/* 50 */
+	0x00, 0x02, 0x00, 0x00, 0xFF, 0xFD, 0x00, 0x06, 0x0B, 0x7D, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00,	/* 60 */
+	0x01, 0x00, 0xB3, 0x01, 0x30, 0x01, 0x81, 0x71, 0xFF, 0x00, 0x01, 0x43, 0x04, 0x00, 0x00, 0x25,	/* 70 */
+	0x28, 0x40, 0x20, 0x00, 0xFF, 0x81, 0xCB, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,	/* 80 */
+	0x00, 0x00, 0x00, 0x00, 0x3B, 0x01, 0x7F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,	/* 90 */
+	0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,	/* A0 */
+	0x00, 0x00, 0x00, 0x00, 0x3A, 0x00, 0x3D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,	/* B0 */
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,	/* C0 */
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,	/* D0 */
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,	/* E0 */
+	0x01, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,	/* F0 */
+};
+
+/*
+ * Volcado completo de 0x10-0xFF con el formato del volcado de Windows y diff contra
+ * el. 0x00-0x0F (punteros/estado de DMA y el FIFO de datos en 0x08) NO se leen ni se
+ * comparan. Solo lecturas. El estado de la tarjeta (1,8 V o no, reloj, etc.) difiere
+ * a proposito: hay que mirar que diferencias son relevantes.
+ */
+static void alcor_uhs_fulldump(struct alcor_sdmmc_host *host, const char *tag)
+{
+	struct alcor_pci_priv *priv = host->alcor_pci;
+	u8 v[256];
+	char line[64];
+	int i, j, ndiff = 0;
+
+	if (!uhs_diag)
+		return;
+	memset(v, 0, sizeof(v));
+	for (i = 0x10; i < 0x100; i++)
+		v[i] = alcor_read8(priv, i);
+
+	dev_info(host->dev, "alcor-fix: UHS volcado BAR0 0x00-0xFF [%s] (0x00-0x0F no se leen: xx)\n", tag);
+	for (i = 0; i < 0x100; i += 16) {
+		int n = 0;
+
+		for (j = 0; j < 16; j++) {
+			if (i == 0)
+				n += scnprintf(line + n, sizeof(line) - n, "xx ");
+			else
+				n += scnprintf(line + n, sizeof(line) - n, "%02X ", v[i + j]);
+		}
+		dev_info(host->dev, "alcor-fix: UHS %02X: %s\n", i, line);
+	}
+	for (i = 0x10; i < 0x100; i++) {
+		if (v[i] == alcor_win_mmio[i])
+			continue;
+		ndiff++;
+		dev_info(host->dev, "alcor-fix: UHS diff 0x%02x: linux=0x%02x windows=0x%02x (xor 0x%02x)\n",
+			 i, v[i], alcor_win_mmio[i], v[i] ^ alcor_win_mmio[i]);
+	}
+	dev_info(host->dev, "alcor-fix: UHS diff [%s]: %d bytes distintos de Windows en 0x10-0xFF\n", tag, ndiff);
+}
+
+/*
+ * Volcado de 0x100-0x1FF (NOTAS 8.12). El analisis de AmPeStorU.sys no encuentra NINGUN acceso
+ * (ni lectura ni escritura) de Windows a MMIO > 0xFF salvo escrituras al bloque del PLL
+ * 0x1a5/0x1a6/0x1a8/0x1aa; no hay informacion sobre los demas: podrian ser de prueba o
+ * borrarse al leer. Por defecto solo se lee 0x1A0-0x1AF (el bloque del PLL, que se escribe en
+ * cada cambio de reloj); el resto se muestra como xx salvo con uhs_diag=2. Solo lecturas.
+ */
+static void alcor_uhs_hidump(struct alcor_sdmmc_host *host, const char *tag)
+{
+	struct alcor_pci_priv *priv = host->alcor_pci;
+	int i, j;
+
+	if (!uhs_diag)
+		return;
+	dev_info(host->dev, "alcor-fix: UHS volcado BAR0 0x100-0x1FF [%s] (xx = no leido; uhs_diag=2 lee todo)\n", tag);
+	for (i = 0x100; i < 0x200; i += 16) {
+		char line[64];
+		int n = 0;
+		bool safe = uhs_diag >= 2 || i == 0x1a0;
+
+		for (j = 0; j < 16; j++) {
+			if (safe)
+				n += scnprintf(line + n, sizeof(line) - n, "%02X ", alcor_read8(priv, i + j));
+			else
+				n += scnprintf(line + n, sizeof(line) - n, "xx ");
+		}
+		dev_info(host->dev, "alcor-fix: UHS %03X: %s\n", i, line);
+	}
+}
+
+#define ALCOR_WIN_STRICT	64	/* uhs_win bit 6: comprobacion estricta de lineas en alto */
+
+static bool alcor_lines_all(struct alcor_sdmmc_host *host, bool high)
+{
+	struct alcor_pci_priv *priv = host->alcor_pci;
+	u8 dat = alcor_read8(priv, AU6601_DATA_PIN_STATE) & ALCOR_VLINES_MASK;
+	bool cmd = alcor_read8(priv, AU6601_OPT) & AU6601_OPT_CMD_LINE_LEVEL;
+
+	return high ? (dat == ALCOR_VLINES_MASK && cmd) : (dat == 0 && !cmd);
+}
+
 static int alcor_card_busy(struct mmc_host *mmc)
 {
 	struct alcor_sdmmc_host *host = mmc_priv(mmc);
 	struct alcor_pci_priv *priv = host->alcor_pci;
+	unsigned char vchk = host->vchk;
 	u8 status;
+
+	/*
+	 * NOTAS 8.1 pasos 3 y 6, solo si se envio CMD11. El nucleo llama aqui
+	 * justo despues de CMD11 (espera "ocupado" = todo en bajo) y despues del
+	 * cambio (ocupado = alguna linea no esta en alto -> -EAGAIN y ciclo de
+	 * alimentacion, es decir, se vuelve a 3,3 V).
+	 */
+	if (vchk != ALCOR_VCHK_NONE) {
+		bool busy;
+
+		host->vchk = ALCOR_VCHK_NONE;
+		if (vchk == ALCOR_VCHK_HIGH && uhs_check_ms)
+			msleep(min(uhs_check_ms, 1000u));
+		alcor_uhs_dump(host, vchk == ALCOR_VCHK_LOW ? "tras CMD11" : "comprobacion en alto (tras la espera uhs_check_ms)");
+		if (vchk == ALCOR_VCHK_LOW)
+			busy = alcor_lines_all(host, false);
+		else
+			busy = !alcor_lines_all(host, true);
+		if (vchk == ALCOR_VCHK_HIGH && !(uhs_win & ALCOR_WIN_STRICT)) {
+			/*
+			 * NOTAS 8.13: a 1,8 V la lectura de 0x84 NO refleja las lineas en este chip
+			 * (la EVO entra en SDR50 y SDR104 con 0x84 leyendo 0x01f0 todo el rato), asi
+			 * que no se usa para decidir: se registra y se sigue; la validacion es el
+			 * tuning (CMD19) y, si falla, el fallback a 3,3 V. uhs_win bit 6 devuelve
+			 * la comprobacion estricta de antes.
+			 */
+			if (busy)
+				dev_info(host->dev,
+					 "alcor-fix: UHS: 0x84=0x%02x%02x tras el cambio a 1,8 V (lineas no en alto): informativo, no se usa para decidir (NOTAS 8.13)\n",
+					 alcor_read8(priv, AU6601_OPT), alcor_read8(priv, AU6601_DATA_PIN_STATE));
+			busy = false;
+			host->uhs_bypass = true;
+			host->uhs_fails = 0;
+		} else if ((vchk == ALCOR_VCHK_LOW) != busy) {
+			host->uhs_fails++;
+		} else if (vchk == ALCOR_VCHK_HIGH) {
+			host->uhs_fails = 0;
+		}
+		if (uhs_diag && ((vchk == ALCOR_VCHK_LOW) != busy || vchk == ALCOR_VCHK_HIGH)) {
+			/* fin de la captura: tras la comprobacion final o al primer fallo */
+			alcor_mmio_rec_dump(host->dev, vchk == ALCOR_VCHK_LOW ? "CMD11 -> fallo tras CMD11" :
+					    "CMD11 -> comprobacion final");
+			alcor_uhs_clkdump(host, "comprobacion final");
+			alcor_uhs_fulldump(host, vchk == ALCOR_VCHK_LOW ? "fallo tras CMD11" : "tras el cambio de tension");
+			alcor_uhs_hidump(host, vchk == ALCOR_VCHK_LOW ? "fallo tras CMD11" : "tras el cambio de tension");
+		}
+		dev_info(host->dev, "alcor-fix: UHS: lineas CMD/DAT0-3 %s tras %s: %s\n",
+			 vchk == ALCOR_VCHK_LOW ? "en bajo" : "en alto",
+			 vchk == ALCOR_VCHK_LOW ? "CMD11" : "el cambio de tension",
+			 (vchk == ALCOR_VCHK_LOW) == busy ? (host->uhs_bypass && vchk == ALCOR_VCHK_HIGH ? "no se usa para decidir (NOTAS 8.13)" : "correcto") : "FALLO");
+		return busy;
+	}
 
 	/* Check whether dat[0:3] low */
 	status = alcor_read8(priv, AU6601_DATA_PIN_STATE);
 
 	return !(status & AU6601_BUS_STAT_DAT_MASK);
+}
+
+/*
+ * alcor-fix, NOTAS.md 8.5 (la rutina de tuning): tuning de la fase de muestreo.
+ * Barre las 16 fases en MMIO 0x86[3:0] con una sola prueba de CMD19 por fase
+ * (el nucleo compara los 64 bytes con el patron estandar en mmc_send_tuning()),
+ * con 0x69 = 0x0c durante el barrido, elige el centro del tramo consecutivo de
+ * fases buenas mas largo (empates: el primero; sin dar la vuelta de 15 a 0) y lo
+ * escribe en 0x86[3:0]; despues restaura 0x69. Windows solo ajusta con reloj
+ * > 50 MHz. No se hace la segunda pasada con ACMD13 de Windows (NOTAS 8.5 paso 3,
+ * PROBABLE) ni re-tuning periodico (Windows no lo tiene): el nucleo puede
+ * pedirlo por su cuenta tras un error CRC.
+ */
+#define ALCOR_TUNE_PHASES	16
+#define ALCOR_TUNE_TIMEOUT_CNT	0x0c
+
+static int alcor_execute_tuning(struct mmc_host *mmc, u32 opcode)
+{
+	struct alcor_sdmmc_host *host = mmc_priv(mmc);
+	struct alcor_pci_priv *priv = host->alcor_pci;
+	int ph, best_start = -1, best_len = 0, run_start = -1, chosen;
+	u8 base, saved_cnt, line[ALCOR_TUNE_PHASES + 1];
+	u16 good = 0;
+	int ret = 0;
+
+	if (mmc->ios.clock <= 50000000)
+		return 0;	/* NOTAS 8.5: solo con reloj > 50 MHz */
+
+	mutex_lock(&host->cmd_mutex);
+	saved_cnt = alcor_read8(priv, AU6601_TIME_OUT_CTRL);
+	base = alcor_read8(priv, AU6601_CLK_DELAY) & 0xf0;
+	alcor_write8(priv, ALCOR_TUNE_TIMEOUT_CNT, AU6601_TIME_OUT_CTRL);
+	host->tuning = true;
+	mutex_unlock(&host->cmd_mutex);
+
+	for (ph = 0; ph < ALCOR_TUNE_PHASES; ph++) {
+		mutex_lock(&host->cmd_mutex);
+		alcor_write8(priv, base | ph, AU6601_CLK_DELAY);
+		mutex_unlock(&host->cmd_mutex);
+
+		if (mmc_send_tuning(mmc, opcode, NULL) == 0)
+			good |= BIT(ph);
+	}
+
+	for (ph = 0; ph <= ALCOR_TUNE_PHASES; ph++) {
+		bool ok = ph < ALCOR_TUNE_PHASES && (good & BIT(ph));
+
+		line[ph] = ph == ALCOR_TUNE_PHASES ? 0 : (ok ? 'X' : '-');
+		if (ok && run_start < 0)
+			run_start = ph;
+		if (!ok && run_start >= 0) {
+			if (ph - run_start > best_len) {
+				best_len = ph - run_start;
+				best_start = run_start;
+			}
+			run_start = -1;
+		}
+	}
+
+	mutex_lock(&host->cmd_mutex);
+	host->tuning = false;
+	alcor_write8(priv, saved_cnt, AU6601_TIME_OUT_CTRL);
+	if (best_len) {
+		chosen = best_start + (best_len - 1) / 2;	/* (inicio + fin) >> 1 */
+		alcor_write8(priv, base | chosen, AU6601_CLK_DELAY);
+		dev_info(host->dev,
+			 "alcor-fix: UHS: tuning CMD%u: fases buenas 0x%04x [%s] (0..15), tramo %d-%d, elegida %d\n",
+			 opcode, good, line, best_start, best_start + best_len - 1, chosen);
+	} else {
+		alcor_write8(priv, base, AU6601_CLK_DELAY);
+		dev_err(host->dev, "alcor-fix: UHS: tuning CMD%u FALLIDO: ninguna de las 16 fases es buena\n",
+			opcode);
+		if (mmc->ios.timing == MMC_TIMING_UHS_SDR104 && !host->no104) {
+			/* SDR104 -> SDR50: el nucleo apaga y reintenta la tarjeta sin el cap SDR104 */
+			host->no104 = true;
+			mmc->caps &= ~MMC_CAP_UHS_SDR104;
+			dev_warn(host->dev, "alcor-fix: UHS: SDR104 sin fase buena: se reintenta en SDR50\n");
+		} else {
+			alcor_uhs_disable(host, "tuning fallido");
+		}
+		ret = -EIO;	/* el nucleo apaga y reintenta; ya sin el cap (SDR104) o sin caps UHS */
+	}
+	mutex_unlock(&host->cmd_mutex);
+
+	return ret;
 }
 
 static bool alcor_cd_raw(struct alcor_sdmmc_host *host)
@@ -1357,10 +1802,15 @@ static void alcor_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	alcor_trace(host->alcor_pci, "request: CMD%u arg=0x%08x", mrq->cmd->opcode,
 		    mrq->cmd->arg);
 
-	/* check if card is present then send command and data */
-	if (alcor_get_cd(mmc))
+	if (mrq->cmd->opcode == SD_SWITCH_VOLTAGE && uhs_tries && host->uhs_fails >= uhs_tries) {
+		dev_warn(host->dev, "alcor-fix: UHS: %u cambios a 1,8 V fallidos (uhs_tries): no se envia CMD11, la tarjeta sigue en High Speed a 3,3 V\n",
+			 host->uhs_fails);
+		mrq->cmd->error = -EOPNOTSUPP;
+		alcor_request_complete(host, 1);
+	} else if (alcor_get_cd(mmc)) {
+		/* check if card is present then send command and data */
 		alcor_send_cmd(host, mrq->cmd, true);
-	else {
+	} else {
 		mrq->cmd->error = -ENOMEDIUM;
 		alcor_request_complete(host, 1);
 	}
@@ -1477,6 +1927,8 @@ static void alcor_power_on_6625(struct alcor_sdmmc_host *host,
 {
 	struct alcor_pci_priv *priv = host->alcor_pci;
 
+	host->vchk = ALCOR_VCHK_NONE;
+	host->clk_cap = false;	/* un encendido nuevo reinicia la tarjeta: sin limite */
 	alcor_aspm_off(priv, "power on");
 	alcor_trace(priv, "power_on: inicio (clock=%u)", ios->clock);
 
@@ -1532,6 +1984,7 @@ static void alcor_set_power_mode(struct mmc_host *mmc, struct mmc_ios *ios)
 
 	switch (ios->power_mode) {
 	case MMC_POWER_OFF:
+		host->vchk = ALCOR_VCHK_NONE;
 		alcor_set_clock(host, ios->clock);
 		/* set all pins to input */
 		alcor_write8(priv, 0, AU6601_OUTPUT_ENABLE);
@@ -1596,6 +2049,9 @@ static void alcor_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 
 	mutex_lock(&host->cmd_mutex);
 
+	host->uhs_mode = !host->clk_cap && (ios->timing == MMC_TIMING_UHS_SDR50 ||
+					    ios->timing == MMC_TIMING_UHS_SDR104) &&
+			 ios->clock > ALCOR_UHS_FALLBACK_HZ;
 	dev_dbg(host->dev, "set ios. bus width: %x, power mode: %x\n",
 		ios->bus_width, ios->power_mode);
 	alcor_trace(host->alcor_pci, "set_ios: power=%u clock=%u bus=%u timing=%u",
@@ -1617,15 +2073,59 @@ static int alcor_signal_voltage_switch(struct mmc_host *mmc,
 				       struct mmc_ios *ios)
 {
 	struct alcor_sdmmc_host *host = mmc_priv(mmc);
+	struct alcor_pci_priv *priv = host->alcor_pci;
+	int ret = 0;
 
 	mutex_lock(&host->cmd_mutex);
 
 	switch (ios->signal_voltage) {
 	case MMC_SIGNAL_VOLTAGE_330:
+		host->vchk = ALCOR_VCHK_NONE;
 		alcor_rmw8(host, AU6601_OPT, AU6601_OPT_SD_18V, 0);
 		break;
 	case MMC_SIGNAL_VOLTAGE_180:
-		alcor_rmw8(host, AU6601_OPT, 0, AU6601_OPT_SD_18V);
+		/*
+		 * NOTAS 8.1 pasos 4-5. El nucleo ya paro el reloj (0x72 = 0) antes de
+		 * llamar aqui: pads Sdr100 para el cambio, DATA_XFER_CTRL (0x83) = 0,
+		 * 1 ms, OPT = 0x01 (byte completo, solo 1,8 V), 1 ms, 0x83 = 0x80.
+		 * Cuando el nucleo reanude el reloj, set_clock() reescribe los pads
+		 * Sdr25 y el reloj de identificacion (como el paso 5 de Windows) y
+		 * despues llama a card_busy() para la comprobacion "todo en alto".
+		 * Diferencia con Windows: este mantiene el reloj ~10 ms parado y
+		 * lo reanuda 10 ms antes de comprobar; el nucleo espera 10 ms parado
+		 * y 1 ms despues. [HIPOTESIS] que el chip tolera ese reparto.
+		 */
+		host->uhs_bypass = false;
+		alcor_write8(priv, 0x43, AU6601_PAD_DRIVE0);
+		alcor_write8(priv, 0x04, AU6601_PAD_DRIVE1);
+		alcor_write8(priv, 0x00, AU6601_PAD_DRIVE2);
+		alcor_write8(priv, 0, AU6601_DATA_XFER_CTRL);
+		msleep(1);
+		alcor_write8(priv, AU6601_OPT_SD_18V, AU6601_OPT);
+		msleep(1);
+		alcor_write8(priv, AU6601_DATA_WRITE, AU6601_DATA_XFER_CTRL);
+		host->last_sel = 0;	/* los pads cambiaron: forzar la reprogramacion del reloj */
+		if ((uhs_win & 1) && host->last_clock)
+			alcor_set_clock(host, host->last_clock);	/* NOTAS 8.9: como Windows, sin dejar 0x72 a 0 */
+		if (uhs_diag) {
+			/* tiempos desde la reanudacion de 0x83: 1, 5, 10 y 20 ms */
+			msleep(1);
+			alcor_uhs_dump(host, "+1 ms del cambio");
+			msleep(4);
+			alcor_uhs_dump(host, "+5 ms del cambio");
+			msleep(5);
+			alcor_uhs_dump(host, "+10 ms del cambio");
+			msleep(10);
+			alcor_uhs_dump(host, "+20 ms del cambio");
+			alcor_uhs_clkdump(host, "+20 ms del cambio (reloj parado por el nucleo)");
+		}
+		host->vchk = ALCOR_VCHK_HIGH;
+		if (!(alcor_read8(priv, AU6601_OPT) & AU6601_OPT_SD_18V)) {
+			dev_err(host->dev, "alcor-fix: UHS: OPT no quedo en 1,8 V\n");
+			host->vchk = ALCOR_VCHK_NONE;
+			host->uhs_fails++;
+			ret = -EIO;	/* el nucleo hace el ciclo de alimentacion (3,3 V) */
+		}
 		break;
 	default:
 		/* No signal voltage switch required */
@@ -1633,7 +2133,7 @@ static int alcor_signal_voltage_switch(struct mmc_host *mmc,
 	}
 
 	mutex_unlock(&host->cmd_mutex);
-	return 0;
+	return ret;
 }
 
 static const struct mmc_host_ops alcor_sdc_ops = {
@@ -1645,6 +2145,7 @@ static const struct mmc_host_ops alcor_sdc_ops = {
 	.request	= alcor_request,
 	.set_ios	= alcor_set_ios,
 	.start_signal_voltage_switch = alcor_signal_voltage_switch,
+	.execute_tuning = alcor_execute_tuning,
 };
 
 static void alcor_timeout_timer(struct work_struct *work)
@@ -1776,6 +2277,20 @@ static void alcor_init_mmc(struct alcor_sdmmc_host *host)
 		 */
 		mmc->caps = MMC_CAP_4_BIT_DATA | MMC_CAP_SD_HIGHSPEED;
 		mmc->caps2 = MMC_CAP2_NO_SDIO | MMC_CAP2_NO_MMC;
+		/*
+		 * Con uhs=50 (o 104) se habilitan SDR12/25/50: ahora si hay
+		 * conmutacion a 1,8 V como Windows (NOTAS 8.1) y tuning (8.5).
+		 */
+		if (uhs == 50 || uhs == 104) {
+			host->uhs_caps = MMC_CAP_UHS_SDR12 | MMC_CAP_UHS_SDR25 | MMC_CAP_UHS_SDR50;
+			if (uhs == 104)
+				host->uhs_caps |= MMC_CAP_UHS_SDR104;
+			mmc->caps |= host->uhs_caps;
+			dev_info(host->dev, "alcor-fix: UHS-I habilitado (SDR12/SDR25/SDR50%s), experimental\n",
+				 uhs == 104 ? "/SDR104" : "");
+		} else if (uhs) {
+			dev_warn(host->dev, "alcor-fix: uhs=%d no valido (0, 50 o 104): UHS desactivado\n", uhs);
+		}
 	} else {
 		mmc->caps = MMC_CAP_4_BIT_DATA | MMC_CAP_SD_HIGHSPEED
 			| MMC_CAP_UHS_SDR12 | MMC_CAP_UHS_SDR25 | MMC_CAP_UHS_SDR50

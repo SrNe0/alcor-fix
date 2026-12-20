@@ -372,3 +372,106 @@ En 18.5 y en el `README.md` afirmé que `alcor` no estaba en el initramfs y que 
 **Regla:** `lsinitrd` sobre `/boot/initramfs-*.img` solo vale con sudo; una salida vacía sin sudo no demuestra nada.
 ### 21.2 Cambios en la documentación
 `README.md` y `dkms/README.md`: `sudo dracut-rebuild` es **obligatorio** (no opcional) tras `dkms install`, tras `dkms remove`/desinstalar, tras instalar o cambiar `/etc/modprobe.d/alcor-fix.conf` y al volver a PIO o a 240 bloques; se explica por qué y se añade la verificación `sudo lsinitrd /boot/initramfs-linux.img | grep alcor` (con sudo). El mismo aviso va en un comentario de `dkms/modprobe-alcor-fix.conf`. Solo documentación: ningún cambio de código ni de versión.
+
+## Vigesimosegunda tanda (rama `uhs`): UHS-I (SDR50), experimental, `uhs=0` por defecto
+
+Fuente: `NOTAS.md` §8 (análisis de `AmPeStorU.sys`, copiado de el análisis local) y el código de Linux. `dkms/` **no se toca** hasta probar en hardware (sigue en 0.3).
+
+### 22.1 Qué se hizo (un commit por punto, en el orden de §8.7)
+1. **Conmutación a 1,8 V** (`alcor_signal_voltage_switch`, `alcor_card_busy`; NOTAS 8.1). El núcleo ya hace: CMD11 → `card_busy` → parar reloj → `start_signal_voltage_switch` → 10 ms → reloj → `card_busy`. Aquí: al enviar CMD11 se arma una comprobación (`vchk`): la primera llamada a `card_busy` exige **CMD y DAT0-3 en bajo** (bit 15 de 0x84, que es el bit 7 del byte 0x85, y bits 3:0 de 0x84); el cambio hace pads Sdr100 (0x43/0x04/0x00), `0x83=0`, 1 ms, **`0x85=0x01`** (byte completo), 1 ms, `0x83=0x80`; la segunda llamada exige **todo en alto**. Cualquier fallo devuelve «ocupado»/`-EAGAIN` o `-EIO`, y el núcleo hace el **ciclo de alimentación** (`power_on_6625` pone OPT=0 = 3,3 V) y repite sin 1,8 V. Los pads vuelven a la banda Sdr25 al reanudar el reloj de identificación (`set_clock` reescribe pads porque `last_sel=0`). Sin CMD11 (`uhs=0`) `card_busy` es el de siempre.
+   - **Diferencia con Windows [HIPÓTESIS que tolera el chip]:** los pads Sdr100 se escriben dentro del cambio, no antes de CMD11 (Linux no tiene gancho ahí), y Windows deja el reloj parado ~2 ms y lo reanuda 10 ms antes de comprobar; el núcleo lo deja parado 10 ms y comprueba 1 ms después de reanudarlo.
+2. **Reloj y pads de SDR50** (NOTAS 8.3): no hizo falta código nuevo; `alcor_set_clock_6625` ya da para 100 MHz `0x72=0x0333`, `0x88=0`, PLL 400 (0x5e35/0x40) y pads 0x22/0x02/0x00. `set_timing`: con UHS activo, a ≤ 25 MHz (SDR12) se borran los bits de flanco de 0x86 como hace Windows (con `uhs=0` no cambia nada).
+3. **`execute_tuning`** (NOTAS 8.5): solo con reloj > 50 MHz. `0x69=0x0c`; para cada fase 0-15 escribe `0x86 = (0x86 & 0xF0) | fase` y hace **una** prueba `mmc_send_tuning()` (CMD19, 64 bytes, patrón estándar); elige el centro `(inicio+fin)>>1` del tramo bueno más largo (empates: el primero, sin dar la vuelta); restaura `0x69`. Timeout de comando 1 s durante el barrido (Windows: `timeout del tuning`). **`dev_info`:** `alcor-fix: UHS: tuning CMD19: fases buenas 0x0ff0 [----XXXXXXXX----] (0..15), tramo 4-11, elegida 7`. Comprobado en seco con un programa en C que contiene el mismo bucle: 11 máscaras (todo bueno, nada, tramos separados, bordes, empates).
+   - No hay la segunda pasada de Windows con ACMD13 (PROBABLE, 8.5 paso 3) ni re-tuning periódico (Windows no lo tiene); el núcleo sí puede pedir re-tuning tras un error CRC.
+4. **Vuelta atrás** (NOTAS 8.3.1 y 8.5): si **ninguna fase** pasa, se quitan los caps UHS y se devuelve `-EIO`; el núcleo apaga y reintenta **sin S18R**, así que la tarjeta acaba en High Speed a 3,3 V. Si hay un **error de E/S** en SDR50 con reloj > 50 MHz (no durante el tuning): se quitan los caps UHS y el **reloj se limita a 50 MHz sin reiniciar la tarjeta** (SDR50 a 50 MHz es válido y no desmonta el sistema de ficheros; `mmc_claim_host` y `mmc_hw_reset` no están al alcance de un driver de host). Es la «reducción de reloj» de Windows, **no** un regreso a 3,3 V: para eso hace falta sacar y meter la tarjeta o recargar el módulo. Al quitar la tarjeta (`cd_work`) los caps UHS se restauran; un encendido nuevo quita el límite de reloj.
+5. **Parámetro `uhs`** (int, 0444, **def. 0**): `50` = SDR12/SDR25/SDR50; `104` = de momento igual que 50 (con aviso); otro valor = desactivado (con aviso). DDR50 y SDR104 siguen fuera de los caps.
+6. **`probar.sh` y `bench.sh`**: muestran el «modo de bus final»: mensajes `new … card` y `alcor-fix: UHS` del journal y, si se puede leer (root), `/sys/kernel/debug/mmc*/ios` (reloj, timing spec, tensión, ancho). `bench.sh` cuenta como error del kernel «UHS desactivado» y «FALLO».
+
+### 22.2 Comprobado en seco (sin cargar módulos, sin sudo)
+- `make` sin avisos tras cada commit; `modinfo` muestra `uhs`; con `uhs` sin definir el único cambio observable en tiempo de ejecución es el `execute_tuning` del ops (el núcleo solo lo llama en modos UHS) y el armado de `vchk` en CMD11 (que el núcleo no envía sin caps UHS).
+- Bucle de selección de fase en un programa de prueba aparte (ver 22.1.3). `bench.sh` en un directorio temporal con `BENCH_FORCE=1` (muestra «modo de bus»); `bash -n` de ambos scripts; fragmento de `probar.sh` con un log falso.
+- **No probado:** nada de esto se ha ejecutado contra el chip.
+
+### 22.3 Procedimiento de pruebas (de menos a más riesgo; todo con la EVO, que tiene copia)
+Ver el mensaje final de la sesión (comandos en orden). Resumen: (1) `probar.sh` con `uhs=50`, use_dma=0 (solo PIO): ¿se detecta «ultra high speed SDR50» y salen las líneas `lineas … correcto` y `tuning`? (2) leer algo pequeño por PIO y comparar; (3) `dma_prueba.sh` con `uhs=50`; (4) `bench.sh`. Si algo falla: volver a `uhs=0`.
+**Tarjeta colgada tras CMD11:** el núcleo ya hace un ciclo de alimentación completo en cada fallo (OPT=0, VDD fuera 100 ms). Si aun así no responde: sacar y meter la tarjeta (el rescan reenciende); si no, `rmmod alcor` (`hw_uninit` corta VDD y pone OPT=0) y cargar de nuevo con `uhs=0`; el reinicio solo si el chip entero no responde (AER/DPC, como en `logs/20261219-130229.txt`).
+
+## Vigesimotercera tanda (rama `uhs`): diagnóstico del fallo «lineas en alto» (log 160734)
+
+Resultado en hardware (EVO, `uhs=50`): CMD11 responde bien (resp0 `0x00000320`) y «en bajo tras CMD11: correcto», pero «en alto tras el cambio»: **FALLO en los 12 intentos**; el núcleo dice «Skipping voltage switch» y monta en High Speed a 3,3 V sin errores ni reinicios. El fallback funciona. Hipótesis del usuario: A) el host no pasó a 1,8 V (¿`Aux18vEn`?), B) se comprueba demasiado pronto, C) 0x84 no tiene los bits donde creemos (si siempre fueran 0, «en bajo» pasaría siempre).
+
+### 23.1 Parámetros nuevos (todos solo con `uhs=50`; los diagnósticos apagados por defecto)
+- **`uhs_diag`** (bool, 0644, def. 0): `dev_info` con 0x84 crudo (16 bits, con CMD y DAT3-0 desglosados), 0x85, 0xf1 y 0xeb: en reposo antes de CMD11, justo tras CMD11, a +1/+5/+10/+20 ms del cambio y en la comprobación final. Añade ~20 ms al cambio. Distingue C (en reposo a 3,3 V las líneas deben leer alto: 0x800F) de A/B.
+- **`uhs_check_ms`** (uint, 0644, **def. 10**, como Windows): espera dentro de `card_busy()` antes de la comprobación «en alto». El núcleo no deja controlarlo (espera 1 ms tras reanudar el reloj), pero llama a `card_busy()` justo en ese punto y en contexto que puede dormir. 0 = sin espera extra.
+- **`uhs_aux18v`** (bool, 0444, def. 0, experimental, solo variante B): pone `0xf1` bit 4 antes del cambio y lo quita al volver a 3,3 V, en cada encendido/apagado y al descargar (solo si lo puso él).
+- **`uhs_tries`** (uint, 0644, def. 3; 0 = el del núcleo): tras N cambios fallidos en la misma tarjeta no se envía CMD11 y se devuelve `-EOPNOTSUPP`. El núcleo reintenta mientras el error sea `-EAGAIN` (10 veces, ~0,5 s cada una = ~5 s); con otro error deja de pedir S18R. [PROBABLE: lo recuerdo del código de `mmc_sd_get_cid`, no he podido verlo aquí; el log dirá si funciona.] El contador se pone a 0 al conseguir un cambio y al quitar la tarjeta.
+
+### 23.2 Qué dice NOTAS de `Aux18vEn` y riesgo de escribirlo
+§2.10: en la variante B, 0xf1 bits 4-7 se copian de 0xeb (bit 3→4); §8.2: la clave `opción de chip: 1,8 V auxiliar` solo alimenta 0xf1 bit 4 (con su bit 7 = «usar mi valor») y **Windows no la consulta para decidir UHS**. Que signifique «1,8 V auxiliar» es **HIPÓTESIS** (solo el nombre). Con 0xeb = 0x00 el bit 4 vale 0 por configuración del chip/firmware. **No hay ningún riesgo conocido** porque nadie lo ha probado a 1; el riesgo desconocido es que 0xeb=0 signifique «la placa no tiene ese suministro» y activarlo lo habilite sin nada conectado (en el peor caso, 1,8 V sin regulación en un pin o ningún efecto). Por eso es de solo-carga (0444), vuelve a 0 y no se usa por defecto.
+
+## Vigesimocuarta tanda (rama `uhs`): descartar el reloj (hipótesis D) y comparar con Windows
+
+### 24.1 Resultado del diagnóstico (log 161156, 3 intentos idénticos)
+Reposo `0x84=0x80ff` (mapeo correcto: descarta C); tras CMD11 `0x00f0` (correcto); a +1/+5/+10/+20 ms y en la comprobación final `0x01f0` (CMD y DAT0-3 bajos, no cambia con el tiempo: descarta B). `uhs_tries=3` funcionó. Matiz: 0x85 es el byte alto de la lectura de 16 bits de 0x84, así que su bit 0 no demuestra el 1,8 V del host; y las muestras de +N ms se tomaban con el reloj parado por el núcleo (`0x72=0`).
+
+### 24.2 Cambios (un commit cada uno; `dkms/` sin tocar; por defecto nada cambia)
+1. **`uhs_diag` ampliado** (`alcor_pci.c` + `alcor.c`, **ABI `alcor-fix-abi-3`**: `probar.sh` carga los dos de `src/`, DKMS sigue en abi-2): registro en un anillo de **todos** los accesos MMIO (lecturas y escrituras, ancho, tiempo en µs y delta) desde que se envía CMD11 hasta la comprobación final o el primer fallo; se vuelca de una vez al final (sin printk durante la captura, para no distorsionar tiempos). Además un volcado `UHS clk` con 0x83, 0x72, 0x88, 0x86, 0x69, 0x70, 0x7a, 0x82, pads y PLL (0x1a5, 0x1a6, 0x1a8, 0x1aa) a +20 ms y en la comprobación final.
+2. **`uhs_win` bit 0** (uint, 0644, def. 0): justo tras `0x83=0x80` del cambio, reprogramar el reloj de identificación (Windows nunca deja 0x72 a 0).
+3. **`uhs_win` bit 1**: pads Sdr100 (0x43/0x04/0x00) **antes** de enviar CMD11, no durante el cambio.
+4. **NOTAS.md 8.9**: tabla paso a paso Windows (desensamblado) frente a Linux, anchos de acceso y respuestas a las preguntas (no hay registro legible de «1,8 V del host» distinto de las líneas; Windows no relee 0x85; escribe 0x85 con 8 bits, igual que Linux).
+
+### 24.3 Diferencias que quedan sin tocar
+Orden 0x72/0x88 (Linux escribe 0x72 y luego 0x88; Windows al revés; mismo valor en 400 kHz y 100 MHz) y 0x83=0x80 antes de cada comando sin datos (Linux no). `uhs_aux18v` sin probar, a petición.
+
+## Vigesimoquinta tanda (rama `uhs`): volcado de Windows en SDR104, 0xF1 y diff automático
+
+### 25.1 Dato nuevo (volcado de BAR0 con el driver de Windows, tarjeta en SDR104, 85/76 MB/s)
+Guardado en `docs/windows-mmio-sdr104-20261219.txt`. Confirma 0x72=0x01B3, 0x88=0x01, pads 43/04/00, 0x86=0xCB. En Windows `0x84/0x85 = FF 81` (líneas en alto, 0x85 bit 0 = 1,8 V), `0x83 = 0x00` en reposo, `0x52 = 0x10`, **`0xF1 = 0x07` (Linux 0x05)**, `0xF8 = 0xEC`.
+
+### 25.2 Análisis de 0xF0/0xF1/0xF8 (NOTAS 8.10)
+Una única escritura a 0xF1 en todo el driver, en la rutina de ajuste inicial de 0xF1, en el arranque y la reanudación (antes de tocar la tarjeta; nunca más). El bit 1 sale de las claves RTD3 `NewDevUseNewPolling`/`OldPolling` (def. OldPolling=1), las mismas que deciden 0xF8=0xEC al entrar en D3: **PROBABLE** que sea la política de RTD3 y no una opción de UHS; que haga falta para UHS es HIPÓTESIS. 0xF0 no se escribe nunca.
+
+### 25.3 Cambios (`dkms/` sin tocar; por defecto nada cambia)
+- **`uhs_f1`** (uint, 0444, def. 0; ej. `0x02`): máscara OR para 0xF1 (solo variante B, nunca otros registros), aplicada en `hw_init` (arranque/reanudación = el punto de Windows). Se restaura el valor original al descargar y cuando `uhs_tries` agota los intentos de 1,8 V; se vuelve a aplicar al quitar la tarjeta. Aviso: Windows nunca lo restaura (el cambio es estático); la restauración la pidió el usuario.
+- **`uhs_diag`**: tras el intento de cambio (o el primer fallo) vuelca 0x10-0xFF con el formato del volcado de Windows y un **diff automático** (`UHS diff 0xNN: linux=… windows=… (xor …)`). **0x00-0x0F no se leen** (punteros/estado de DMA y el FIFO de datos en 0x08). **Nunca se escribe 0x0C**. Comprobado en seco con un programa de prueba que contiene la misma función: formato idéntico, 4 diferencias detectadas en un caso simulado. Diferencias esperables aun sin fallo: 0x52 (Linux 0x04, Windows 0x10), 0xF1, y todo lo que dependa del estado de la tarjeta.
+
+## Vigesimosexta tanda (rama `uhs`): diff de registros frente a Windows (log 164512)
+
+`uhs_f1=0x02` no arregló el cambio a 1,8 V (descartado). Análisis en `NOTAS.md` 8.11: ninguna de las diferencias de configuración es un registro de señalización UHS; las escrituras de Windows que Linux no hace son 0x51 (LED), 0x52 bit 4, 0x53 y 0x54/0x56 (LTR) y 0xB4 (interrupciones de Memory Stick). 0x80 no lo escribe Windows (registro de estado); 0x82 no se toca en el cambio y Windows lo pone a 0x20 solo tras ACMD6 (sin discrepancia); 0x6C/0x6E son por petición.
+
+Nuevos bits de `uhs_win` (todos aplicados en `hw_init`, variante B, restaurados al descargar y al agotar `uhs_tries`, reaplicados al quitar la tarjeta; por defecto 0):
+- **bit 2 (4)**: `0x52 |= 0x10` (Windows escribe 0x14; el bit 2 es un pulso que se borra solo, como lo demuestra que Linux escriba 0x04 y lea 0x00).
+- **bit 3 (8)**: LTR (`0x54=0x9008`, `0x56=0x9005`, config `0x104=0x90059008` si la capacidad LTR está en 0x100, `0x53=0x01`), solo con `DevCtl2.LTR_EN` como Windows.
+- **bit 4 (16)**: `0x51 = 0x03` (LED).
+No se replica 0xB4 (Memory Stick: sin manejador, riesgo de IRQ compartida desatendida). **Nunca se escribe 0x0C.** Combinación más fiel: `uhs=50 uhs_diag=1 uhs_check_ms=10 uhs_f1=0x02 uhs_win=31` (bits 0-4).
+
+Nota: con `uhs_diag` el reloj sigue parado ~+20 ms más por las muestras; con `uhs_win` bit 0 se reprograma justo después de `0x83=0x80`, así que esas muestras ya ven el reloj en marcha. `uhs_win` bit 0 aún no se había probado en hardware cuando se hizo el diff.
+
+## Vigesimoseptima tanda (rama `uhs`): MMIO > 0xFF y configuracion PCI en AmPeStorU.sys
+
+`uhs_win=23` (reloj reprogramado al instante, pads antes de CMD11, 0x52, 0x51), `uhs_f1=0x02` y `uhs_check_ms=10` siguen fallando (log 165254): descartados reloj, tiempos, 0xF1, 0x51, 0x52 y LTR. Hipotesis del usuario: regulador de los pads en 0x100-0x1FF.
+- Analisis (NOTAS 8.12): barrido del desensamblado completo: **las unicas escrituras de Windows a MMIO > 0xFF son 0x1a5/0x1a6/0x1a8/0x1aa (PLL) y no lee nada > 0xFF**; ninguna es candidata a regulador, asi que **no se anade `uhs_win` bit 5**. Las escrituras de Windows al espacio de configuracion PCI son LTR/L1 Substates/ASPM y ocurren en arranque, reanudacion y D3, **no en el camino del cambio a 1,8 V**.
+- **`uhs_diag`** (ahora `int`): `1` vuelca ademas el bloque del PLL 0x1A0-0x1AF tras el intento de cambio (el resto de 0x100-0x1FF sale como `xx`); `2` lee todo 0x100-0x1FF. Motivo: Windows nunca lee esa zona, asi que no se puede garantizar que leerla sea inocua. Probado en seco (programa de prueba con la misma funcion: 16 lecturas con `uhs_diag=1`, 256 con 2). Nunca se escribe 0x0C.
+
+## Vigesimoctava tanda (rama `uhs`): `uhs_win` bit 5, ignorar la comprobacion «en alto»
+
+Diagnostico experimental (def. 0): con `uhs_win` bit 5 (32), si tras el cambio a 1,8 V las lineas leen bajo, `card_busy()` registra 0x84 (`UHS: uhs_win bit5: lineas en BAJO (0x84=0x....)... se IGNORA`) y devuelve exito, asi que el nucleo sigue con la inicializacion UHS (SDR50, CMD19/tuning). Sirve para saber si la lectura de 0x84 a 1,8 V es fiable o si el cambio en realidad funciona. No cuenta como fallo de `uhs_tries`. Si la tarjeta de verdad no conmuto, el tuning (16 fases) o la E/S fallaran y actua el fallback normal (caps UHS fuera, el nucleo apaga y reintenta sin S18R a 3,3 V). La comprobacion «en bajo» tras CMD11 no se toca.
+
+## Vigesimonovena tanda (rama `uhs`): UHS funciona (SDR50); la comprobacion de lineas a 1,8 V deja de decidir
+
+**Resultado en hardware** (`uhs=50 uhs_win=55`, log `20261219-202055.txt`): la EVO entra en SDR50 a 1,8 V; tuning `0xfff3`, elegida 9; `bench.sh` 100 MB: **lectura 39,08 MB/s, escritura 32,46 MB/s** (antes ~21/~17), 3/3 sha256 OK, 0 errores; lectura de 206 MB verificada con `diff`, `fsck` limpio. Conclusion (NOTAS 8.13): el cambio de tension siempre funciono; 0x84 no refleja las lineas a 1,8 V en este chip y nuestra comprobacion abortaba un cambio bueno.
+- `card_busy()`: tras el cambio a 1,8 V ya no se decide con 0x84 (se registra como informativo si lee bajo); valida el tuning y, si falla, el fallback de siempre (caps UHS fuera, 3,3 V). Se mantiene la comprobacion «todo en bajo» tras CMD11. Windows si comprueba `0x84 & 0x800F == 0x800F` a los 10 ms; por que en Linux lee distinto queda como pregunta abierta.
+- `uhs_win`: bit 5 obsoleto (aceptado), **bit 6 (64)** = comprobacion estricta de antes (solo para comparar). Los bits 2-4 solo activan la configuracion de arranque (antes cualquier bit > 3 lo hacia).
+- Por defecto (sin `uhs`) nada cambia.
+
+## Trigesima tanda (rama `uhs`): `uhs=104` (SDR104, experimental)
+
+`uhs=104` anade `MMC_CAP_UHS_SDR104`; reloj 208 MHz, pads, PLL 416, 0x88 y 0x86[7:6] ya los programaban `set_clock`/`set_timing` (NOTAS 8.3). `uhs_mode` (fallback por errores de E/S a 50 MHz) cubre SDR50 y SDR104. Si el tuning de SDR104 no halla fase buena se quita solo el cap SDR104 (el nucleo reinicia la tarjeta y negocia SDR50; `host->no104`, se rearma al quitar la tarjeta). Compila sin avisos; **sin probar en hardware**. No se escribe 0x0C.
+
+## Trigesimoprimera tanda (rama `uhs`): SDR104 validado en hardware
+
+`uhs=104 use_dma=1 max_blk_count=2048`, sin `uhs_f1` ni bits de `uhs_win`, EVO Select U3: tuning `0xfe47` (elegida 12; reproducible al reinsertar; tras resume `0xfe4f`, 12); `bench.sh` 100 MB x6: **lectura 60,0-61,5 MB/s, escritura 46,0-46,4 MB/s**, 18/18 sha256, 0 errores del kernel; copia de 206 MB + `diff` identica; reinsercion y suspend/resume correctos (sigue en SDR104 a 1,8 V). SDR50 minimo (solo `uhs=50`): 39/32 MB/s. Progreso (NOTAS 8.14): PIO 1,35/3,76 -> 0.3 21,2/17,0 -> SDR50 39/32 -> SDR104 60/46; Windows 83/74.
+
+## Trigesimosegunda tanda (rama `uhs`): limpieza para fusionar
+
+Se eliminan `uhs_f1`, `uhs_aux18v` y los bits 2-5 de `uhs_win` (0x52, LTR, 0x51 y la comprobacion ignorada), junto con sus campos y funciones (~200 lineas): no hicieron falta. `uhs_win` queda como diagnostico con los bits 0 (reloj de identificacion justo tras 0x83=0x80), 1 (pads Sdr100 antes de CMD11) y 6 (comprobacion estricta de 0x84). Se mantienen `uhs` (def. 0), `uhs_diag` (def. 0), `uhs_check_ms`, `uhs_tries`. Comportamiento por defecto (uhs=0) sin cambios. Los analisis de NOTAS 8.9-8.12 quedan como documentacion de Windows.

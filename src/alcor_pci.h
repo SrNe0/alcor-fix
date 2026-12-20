@@ -12,7 +12,7 @@
 #include <linux/spinlock.h>
 
 /* alcor-fix: version propia para distinguir estos modulos de los del kernel */
-#define ALCOR_FIX_VERSION			"alcor-fix-0.3"
+#define ALCOR_FIX_VERSION			"alcor-fix-0.4"
 
 /*
  * Version de la interfaz entre alcor_pci y alcor (struct alcor_pci_priv,
@@ -21,7 +21,7 @@
  * distintas falla con un mensaje claro en vez de comportarse de forma rara.
  * Subirla al cambiar esas estructuras o funciones.
  */
-#define ALCOR_FIX_ABI				"alcor-fix-abi-2"
+#define ALCOR_FIX_ABI				"alcor-fix-abi-3"
 extern const char alcor_fix_abi[];
 
 #define ALCOR_SD_CARD 0
@@ -346,6 +346,13 @@ void alcor_write32be(struct alcor_pci_priv *priv, u32 val, unsigned int addr);
 u8 alcor_read8(struct alcor_pci_priv *priv, unsigned int addr);
 u32 alcor_read32(struct alcor_pci_priv *priv, unsigned int addr);
 u32 alcor_read32be(struct alcor_pci_priv *priv, unsigned int addr);
+
+/*
+ * Registro de accesos MMIO (lecturas y escrituras, con ancho y tiempo) para el
+ * diagnostico del cambio a 1,8 V (alcor: uhs_diag). Apagado salvo entre start y dump.
+ */
+void alcor_mmio_rec_start(void);
+void alcor_mmio_rec_dump(struct device *dev, const char *tag);
 
 /* alcor-fix */
 __printf(2, 3)

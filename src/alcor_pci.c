@@ -97,6 +97,70 @@ static void alcor_report_reset(struct alcor_pci_priv *priv, u32 bar0,
 	raw_spin_unlock_irqrestore(&d->lock, flags);
 }
 
+/*
+ * Registro de accesos MMIO (alcor-fix, diagnostico UHS): anillo global pequeno,
+ * sin printk durante la captura para no distorsionar los tiempos. Se escribe
+ * una sola vez por entrada (indice atomico); el volcado se hace al final.
+ */
+#define ALCOR_MMIO_REC_MAX	512
+struct alcor_mmio_ent {
+	u64 ns;
+	u32 val;
+	u16 addr;
+	u8 width;
+	u8 rd;
+};
+static struct alcor_mmio_ent mmio_rec[ALCOR_MMIO_REC_MAX];
+static atomic_t mmio_rec_n = ATOMIC_INIT(0);
+static bool mmio_rec_on;
+
+static inline void alcor_mmio_rec_add(unsigned int addr, u8 width, u8 rd, u32 val)
+{
+	int i;
+
+	if (likely(!READ_ONCE(mmio_rec_on)))
+		return;
+	i = atomic_fetch_add(1, &mmio_rec_n);
+	if (i < ALCOR_MMIO_REC_MAX)
+		mmio_rec[i] = (struct alcor_mmio_ent) {
+			.ns = ktime_get_ns(), .val = val, .addr = addr, .width = width, .rd = rd };
+}
+
+void alcor_mmio_rec_start(void)
+{
+	WRITE_ONCE(mmio_rec_on, false);
+	atomic_set(&mmio_rec_n, 0);
+	WRITE_ONCE(mmio_rec_on, true);
+}
+EXPORT_SYMBOL_GPL(alcor_mmio_rec_start);
+
+void alcor_mmio_rec_dump(struct device *dev, const char *tag)
+{
+	int i, n;
+	u64 t0, prev;
+
+	if (!READ_ONCE(mmio_rec_on))
+		return;
+	WRITE_ONCE(mmio_rec_on, false);
+	n = atomic_read(&mmio_rec_n);
+	dev_info(dev, "alcor-fix: MMIO [%s]: %d accesos%s (t en us desde el primero, +delta)\n", tag, n,
+		 n > ALCOR_MMIO_REC_MAX ? " (anillo lleno: solo los primeros)" : "");
+	if (n > ALCOR_MMIO_REC_MAX)
+		n = ALCOR_MMIO_REC_MAX;
+	if (!n)
+		return;
+	t0 = prev = mmio_rec[0].ns;
+	for (i = 0; i < n; i++) {
+		const struct alcor_mmio_ent *e = &mmio_rec[i];
+
+		dev_info(dev, "alcor-fix: MMIO t=%8llu +%-7llu %s%-2u 0x%03x %s 0x%0*x\n",
+			 (e->ns - t0) / 1000, (e->ns - prev) / 1000, e->rd ? "R" : "W", e->width,
+			 e->addr, e->rd ? "->" : "<-", e->width / 4, e->val);
+		prev = e->ns;
+	}
+}
+EXPORT_SYMBOL_GPL(alcor_mmio_rec_dump);
+
 /* Comprobacion barata tras una escritura: solo BAR0. */
 static void alcor_after_write(struct alcor_pci_priv *priv, unsigned int addr,
 			      u8 width, u32 val)
@@ -104,6 +168,8 @@ static void alcor_after_write(struct alcor_pci_priv *priv, unsigned int addr,
 	struct alcor_dbg *d = priv->dbg;
 	unsigned long flags;
 	u32 bar0;
+
+	alcor_mmio_rec_add(addr, width, 0, val);
 
 	/* sin trace nadie lee el anillo: no pagar spinlock + ktime en cada escritura */
 	if (!d || !trace)
@@ -235,19 +301,28 @@ EXPORT_SYMBOL_GPL(alcor_write32be);
 
 u8 alcor_read8(struct alcor_pci_priv *priv, unsigned int addr)
 {
-	return readb(priv->iobase + addr);
+	u8 v = readb(priv->iobase + addr);
+
+	alcor_mmio_rec_add(addr, 8, 1, v);
+	return v;
 }
 EXPORT_SYMBOL_GPL(alcor_read8);
 
 u32 alcor_read32(struct alcor_pci_priv *priv, unsigned int addr)
 {
-	return readl(priv->iobase + addr);
+	u32 v = readl(priv->iobase + addr);
+
+	alcor_mmio_rec_add(addr, 32, 1, v);
+	return v;
 }
 EXPORT_SYMBOL_GPL(alcor_read32);
 
 u32 alcor_read32be(struct alcor_pci_priv *priv, unsigned int addr)
 {
-	return ioread32be(priv->iobase + addr);
+	u32 v = ioread32be(priv->iobase + addr);
+
+	alcor_mmio_rec_add(addr, 32, 1, v);
+	return v;
 }
 EXPORT_SYMBOL_GPL(alcor_read32be);
 

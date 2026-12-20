@@ -217,7 +217,7 @@ Diferencias con Linux (`alcor_set_power_mode`, MMC_POWER_ON):
 ### 2.7 Cambio de tensión (CMD11)
 
 Windows, después de la respuesta de CMD11:
-1. Comprueba que MMIO 0x84 (DATA_PIN_STATE) & 0x800F ≠ 0; si no, error.
+1. Comprueba que MMIO 0x84 (DATA_PIN_STATE) & 0x800F **== 0** (CMD y DAT0–3 en bajo tras la R1 de CMD11); si no, error. **(Corregido: este punto decía «≠ 0»; ver el ensamblador en §8.1.)**
 2. **MMIO 0x83 = 0** (para SDCLK) → 1 ms → **MMIO 0x85 = 0x01** (1,8 V) → 1 ms → MMIO 0x83 = 0x80 (reanuda) → reloj de identificación → 10 ms.
 3. Exige **(MMIO 0x84 & 0x800F) == 0x800F**, es decir, CMD y DAT0–3 en alto.
 
@@ -452,7 +452,402 @@ Ordenada por probabilidad de arreglar cada síntoma. En cada uno, el criterio de
 
 ---
 
-## 8. Dudas abiertas
+## 8. UHS-I (SDR50, SDR104, DDR50): análisis de AmPeStorU.sys
+
+Alcance: solo lectura del binario (descompilación de Ghidra de `análisis local, no incluido` y, donde se indica,
+desensamblado con `objdump`). Todo está descrito con mis palabras; no se copia código. Direcciones = VA de la imagen
+(base 0x140000000). Nivel de confianza en cada punto: **[SEGURO]** (leído directamente, y comprobado en el
+ensamblador cuando se dice), **[PROBABLE]** (la lectura es clara pero el significado de algún campo es
+deducido), **[HIPÓTESIS]** (inferencia sin comprobar), **[NO DETERMINADO]**.
+
+### 8.0 Mapa de funciones (módulo `sd.c` salvo indicación; la rutina de programación del reloj de SD, la rutina de selección del perfil de PLL 400/416 y la rutina de ajuste inicial de 0xF1 no tienen cadenas que revelen su módulo)
+
+| VA | Qué hace | Conf. |
+|---|---|---|
+| la rutina de enumeración completa de la tarjeta SD | Enumeración/reinicio completo de la tarjeta SD: apagado, encendido, CMD8, ACMD41, CMD11, CMD2/3/9/7, SCR, ancho de bus, modo de velocidad, tuning y reintentos con reloj reducido | seguro |
+| la rutina de CMD8 | CMD8 (arg 0x1AA; espera eco 0xAA) | seguro |
+| el bucle de ACMD41 / el bucle de CMD55/ACMD con RCA | Bucle de ACMD41 / CMD55 con RCA | seguro |
+| la rutina de CMD11 y cambio a 1,8 V | **CMD11 y conmutación a 1,8 V** | seguro |
+| la rutina «poner reloj de SD» | «Poner reloj de SD» (kHz): elige pads por banda y llama a la rutina de programación del reloj de SD | seguro |
+| la rutina de programación del reloj de SD | Codifica 0x72 / 0x88 y el bit X2 a partir de los MHz | seguro |
+| la rutina de selección del perfil de PLL 400/416 | Elige el perfil de PLL 400/416: escribe 0x1a6 y 0x1aa | seguro |
+| la rutina de CMD6 genérico | CMD6 genérico (consulta o conmutación de un grupo de funciones) | seguro |
+| la rutina de selección del modo de velocidad | Selección del modo de velocidad (CMD6 grupo 1), reloj elegido y 0x86 \|= 0xC0 | seguro |
+| la rutina de CMD6 del grupo 3 / la rutina de CMD6 del grupo 4 | CMD6 grupo 3 (intensidad de excitación, opcional) / grupo 4 (límite de corriente) | probable |
+| la rutina de tuning | **Tuning**: barrido de 16 fases en MMIO 0x86 | seguro |
+| la prueba de tuning por CMD19 | Una prueba de tuning por CMD19 (bloque de 64 B, comparado con el patrón) | seguro |
+| la prueba alternativa de tuning (ACMD13) | Prueba alternativa de tuning: CMD55 + comando 13 (ACMD13, estado SD de 64 B) | probable |
+| la rutina de reducción de reloj tras error | Reduce el reloj según tabla y vuelve a llamar a la rutina de enumeración completa de la tarjeta SD tras un error de E/S | seguro |
+| la rutina de apagado de la tarjeta / la rutina de encendido de la tarjeta | Apagado (0x7a, 0x70, 0x85=0 + espera) / encendido (0x70, 20 ms, 0x7a, 0x83=0x80, espera) | seguro |
+| la rutina de envío de comando con espera / la rutina de elección del temporizador de comando | Envío de un comando con su espera / elección del temporizador de comando | seguro |
+| la rutina de lectura de la configuración (`ext.c`) | Lee de la clave de registro los parámetros `claves de configuración de SD` y fija sus valores por defecto | seguro |
+
+### 8.1 Cambio de tensión (CMD11): secuencia exacta
+
+Precondiciones, en orden (la rutina de enumeración completa de la tarjeta SD):
+1. **CMD8** con argumento 0x1AA. Si la tarjeta contesta con el eco correcto, ACMD41 se manda con el argumento
+   **0x51FC0000** = HCS (bit 30) + XPC (bit 28) + **S18R (bit 24)** + ventana de tensión 0xFC0000. Si CMD8 falla (tarjeta
+   v1 o no SD), el argumento es 0x00FC0000: **sin S18R, no hay UHS**. [SEGURO] (no hay ninguna otra condición
+   para pedir S18R: ni el registro `sin modo UHS` ni los bits del chip lo impiden en este punto).
+2. Con la respuesta de ACMD41, Windows intenta 1,8 V solo si **CCS (bit 30) = 1 y S18A (bit 24) = 1**, y además
+   `sin modo UHS` = 0 y el indicador interno de reintento está a 0 (ver «Qué hace si falla»). [SEGURO]
+3. **Pads** de la banda Sdr100 en MMIO 0x7b/0x7c/0x7d (con el INF **0x43 / 0x04 / 0x00**) *antes* de CMD11, con el reloj
+   todavía de identificación. Marca internamente «UHS activo». [SEGURO]
+
+Secuencia de la rutina de CMD11 y cambio a 1,8 V:
+1. Envía **CMD11** (índice 0x0B, argumento 0, respuesta R1) con el reloj de identificación. Si la orden falla → error. [SEGURO]
+2. Tras la respuesta espera 20 µs (`retardo entre comandos de inicialización (µs)`) porque el reloj es de identificación; el resto de
+   comandos siempre esperan, y solo CMD11 depende de `retardo en el cambio de tensión` (= 1 por defecto, así que espera). [SEGURO]
+3. Lee **MMIO 0x84 (16 bits)** y exige **(0x84 & 0x800F) == 0**: CMD (bit 15) y DAT0–3 (bits 3:0) **en bajo**, que es lo que
+   hace la tarjeta tras la R1 de CMD11. Si no, error. **[SEGURO, comprobado en ensamblador, la comprobación de la R1 de CMD11: `test` + `je`]**.
+   **Corrección:** el §2.7 original decía «≠ 0»; es al revés.
+4. **MMIO 0x83 = 0** (parar SDCLK) → espera **1 ms** → **MMIO 0x85 = 0x01** (escritura del byte completo, sin
+   lectura-modificación; 1,8 V) → espera **1 ms** → **MMIO 0x83 = 0x80** (reanuda SDCLK). [SEGURO]
+5. Vuelve a poner el **reloj de identificación** (la rutina «poner reloj de SD» con 1 kHz): pads de la banda ≤ 50 MHz (0x01/0x00/0x00; es decir,
+   los pads Sdr100 del paso 3 solo duran durante el CMD11), PLL perfil 400, 0x72 = 0xC701, 0x88 = 0. Espera **10 ms**. [SEGURO]
+6. Lee 0x84 y exige **(0x84 & 0x800F) == 0x800F** (CMD y DAT0–3 en alto). Si no, error. [SEGURO]
+7. Sigue la enumeración a 1,8 V y reloj de identificación: CMD2, CMD3, CMD9, CMD7, SCR, ACMD6 (4 bits; 0x82 = 0x20), etc.
+
+Cómo se para y reanuda el reloj: **solo con MMIO 0x83** (0 = parado, 0x80 = en marcha); en la rampa de tensión no se toca
+0x72 hasta el paso 5. [SEGURO] Windows no mide la rampa: confía en los 1 ms + 1 ms + 10 ms.
+
+Qué hace si falla (cualquier error de CMD11 o de las dos comprobaciones de 0x84) [SEGURO en la lógica, PROBABLE en los
+límites exactos]:
+- Anota el error y pone el indicador de reintento a 2.
+- **Ciclo de alimentación completo:** 0x7a &= ~1, 0x70 &= ~1, **0x85 = 0** (vuelta a 3,3 V) y espera `retardo de apagado de SD`
+  (10 ms por defecto) (la rutina de apagado de la tarjeta).
+- Si `reducir el reloj tras un error de inicialización` = 1 (por defecto) y la tarjeta sigue presente, pone el indicador a 1 («sin UHS») y repite
+  toda la inicialización desde el encendido (§2.6): ACMD41 sigue pidiendo S18R, pero ya **no se envía CMD11**, así que la
+  tarjeta queda a 3,3 V y acaba en High Speed (50 MHz). Hasta 3 a 10 reintentos según la banda de la tabla de reducción
+  (8.3).
+
+### 8.2 ¿Quién genera el 1,8 V? ¿Cuándo desactiva Windows UHS?
+
+- **No hay en el driver ninguna interfaz de placa:** el binario no importa nada de ACPI, no llama a `_DSM`/`_PS0`, no usa
+  GPIO ni reguladores; las únicas llamadas al sistema son IRP de configuración PCI, de energía (`PoCallDriver`,
+  `PoRequestPowerIrp`) y el registro. El único mando de tensión es **MMIO 0x85 bit 0** (todo el byte: solo se escribe 0 o 1;
+  nunca los bits 1, 2, 3, 4 ni 7). [SEGURO]
+- **[PROBABLE]** El nivel de señal de 1,8 V lo genera el propio chip (regulador interno) y el driver no tiene forma de saber
+  si la placa lo soporta; **no existe una consulta previa**. La forma de «descubrirlo» es probar CMD11 y, si las líneas no
+  responden como se espera, volver a 3,3 V con ciclo de alimentación (8.1). No he encontrado ningún registro, fusible,
+  campo ACPI ni `_DSM` que lo indique.
+- **Opción de chip `opción de chip: 1,8 V auxiliar`** (clave de registro; no está en el INF): en la rutina la rutina de ajuste inicial de 0xF1 (escribe 0xf1 y 0x52) los bits de configuración **MMIO 0xeb** se copian a **MMIO 0xf1** (variante B): 0xeb bit 3 →
+  0xf1 bit 4; la clave puede forzar ese bit si su bit 7 está puesto. El nombre sugiere «1,8 V auxiliar habilitado»
+  [HIPÓTESIS sobre el significado]. **No se usa para decidir UHS.** En este equipo 0xeb = 0x00 (log de arranque), así que
+  0xf1 bit 4 = 0 (0xf1 = 0x05) y aun así la lógica de Windows pediría UHS.
+- **Cuándo Windows no usa UHS** [SEGURO salvo indicación]:
+  1. `sin modo UHS` ≠ 0 (clave; no está en el INF).
+  2. CMD8 no válido (tarjeta v1/MMC): no se pide S18R.
+  3. La tarjeta no contesta S18A o CCS en ACMD41 (tarjetas no UHS-I).
+  4. Un fallo de CMD11/tensión (8.1) deja el modo «sin UHS» durante esa inicialización; se reevalúa en la siguiente.
+  5. `desactivar 200 MHz` ≠ 0 (clave; no está en el INF) quita SDR104 pero mantiene SDR50.
+  6. `forzar 50 MHz en CPRM` ≠ 0 limita el reloj a ~50–60 MHz en las órdenes CPRM (por defecto 0; irrelevante para datos normales).
+  7. `forzar PIO` ≠ 0 apaga el DMA, no UHS.
+  Con el INF de este equipo ninguna de esas claves está presente: **Windows usaría SDR104 con una tarjeta que lo soporte**.
+
+### 8.3 Relojes (SDR50, SDR104, DDR50)
+
+Selección del modo (la rutina de selección del modo de velocidad, tras CMD6 de consulta del grupo 1; los bits de soporte son los del estado de CMD6):
+- Si hay UHS activo y la tarjeta soporta SDR50 → modo 2 (**100 000 kHz**, `reloj de SDR50`).
+- Si además `desactivar 200 MHz` = 0 y soporta SDR104 → modo 3 (**208 000 kHz**, `reloj de SDR100` 0x32C80).
+- Si `desactivar 200 MHz` ≠ 0 y `habilitar DDR50` ≠ 0 y soporta DDR50 → modo 4. Por defecto `EnableDdr50` = 0. 
+- High Speed (SDR25) → modo 1 (**50 000 kHz**, `reloj de SDR25`).
+- Después de CMD6 comprueba en el estado devuelto que el modo conmutado es el pedido (byte 16, nibble bajo).
+Preferencia: SDR104 > SDR50 > High Speed. [SEGURO]
+
+Valores de registro resultantes con el INF (recalculados con la tabla de la rutina de programación del reloj de SD y las bandas de la rutina «poner reloj de SD»; supongo la
+familia 6625 con X2 activo, §2.4):
+
+| Modo | MHz | MMIO 0x72 | MMIO 0x88 | PLL 0x1a6 / 0x1aa | MMIO 0x86 bits 7:6 | Pads 0x7b / 0x7c / 0x7d | Tuning |
+|---|---|---|---|---|---|---|---|
+| High Speed (SDR25) | 50 | 0x0011 | 0 | 0x5e35 / 0x40 (perfil 400) | 11 (25 < f ≤ 130 MHz) | 0x01 / 0x00 / 0x00 | no |
+| **SDR50** | 100 | **0x0333** (0x0331 sin X2) | 0 | 0x5e35 / 0x40 | 11 | **0x22 / 0x02 / 0x00** (banda 50–100 MHz, 100 000 incluido) | **sí** |
+| **SDR104** | 208 | **0x01B3** (0x01B1 sin X2) | **1** | **0x6e98 / 0x40** (perfil 416) | 11 con `modo de temporización de 200 MHz`=1 (INF); si no, 00 | **0x43 / 0x04 / 0x00** | **sí** |
+| DDR50 | (ver nota) | — | — | — | — | — | no |
+
+Notas:
+- Byte bajo de 0x72 = fuente | 0x01 (enable) | 0x02 (X2 si f ≥ 60 MHz y la familia lo permite); byte alto = divisor − 1. Fuente
+  0x30 = PLL (400 MHz): 400/4 = 100 MHz; fuente 0xB0 (OVER_CLK + PLL) con el PLL a 416 MHz: 416/2 = 208 MHz. [SEGURO la
+  codificación; PROBABLE la interpretación física]
+- Perfil de PLL (la rutina de selección del perfil de PLL 400/416): se elige por frecuencia: **< 208 MHz → 400** (0x1a6 = `contador inicial del PLL (perfil 400)` 0x5e35, 0x1aa =
+  `selección SDM del PLL (perfil 400)` 0x40); **≥ 208 MHz → 416** (0x1a6 = `contador inicial del PLL (perfil 416)` = **0x6e98** con el INF, 0x1aa =
+  `selección SDM del PLL (perfil 416)` = **0x40**). Se escriben **inmediatamente antes** de 0x72 y en cada cambio de reloj. [SEGURO]
+- `SSC del PLL habilitado` (INF = 1) → **0x1a5 = 0x03** (0x06 si está a 0) y `paso del contador del PLL` (INF 0x2de4) → **0x1a8**: se
+  escriben **una vez** en START y RESUME, no por frecuencia. No cambian al ir a UHS. [SEGURO]
+- Un reloj pedido de 194 a 207 MHz (escalón «194 000» de la tabla de 8.3.1) usa fuente 0x30, divisor 2 y 0x88 = 1 con el PLL
+  en perfil 400: 200 MHz reales. [SEGURO]
+- **DDR50:** Windows lo trata como modo 4 con el reloj de `reloj de SDR50` (100 MHz, que no es el de DDR50, 50 MHz), nunca
+  escribe el bit DDR de MMIO 0x85 (bit 1) ni cambia nada más, y está desactivado por defecto. **[HIPÓTESIS]** que el DDR50
+  de este driver está sin terminar o sin validar en este chip; **no hay una receta fiable** para DDR50 en estos datos.
+- **8.3.1 Reducción de reloj tras un error** (la rutina de reducción de reloj tras error, tablas en .rdata la primera tabla de reducción de reloj y la segunda tabla de reducción de reloj): se baja al siguiente valor
+  menor de la lista **208 000 → 194 000 → 130 000 → 100 000 → 80 000 → 60 000 → 50 000 → 40 000 → 25 000 → 20 000 → 10 000 → 0**,
+  se apagan y vuelven a inicializar y se vuelve a hacer tuning si procede. Con `reducir el reloj tras un error de E/S` = 1 (por defecto)
+  también en errores de E/S. Los topes por arriba (`modo SDR25/50/100Clock`) pasan al límite impuesto. [SEGURO]
+
+### 8.4 Pads
+
+- Valores: `pad drive 0/1/2 de SD por banda` por banda (Sdr25, Sdr50, Sdr100) → **0x7b, 0x7c, 0x7d** (byte completo). Con el INF: Sdr50 =
+  0x22/0x02/0x00; Sdr100 = 0x43/0x04/0x00; Sdr25 = 0x01/0x00/0x00. [SEGURO]
+- Cuándo se aplican (la rutina «poner reloj de SD»): **en cada cambio de reloj**, *antes* de escribir PLL, 0x88 y 0x72, según la banda del reloj
+  pedido: ≤ 50 000 kHz → Sdr25; 50 001–100 000 → Sdr50; > 100 000 → Sdr100. Además, Sdr100 se escribe **una vez por separado antes de
+  CMD11** (8.1 paso 3) y se revierte al poner el reloj de identificación. [SEGURO]
+- Significado de los nibbles: [NO DETERMINADO] (§2.2).
+
+### 8.5 Tuning (CMD19)
+
+Solo se hace si el reloj elegido es **> 50 000 kHz** (SDR50 y SDR104; no en High Speed a 50 MHz). Lo hace la rutina de enumeración completa de la tarjeta SD, y
+**solo ahí** (ver re-tuning). [SEGURO]
+
+Procedimiento (la rutina de tuning):
+1. Marca «tuning en curso» (afecta al temporizador de comandos: **1 s** por comando, `timeout del tuning`, en vez de 5 s / 20 s) y
+   escribe **MMIO 0x69 = 0x0C** (contador de timeout hardware reducido; el valor normal es 0x7d). [SEGURO]
+2. Para **cada una de las 16 fases (0 a 15)**: escribe **MMIO 0x86** conservando el nibble alto y con el nibble bajo = fase,
+   y hace **una** prueba: **CMD19** (bloque de 64 bytes, 1 bloque, ancho 4 bits) y compara los 64 bytes recibidos con el
+   patrón de tuning estándar de SD (los dos grupos de 32 bytes `FF0FFF00 FFCCC3CC C33CCCFF FEFFFEEF FFDFFFDD FFFBFFFB BFFF7FFF
+   77F7BDEF`, guardado en la constante de tuning). Si hay error de comando, reinicia (CMD12 + 0x83 = 0, la rutina de reinicio de comando) y cuenta la fase como mala;
+   si los datos no coinciden, mala. Una sola prueba por fase, sin repeticiones. [SEGURO]
+3. Si ninguna de las 16 pasa con CMD19, **repite las 16 fases con un método alternativo**: CMD55 + el comando 13 (ACMD13,
+   estado SD de 64 bytes) y vale cualquier respuesta sin error. [PROBABLE: cuál es el comando exacto]
+4. Con el mapa de fases buenas/malas elige el **tramo más largo de fases consecutivas buenas** (si hay un tramo abierto
+   al llegar a la fase 15 lo cierra en 15; **no considera que el tramo dé la vuelta** de la 15 a la 0) y escribe como nibble
+   bajo de 0x86 la **fase central** `(inicio + fin) >> 1`. [SEGURO]
+5. Restaura **MMIO 0x69** al valor normal (`contador de timeout de hardware` = 0x7d). Si no hubo ninguna fase buena, error («fallo de tuning»,
+   indicador propio) y se aplica la reducción de reloj de 8.3.1. [SEGURO]
+- **Registro de fase:** MMIO 0x86 bits 3:0 (`AU6601_CLK_DELAY`). Los bits 7:6 son el modo de flanco (§2.5) y se fijan
+  antes: tras CMD6, `|= 0xC0` si `ajustes de alta velocidad a 50/100/200 MHz` (todas 1); y antes de cambiar el reloj final, f > 130 MHz →
+  `modo de temporización de 200 MHz`=1 ? `|= 0xC0` : `&= 0x3F`; 25 < f ≤ 130 MHz → `|= 0xC0`; f ≤ 25 MHz → `&= 0x3F`. [SEGURO]
+- **Re-tuning periódico: no existe.** El tuning solo se hace dentro de la inicialización completa. Un error de E/S (con
+  `reducir el reloj tras un error de E/S`) dispara la rutina de reducción de reloj tras error → reduce el reloj y reinicia la tarjeta, lo que repite el tuning. No hay
+  temporizador de re-tuning ni re-tuning por CRC/temperatura. [SEGURO que no hay otro llamador; PROBABLE que no exista otro
+  mecanismo en otro módulo]
+
+### 8.6 Otras cosas que cambian con UHS
+
+Orden completo de «subir a UHS» en la rutina de enumeración completa de la tarjeta SD (tras CMD11 y la enumeración) [SEGURO]: ACMD6 (4 bits, 0x82 = 0x20) → CMD6
+grupo 3 (intensidad, solo si `intensidad de excitación` ≠ 0, por defecto no se hace) → CMD6 grupo 4 (límite de corriente: elige
+la función más alta que la tarjeta declara entre 1 y 3; solo si la tarjeta es SDHC/SDXC) → CMD6 grupo 1 (modo) →
+normalizar 0x86 (bits 7:6) → **pads → PLL → 0x88 → 0x72** (la rutina «poner reloj de SD») → si f > 50 MHz: 0x69 = 0x0C, tuning, 0x69 = 0x7D → CMD16
+(bloque de 512) solo si no es SDHC/SDXC.
+- **Temporizadores de comando** (la rutina de elección del temporizador de comando): 5 s (`timeout de E/S corta`), 20 s para transferencias largas (`timeout de E/S larga`; el umbral es
+  `sectores de transferencia larga` = 256 sectores [PROBABLE]), 1 s durante el tuning. Retardo de 20 µs tras comando solo al reloj de identificación. [SEGURO]
+- **0x74:** no cambia con UHS (es la lectura de protección contra escritura). **DMA e interrupciones:** no he encontrado
+  nada específico de UHS en el camino de datos; el modo de página/ADMA es el mismo. [PROBABLE; no he revisado el ISR a fondo]
+- **X2 (bit 0x02 de 0x72, f ≥ 60 MHz):** en una familia de chips distinta (la que no activa 0xeba) Windows lo activa/desactiva por
+  petición según la dirección de la transferencia (la rutina de ajuste de la petición según la dirección); en la familia que nos ocupa se fija al programar el reloj.
+  [PROBABLE]
+- **Tamaño máximo de petición de Windows** (relevante para la fase de peticiones): `longitud máxima de transferencia de disco` por defecto
+  **0x80000 (512 KiB)**, recortado a ese máximo y alineado a 512; se entrega como `MaximumTransferLength` del descriptor de adaptador
+  de almacenamiento junto con `MaximumPhysicalPages` = (longitud >> 12) + 1 = 129 (la rutina de ioctl de transferencia directa, `ioctl.c`). Es decir, **Windows nunca manda
+  más de 512 KiB por petición**; Linux con `max_blk_count` = 2048 (1 MiB) supera lo que Windows demuestra. [SEGURO]
+
+### 8.7 Lista priorizada para Linux y lo que no se pudo determinar
+
+Orden propuesto, SDR50 primero (cada paso se puede probar aislado; el bloque de 8.1 es el de más riesgo):
+1. **Señalar el soporte UHS al núcleo solo para SDR12/SDR25/SDR50** (`MMC_CAP_UHS_SDR12|SDR25|SDR50`, y `MMC_CAP2_` que
+   proceda) manteniendo SDR104 y DDR50 fuera. Hoy están todos desactivados.
+2. **Conmutación de tensión como Windows** (`start_signal_voltage_switch` y `card_busy`): leer **MMIO 0x84 de 16 bits**
+   (incluir el bit 15 de CMD), pads Sdr100 antes de CMD11, parar SDCLK con **0x83 = 0**, 1 ms, escribir **0x85 = 0x01**, 1 ms,
+   0x83 = 0x80, reloj de identificación con pads Sdr25, 10 ms, y comprobar «todo alto». En Linux el núcleo ya sondea con
+   `card_busy` y, si falla, hace el ciclo de alimentación y reinicia sin 1,8 V (equivalente al «sin UHS» de Windows). Hay que
+   asegurarse de que `set_ios` en el apagado deja 0x85 = 0 (ya lo hace el encendido de la familia 6625).
+3. **Reloj de SDR50** (100 MHz): 0x72 = 0x0333, 0x88 = 0, PLL 400, pads 0x22/0x02/0x00 y 0x86 bits 7:6 = 11. Probable que ya
+   salga de las tablas actuales de `alcor_set_clock_6625` (comprobarlo, sin código nuevo).
+4. **`execute_tuning`** (CMD19, 16 fases en 0x86[3:0], 0x69 = 0x0C durante el tuning, tramo central más largo, restaurar 0x69).
+   Linux no tiene ningún `execute_tuning` en `alcor.c` (7.3.9), y `mmc_execute_tuning()` del núcleo da por bueno el tuning si
+   el anfitrión no lo implementa: **sin este paso SDR50/SDR104 funcionarían a ciegas con la fase por defecto**. El núcleo
+   ofrece `mmc_send_tuning()` para la parte de CMD19 y decide por sí mismo en qué modos pide tuning.
+   Hay que comprobar que la ruta PIO de 64 bytes funciona (bloques < 512 B).
+5. **Reintentos**: si el tuning falla o hay errores CRC, bajar a High Speed (equivale a la tabla de reducción de 8.3.1;
+   el núcleo de SD no lo hace solo).
+6. **SDR104 después**: 208 MHz (0x72 = 0x01B3, 0x88 = 1, PLL 416 con 0x1a6 = 0x6e98 y 0x1aa = 0x40, pads 0x43/0x04/0x00),
+   0x86 bits 7:6 = 11 (con `modo de temporización de 200 MHz` = 1), mismo tuning, ya con más margen de error por ser 208 MHz. Probar primero con un `max_blk_count` bajo.
+7. **DDR50**: no hay datos suficientes (ver arriba); dejarlo fuera.
+
+**No se pudo determinar:**
+- La fuente real del 1,8 V (chip o placa) y el significado exacto de `opción de chip: 1,8 V auxiliar` / MMIO 0xeb bit 3 / 0xf1 bit 4.
+- El significado fino de MMIO 0x86 bits 3:0 (se usa como fase de muestreo por el barrido de 16 valores; no está claro si 0 es
+  adelanto o retraso, ni la unidad), de 0x86 bits 7:6 por separado, y de los nibbles de los pads.
+- El significado de 0x88 y de 0x1a6 / 0x1aa más allá de los valores que usa Windows.
+- Cómo se completa DDR50 (si es que funciona en este chip).
+- Si algún otro módulo (ISR, gestión de energía, DMA) cambia algo según el modo UHS; no lo he buscado exhaustivamente.
+- El efecto de 0x69 = 0x0C en el tiempo de espera de datos (solo se ve que se reduce durante el tuning).
+- El límite real del hardware para la longitud de transferencia (nada en este binario lo acota más allá de los 512 KiB de Windows).
+
+---
+
+### 8.9 Secuencia de CMD11: Windows frente a Linux (tras el log 161156)
+
+Resultado en hardware con `uhs=50`: en reposo 0x84 = 0x80FF (CMD y DAT en alto: el mapeo del bit 15 y de los bits 3:0 es correcto); tras CMD11
+0x00F0 (bajo, correcto); tras el cambio (+1, +5, +10, +20 ms **y** en la comprobación final) 0x01F0 = CMD y DAT0-3 **siguen bajos**. Hay que tener
+en cuenta que las muestras de +N ms se toman con el reloj parado por el núcleo (0x72 = 0), y que 0x85 **es** el byte alto de la lectura de 16 bits
+de 0x84 (su bit 0 es el propio bit de 1,8 V, no una línea).
+
+Orden de accesos MMIO, de CMD11 a la comprobación final. Windows: desensamblado de la rutina de CMD11 y cambio a 1,8 V, la rutina de envío de comando (envío de comando), la rutina «poner reloj de SD» y la rutina de programación del reloj de SD
+[SEGURO]. Linux: código de `alcor.c` de esta rama.
+
+| # | Windows | Linux (uhs=50, uhs_win=0) | Diferencia |
+|---|---|---|---|
+| 0 | **Antes** de CMD11 (en la rutina de enumeración completa de la tarjeta SD): pads Sdr100 0x7b/0x7c/0x7d = 0x43/0x04/0x00 (8 bits), reloj de identificación en marcha | Pads Sdr25 (0x01/0x00/0x00) | **Pads distintos durante CMD11** → `uhs_win` bit 1 |
+| 1 | Comando sin datos: `0x83 = 0x80` (8), `0x23 = 0x4B` (8), `0x24 = arg` (32, big-endian), `0x81 = 0x60` (8) | `0x23 = 0x4B`, `0x24 = arg` (32 BE), `0x81 = 0x60`; **no** escribe 0x83 | Windows escribe 0x83 = 0x80 antes de cada comando sin datos; Linux lo deja como esté (0 tras una transferencia de datos). Es el mismo valor que el cambio escribe después, así que probablemente irrelevante aquí |
+| 2 | Tras la R1: espera 20 µs (`retardo entre comandos de inicialización (µs)`; CMD11 solo si `SwitchVoltageHaveDelay` = 1, por defecto sí) | `cmd_delay_us` = 20 µs **antes** de cada comando a reloj de identificación; nada después | Irrelevante (20 µs) |
+| 3 | Lee 0x84 **en 16 bits** y exige `& 0x800F == 0` | `card_busy`: dos lecturas de 8 bits (0x84 y 0x85) y el mismo criterio | Ancho distinto; el resultado es el mismo (comprobado en el log) |
+| 4 | `0x83 = 0` (8 bits). **No** toca 0x72: el reloj de identificación sigue programado | El núcleo hace `set_ios(clock=0)` = **`0x72 = 0`** (16 bits) antes de llamar al driver; después `0x83 = 0` | **Linux pone a 0 el registro del reloj, Windows no.** |
+| 5 | espera **1 ms** (`KeDelayExecutionThread`) | `msleep(1)` | igual |
+| 6 | **`0x85 = 0x01`** (8 bits, byte completo) | igual (8 bits, byte completo) | igual. Ninguno de los dos lee 0x85 después de escribirlo, salvo el diagnóstico de Linux (que lo lee y vale 0x01) |
+| 7 | espera **1 ms** | `msleep(1)` | igual |
+| 8 | `0x83 = 0x80` (8 bits) | igual | igual |
+| 9 | **Inmediatamente** `la rutina «poner reloj de SD»(1)`: pads Sdr25 (0x7b-0x7d, 8 bits), PLL perfil 400 (0x1a6 16 bits = 0x5e35, 0x1aa 8 bits = 0x40), **0x88 = 0** (8 bits) y **0x72 = 0xC701** (16 bits) | No hace nada más dentro de la llamada; el núcleo espera 10 ms con el reloj parado, luego `set_ios(400 kHz)`: pads Sdr25, PLL 0x1a6/0x1aa, **0x72 = 0xC701 y después 0x88 = 0** | **(a)** Linux reanuda el reloj ~10 ms más tarde que Windows (→ `uhs_win` bit 0). **(b)** El orden de 0x72 y 0x88 está invertido en Linux (no afecta a 400 kHz ni a 100 MHz, donde 0x88 vale 0 en ambos) |
+| 10 | espera **10 ms** con el reloj ya en marcha | núcleo: 1 ms con el reloj en marcha + `uhs_check_ms` (def. 10) dentro de `card_busy` | Equivalente con `uhs_check_ms` ≥ 10 |
+| 11 | Lee 0x84 (16 bits), exige `== 0x800F`. **No lee nada más** (ni 0x85, 0x83, 0x72) | igual, con lecturas de 8 bits | igual |
+| — | Interrupciones: el comando se completa por IRQ + DPC | igual (hilo de IRQ) | — |
+
+Preguntas concretas:
+- **¿Hay algún registro legible que confirme el 1,8 V del host?** En NOTAS y en el binario **no**: el único registro de tensión es 0x85 bit 0, y
+  Windows nunca lo relee. Que Linux lo lea a 1 solo demuestra que el bit se guardó. No hay bit de estado de regulador, de «PG» ni de nivel de
+  señal. [SEGURO que Windows no lo lee; NO DETERMINADO si el chip tiene alguno]
+- **¿Windows escribe 0x85 con acceso de 8 bits?** Sí: `mov byte [mmio+0x85]` (la escritura de 0x85 de esa rutina). Linux también (`writeb`). No se pisa 0x84 ni 0x86. [SEGURO]
+- **Diferencias reales que quedan:** 4/9(a) (0x72 a 0 y reanudación tardía) y 0 (pads durante CMD11) y 9(b) (orden 0x88/0x72). Las dos
+  primeras se pueden probar con `uhs_win` (bits 0 y 1); 9(b) no se ha tocado porque no cambia ningún valor en estos modos.
+- Diagnóstico para comparar: `uhs_diag=1` vuelca en el log todos los accesos MMIO (con ancho y tiempo) desde CMD11 hasta la comprobación final y el
+  estado de 0x83, 0x72, 0x88, 0x86, 0x69, 0x70, 0x7a, 0x82, pads y PLL.
+
+### 8.10 MMIO 0xF0 / 0xF1 / 0xF8 en AmPeStorU.sys y el volcado de Windows en SDR104
+
+Referencia: `docs/windows-mmio-sdr104-20261219.txt` (RW-Everything, solo lectura, tarjeta en SDR104, reposo). Confirma 0x72 = 0x01B3, 0x88 = 0x01, pads
+43/04/00, 0x86 = 0xCB (§8.3, **SEGURO** ahora también medido). Además: **0x84/0x85 = FF 81** (líneas en alto a 1,8 V; 0x85 bit 7 = CMD alto, bit 0 = 1,8 V),
+0x83 = **0x00** en reposo, 0x82 = 0x20, 0x74 = 0x30, 0x77 = 0x71, 0x52 = 0x10, 0xF0 = 0x01, **0xF1 = 0x07**, 0xF8 = 0xEC, 0xEB = 0x00.
+
+**Todas las escrituras a 0xF0, 0xF1 y 0xF8 del binario** (búsqueda en el descompilado y en el desensamblado completo de `.text`) [SEGURO]:
+
+| Registro | Dónde | Valor / máscara | Cuándo |
+|---|---|---|---|
+| **0xF1** (8 bits) | **la rutina de ajuste inicial de 0xF1** (`mov [mmio+0xf1], cl` en la escritura de 0xF1 de esa rutina): **la única escritura de 0xF1 de todo el driver** | Se construye de cero (no es OR sobre la lectura; Windows no lee 0xF1): bit 0 ← `PmeCapEn` (def. 1); **bit 1 ← 1 si el chip es de la clase «0xebd y 0xebe» y `RTD3: sondeo nuevo` o `RTD3: sondeo antiguo` ≠ 0** (por defecto OldPolling = 1, NewPolling = 0); bit 2 ← `RetrainEn` (def. 1); bit 3 ← `LedPolarity` (def. 0); bits 4-7 ← copias de MMIO 0xEB (3→4, 6→5, 4→6, 5→7) o forzados por las claves `Aux18vEn`, `WpReverseEn`, `MsCdReverseEn`, `SdCdReverseEn` (bit 7 de la clave = «usar el mío»). Con este equipo (0xEB = 0): **0x02 \| 0x01 \| 0x04 = 0x07**, igual que el volcado | Una vez por **arranque (START: la rutina de arranque, tras la rutina de ajuste inicial del PLL) y reanudación (RESUME: la rutina de reanudación)**, antes de que se toque la tarjeta. **No se reescribe nunca más**: ni antes de ACMD41, ni alrededor de CMD11 ni de 0x85 = 0x01. Orden relativo: 0xF1 → … → (mucho después) CMD0/CMD8/ACMD41 → CMD11 → 0x85 = 0x01 |
+| **0xF8** (16 bits) | la rutina de entrada en D3 (la escritura de 0xF8 de esa rutina), entrada en D3 (RTD3) | **0xEC**, solo si `RTD3: política de dispositivo nuevo{New,Old}Polling` ≠ 0 y el chip es de la clase 0xebe; si ambos son 0, escribe en su lugar 0x52 (bits 1:0) | Al pasar a D3 (30 s de reposo). Que el volcado muestre 0xF8 = 0xEC indica que el chip **ya entró en D3 alguna vez** con la política «polling antiguo»; en el arranque nadie lo escribe |
+| **0xF0** | **ninguna escritura** (solo hay accesos a campos del contexto con ese desplazamiento, no a MMIO) | — | — |
+| 0x52 | la rutina de ajuste inicial de 0xF1 (0x52 = 0x04, o 0x14 si el bit 1 de 0xF1 está puesto), después RTD3 (la rutina de entrada en D3) | el volcado muestra 0x10 | Linux deja 0x52 = 0x04: diferencia que aparecerá en el diff del volcado |
+
+Conclusión sobre 0xF1 bit 1 [PROBABLE]: no es una opción de UHS ni de señalización. Su valor depende del mismo par de claves RTD3 (`NewDevUseNewPolling` /
+`OldPolling`) que decide la escritura de 0xF8 = 0xEC al entrar en D3; es la **configuración de «RTD3 con polling antiguo»** del chip. No hay ninguna
+relación temporal con ACMD41, CMD11 o 0x85 en el código. Que sea necesario para SDR104/SDR50 es **HIPÓTESIS** (la diferencia 0x07/0x05 es real, pero Windows
+la escribe siempre, también con la tarjeta en 3,3 V). Como no hay otro momento en el que Windows escriba 0xF1, la prueba equivalente es poner el bit **en el
+arranque (hw_init, antes de la primera inicialización de tarjeta)** y no alrededor de CMD11.
+
+### 8.11 Registros que difieren en el diff Linux/Windows (log 164512): todas las escrituras de Windows
+
+Búsqueda de **escrituras MMIO** a 0x50-0x57, 0x6C, 0x6E, 0x80, 0x82, 0xB4 y 0xB6 en el descompilado de `AmPeStorU.sys` (los accesos a esos desplazamientos
+sobre estructuras de contexto, p. ej. en una rutina sobre estructuras de contexto o otra rutina sobre estructuras de contexto, se descartaron a mano). `uhs_win` = parámetro de Linux que lo replica (restaura al
+descargar y al agotar `uhs_tries`; se vuelve a aplicar al quitar la tarjeta).
+
+| Reg. | Windows lo escribe en | Valor / condición (claves) | Momento | ¿Qué dice el diff? | Réplica |
+|---|---|---|---|---|---|
+| **0x50** | nadie | — | — | iguales (0x20) | — |
+| **0x51** | la rutina de LED (encendido/apagado) (`3` si el argumento ≠ 0, si no 0) y la rutina de LED (con argumento) (`(arg<<2)\|1`); los llaman el hilo del LED el hilo del LED y el arranque/reanudación la rutina de reanudación, y la rutina de entrada en D3 (a 0 en D3). Solo si `LED desactivado` = 0 y el chip es de la clase 0xee4 | `LED sin tarjeta` / `LED sin E/S` | Continuo (hilo del LED, según actividad), y arranque | Win 0x03, Linux 0x00 | `uhs_win` bit 4 (0x51 = 0x03). **[PROBABLE]** es el LED de actividad (el header de Linux ya lo llama «LED ctrl?»); sin relación eléctrica con UHS |
+| **0x52** | **la rutina de ajuste inicial de 0xF1** (arranque y reanudación): `0x52 = 0x04`, o **`0x14`** si chip clase 0xebd+0xebe y `RTD3: política de dispositivo nuevo{New,Old}Polling` ≠ 0 (OldPolling = 1 por defecto: **sí**); si el chip es el 0x21 (0xeb9) lo pisa con 0 ó 0x10 según `control de apagado`. la rutina de ajuste inicial del PLL (`\|= 4`, solo variante A). la rutina de entrada en D3 en D3: bits 1:0 solo si ambos polling = 0 (con el valor por defecto escribe 0xF8 = 0xEC y **no** toca 0x52) | **0x14** en este equipo | Arranque/reanudación | Win 0x10, Linux 0x00 | Ver «Por qué 0x52 se lee 0x00» abajo. `uhs_win` bit 2 |
+| **0x53** | **la rutina de latencia LTR** (arranque/reanudación, tras las latencias LTR, solo si `DevCtl2.LTR_EN` del dispositivo y `ajustes LTR...` ≠ por defecto) y la rutina de entrada en D3 (D3): **0x01** en variante B (0x10 en A) | — | Arranque, D3 | Win 0x00, Linux 0x10 (valor de reset del chip) | `uhs_win` bit 3. 0x01 parece un *disparador* que se borra solo (Windows lo lee a 0); Linux nunca lo escribe y deja el 0x10 de fábrica |
+| **0x54 / 0x56** (16 bits; 0x55 y 0x57 son sus bytes altos) | la rutina de latencia LTR | **0x9008** (snoop) y **0x9005** (no-snoop) = (req<<15)\|(escala<<10)\|valor, y config PCIe 0x104 = 0x90059008 | Arranque/reanudación, solo si `LTR_EN` | Win 90xx, Linux 10xx (falta el bit «requerido», bit 15) | `uhs_win` bit 3. **[PROBABLE]** gestión de energía (LTR); sin relación con UHS |
+| **0x6C / 0x6E** | la rutina de longitud de transferencia (la rutina de longitud de transferencia) y la rutina de longitud de transferencia de Memory Stick | longitud en bytes de la transferencia en curso (32 bits) | Por petición | Win 0x40 (64 B: última transferencia = bloque de 64 B), Linux 0x00020000 (128 KiB) | **Estado**, no configuración. Sin réplica |
+| **0x80** | **nadie** (los «0x80» del descompilado son campos del contexto, comprobado en una rutina sobre estructuras de contexto y otra rutina sobre estructuras de contexto) | — | — | Win 0x28, Linux 0x20 | Registro de solo estado, no escribible por Windows; el bit 3 (0x08) solo lo tiene Windows en SDR104. **[HIPÓTESIS]** indicador de modo UHS/reloj de alta velocidad; sin réplica posible |
+| **0x82** | la rutina de enumeración completa de la tarjeta SD: **0** al comenzar la inicialización (antes del encendido) y en la ruta de error; **0x20 solo tras ACMD6** (bus de 4 bits, con la tarjeta ya a 1,8 V); la rutina de bus de 8 bits (MMC): 0x10 (bus de 8 bits, solo MMC; no aplica); la rutina de restauración del contexto tras un reinicio: restaura la copia del contexto tras un reinicio | — | **No se escribe en el cambio a 1,8 V** | Win 0x20, Linux 0x00 | **Sin discrepancia**: el volcado de Linux se hizo con el bus aún en 1 bit (antes de ACMD6); Linux también escribe 0 mientras el núcleo no pide 4 bits. `set_ios` durante el cambio escribe 0x82 = 0 igual que el estado previo de Windows. **No hace falta ningún bit** |
+| **0xB4 / 0xB6** (0xB4 es de 32 bits) | la rutina de máscara de interrupciones de Memory Stick (0x003D00FA), llamado desde la rutina de arranque de Memory Stick (arranque y camino de Memory Stick) / la rutina de máscara de interrupciones de Memory Stick (a 0) y la rutina de entrada en D3 (a 0) | máscara de interrupciones del lado **Memory Stick** | Arranque | Win 0x003D003A, Linux 0 | **No se replica**: no hay controlador de MS en Linux y habilitar sus interrupciones sin manejador puede dejar una IRQ compartida sin atender. [PROBABLE] sin relación con SD/UHS |
+
+**Por qué 0x52 se lee 0x00 en Linux** (pregunta del usuario) [SEGURO el código, PROBABLE la semántica]: es un registro de **8 bits** (Windows lo escribe con `mov byte`). Windows escribe
+**0x14** y lo lee de vuelta como **0x10**: el **bit 2 (0x04) no es de estado**, es un pulso que se borra solo. Linux (`chip_init B`) escribe 0x04 y lo lee como 0x00, el mismo
+comportamiento. Lo que Linux no tiene es el **bit 4 (0x10)**: NOTAS 2.10 decía «0x52 = 0x04 (sin RTD3)» pero en la rutina real el 0x10 se suma cuando el chip es de la
+clase 0xebd+0xebe y alguna de las claves `RTD3: política de dispositivo nuevo*Polling` es ≠ 0, que es el caso por defecto (OldPolling = 1). **Nada lo pisa después** en este equipo (la ruta de D3 con
+el valor por defecto escribe 0xF8, no 0x52). Es el mismo grupo de opciones que el bit 1 de 0xF1 (§8.10): configuración de la política RTD3 «polling antiguo».
+
+**Resumen**: de todas las diferencias, **ninguna es un registro de señalización de UHS**. Las únicas escrituras de Windows que Linux no hace son configuración de
+energía/LED/Memory Stick (0x51, 0x52 bit 4, 0x53, 0x54/0x56, 0xB4). Lo que sí falta en el cambio a 1,8 V es el reloj (§8.9: 0x72 a 0 durante unos 40 ms en Linux, con
+`uhs_diag` +20 ms; Windows ~2 ms), que se prueba con `uhs_win` bit 0.
+
+### 8.12 Accesos de Windows a MMIO > 0xFF y al espacio de configuración PCI (¿hay un regulador de pads?)
+
+Método: (a) descompilado, (b) **barrido del desensamblado completo de `.text`**: toda instrucción con operando de memoria `[reg+desp]`, 0x100 ≤ desp < 0x1000, donde `reg` se acaba de cargar
+de `[contexto+0x28]` o `[contexto+0x8]` (los dos campos que guardan la base MMIO) en las 25 instrucciones anteriores, lecturas y escrituras. El BAR0 es de 4 KiB (`lspci`: size=4K) y la
+base MMIO se obtiene con `MmapIoSpace`, así que 0x100-0xFFF es todo lo que Windows podría tocar. Cobertura: **PROBABLE** completa (un acceso con la base guardada en un registro más de 25
+instrucciones antes se escaparía; el descompilado no muestra ninguno).
+
+**Resultado [SEGURO para lo que aparece, PROBABLE para que no haya más]: las únicas escrituras de Windows a MMIO > 0xFF son las del PLL, y Windows no LEE nunca nada > 0xFF.**
+
+| Reg. | Función | Valor | Condición | Momento |
+|---|---|---|---|---|
+| **0x1a5** (8) | la rutina de ajuste inicial del PLL | `0x03` si `SSC del PLL habilitado` ≠ 0 (INF = 1), si no `0x06` | solo si el chip es el 0x25 (flag 0x1008) | arranque y reanudación (antes de tocar la tarjeta) |
+| **0x1a8** (16) | la rutina de ajuste inicial del PLL | `paso del contador del PLL` (INF 0x2de4) | ídem | ídem |
+| **0x1a6** (16) | la rutina de selección del perfil de PLL 400/416 | perfil 400: 0x5e35 (def. 0x127c); perfil 416: `contador inicial del PLL (perfil 416)` (INF 0x6e98) | flag 0x1008; perfil por MHz (< 208 → 400, ≥ 208 → 416) | **en cada cambio de reloj** (la rutina «poner reloj de SD» → la rutina de programación del reloj de SD → la rutina de selección del perfil de PLL 400/416), justo antes de 0x88 y 0x72 |
+| **0x1aa** (8) | la rutina de selección del perfil de PLL 400/416 | perfil 400: 0x40 (def. 0x1280); perfil 416: `selección SDM del PLL (perfil 416)` (INF 0x40) | ídem | ídem |
+
+En el camino del cambio a 1,8 V (alrededor de `0x85 = 0x01`) Windows solo toca 0x1a6/0x1aa **después** de 0x83 = 0x80, dentro de la rutina «poner reloj de SD»(1): perfil 400 (0x5e35, 0x40). Es lo
+que Linux hace con `uhs_win` bit 0. Para SDR50 (100 MHz) es el mismo perfil 400; para SDR104 el 416 (0x6e98/0x40). **No hay ningún registro > 0xFF candidato a regulador de pads ni a nada
+relacionado con 1,8 V.** Por eso **no se añade ningún `uhs_win` bit 5**: no hay nada que replicar.
+
+**Lectura de 0x100-0x1FF desde Linux:** Windows nunca lee esa zona, así que el análisis **no puede garantizar** que leerla sea inocua (no se conoce ningún FIFO ni registro que se borre al leer allí,
+pero tampoco hay evidencia de lo contrario). Decisión: `uhs_diag` lee por defecto solo **0x1A0-0x1AF** (el bloque del PLL, que Windows escribe en cada cambio de reloj) y muestra el resto de 0x100-0x1FF
+como `xx`; `uhs_diag=2` lee todo (bajo responsabilidad del que prueba). Valores esperables del bloque PLL tras el arranque de Linux: 0x1a5 = 0x03, 0x1a8/0x1a9 = e4/2d, 0x1a6/0x1a7 y 0x1aa según el
+último reloj programado.
+
+**Espacio de configuración PCI (no MMIO)** [SEGURO]: Windows lo escribe mediante IRP `IRP_MJ_PNP` + `IRP_MN_WRITE_CONFIG` (el acceso a la configuración PCI por IRP) o por los puertos 0xCF8/0xCFC (la rutina de latencia LTR, la lectura de configuración PCI por puertos 0xCF8/0xCFC, la escritura de configuración PCI por puertos,
+rutas alternativas). **Ninguna escritura está en el camino de CMD11 ni en el de `set_clock` de SDR50/SDR104**; todas ocurren en arranque (la rutina de arranque), reanudación (la rutina de reanudación) o entrada/salida de D3
+(la rutina de entrada en D3, la rutina de transición de D3 (salida)):
+
+| Offset | Función | Valor | Para qué (PROBABLE) |
+|---|---|---|---|
+| 0x104 (32) | la rutina de latencia LTR | latencia LTR no-snoop/snoop = 0x90059008 | LTR (mismo grupo que MMIO 0x54/0x56, §8.11) |
+| 0x10c / 0x110 / 0x114 (32) | la escritura de los registros de L1 Substates | `registros 0x0c/0x10/0x14 de L1 PM substates` (solo si ≠ 0xFFFFFFFF) | registros de L1 PM Substates |
+| cap. L1SS + 8 (8 o 32) | la rutina de escritura del control de L1 Substates, llamado desde la rutina de ajuste de ASPM/L1 | habilitaciones L1.1/L1.2/ASPM según `PCI PM L1.x habilitado`, `ASPM L1.x habilitado`, `valor de L1.2 PM substates` | L1 Substates |
+| byte en 0x110 (A) / 0x118 (B) | la rutina de ajuste de ASPM/L1 | lectura-modificación-lectura del byte de ASPM/L1.x | ASPM/L1 PM |
+| capacidad (ctx+0x1100) + 0x14 (16) | la escritura de control en una capacidad PCI | `ctx+0x1106` | control de una capacidad PCI (MSI/PM; **HIPÓTESIS**) |
+| 0x100.. (lecturas) | la lectura de capacidades extendidas (bloque de 256 bytes), la rutina de lectura de capacidades PCIe extendidas | recorrido de capacidades extendidas (id 0x1e = L1SS) | — |
+
+Conclusión: **la hipótesis «regulador de pads en otro registro» no tiene respaldo en el driver de Windows**: Windows no escribe nada, antes ni durante el cambio a 1,8 V, que Linux (con `uhs_win` = 23 +
+`uhs_f1`) no replique ya. Si el 1,8 V de los pads depende de algo más, no lo controla este driver (otra capa: BIOS/ACPI/firmware, otro estado previo de la tarjeta, o un comportamiento del propio
+chip dependiente de un estado que Windows deja de pasada).
+
+### 8.13 Resultado en hardware: SDR50 funciona; 0x84 no refleja las líneas a 1,8 V
+
+**[SEGURO, medido]** Con `uhs=50 uhs_win=55` (la comprobación «líneas en alto» tras el cambio a 1,8 V ignorada) la Samsung EVO Select entra en **SDR50 a 1,8 V y 100 MHz**
+(log `logs/20261219-202055.txt`):
+- tuning CMD19: fases buenas `0xfff3` (buenas 0-1 y 4-15), tramo más largo 4-15, elegida **9** (`(4+15)>>1`);
+- `bench.sh` 100 MB: **lectura 39,08 MB/s, escritura 32,46 MB/s** (High Speed 3,3 V: ~21/~17 MB/s); 3/3 sha256 correctos, 0 errores;
+- lectura de 206 MB comparada con la copia con `diff` sin diferencias; `fsck` limpio.
+
+Conclusión: **el cambio de tensión siempre funcionó** (CMD11, `0x83=0`, `0x85=0x01`, `0x83=0x80`, reloj). Lo que fallaba era nuestra comprobación: en este chip **la lectura de
+0x84 (16 bits) a 1,8 V no refleja el estado de CMD/DAT0-3** (se queda en `0x01f0` aunque la tarjeta ya opere a 1,8 V y responda a CMD19, CMD18, CMD25). Es independiente del
+reloj (bit 0), de la espera (`uhs_check_ms`), de 0xF1, 0x51, 0x52 y LTR (todo descartado en las pruebas previas, §8.9-§8.12).
+
+**Qué comprueba Windows tras el cambio** (una rutina del driver, sd.c): tras `0x83=0x80` y el reloj, espera 10 ms y exige `(0x84 & 0x800F) == 0x800F` (lectura de 16 bits); si no, devuelve error.
+Es decir, Windows sí usa esa lectura, y en Windows (volcado SDR104, §8.10) lee `FF 81`. Por qué en Linux lee distinto **es una pregunta abierta [HIPÓTESIS]**: ¿lectura de 16 bits frente a dos de
+8 bits?, ¿algún estado previo que Windows deja? Como no se puede replicar de forma fiable, **Linux ya no decide con 0x84 tras el cambio**: el núcleo valida con el tuning (CMD19, 16 fases)
+y, si ninguna fase es buena, el fallback existente quita los caps UHS y la tarjeta vuelve a High Speed a 3,3 V. La comprobación «todo en bajo» tras CMD11 sí se mantiene (funciona).
+`uhs_win` bit 6 (64) recupera la comprobación estricta de antes, solo para comparar; el bit 5 queda obsoleto (aceptado, ya es el comportamiento por defecto).
+
+**SDR104** (`uhs=104`, experimental, sin probar en hardware): `MMC_CAP_UHS_SDR104` además de SDR12/25/50. Los valores ya los programa `set_clock` según §8.3: 208 MHz → `0x72=0x01B3`, `0x88=1`,
+PLL 416 (`0x1a6=0x6e98`, `0x1aa=0x40`), pads `0x43/0x04/0x00`, `0x86` bits 7:6 = 11 (los pone `set_timing` con reloj > 25 MHz). El tuning es el mismo (16 fases, `0x69=0x0C`). Si el
+tuning de SDR104 no halla fase buena se quita solo el cap SDR104 y el núcleo reinicia la tarjeta, que negocia SDR50; si también falla SDR50, el fallback habitual a High Speed.
+Se vuelve a permitir SDR104 al quitar la tarjeta. Referencia de Windows con la misma tarjeta: 85 MB/s lectura, 76 MB/s escritura.
+
+### 8.14 SDR104 validado en hardware y tabla de progreso
+
+**[SEGURO, medido]** `uhs=104 use_dma=1 max_blk_count=2048`, **sin** `uhs_f1` ni bits de `uhs_win`, Samsung EVO Select U3, rama `uhs`:
+- tuning `0xfe47`, fase elegida **12** (reproducible tras reinsertar la tarjeta; tras suspend/resume `0xfe4f`, también 12);
+- `bench.sh` 100 MB × 6: lectura **60,0-61,5 MB/s**, escritura **46,0-46,4 MB/s**; 18/18 sha256 correctos; 0 errores del kernel;
+- copia de 206 MB y `diff` idénticos; reinserción correcta; suspend/resume correctos (sigue en SDR104 a 1,8 V, lectura idéntica);
+- SDR50 mínimo (solo `uhs=50`): 39 / 32 MB/s, también correcto.
+
+Como `uhs_f1`, `uhs_aux18v` y los bits 2-5 de `uhs_win` no hicieron falta (ni 0 y 1), **se eliminaron** (quedan `uhs_win` bits 0, 1 y 6 como diagnóstico). Todo el análisis de §8.9-8.12 sobre
+esos registros (0xF1, 0x51-0x57, LTR) sigue siendo válido como documentación de lo que hace Windows, pero **no es necesario para UHS**.
+
+| Etapa | Modo | Lectura MB/s | Escritura MB/s | Notas |
+|---|---|---|---|---|
+| Driver original (PIO) | High Speed 50 MHz, 3,3 V | 1,35 | 3,76 | |
+| alcor-fix 0.3 (`use_dma=1 max_blk_count=2048`) | High Speed 50 MHz, 3,3 V | 21,2 | 17,0 | DMA en lectura y escritura |
+| + `uhs=50` | SDR50 100 MHz, 1,8 V | 39 | 32 | tuning 16 fases; 0x84 no se usa tras el cambio |
+| + `uhs=104` | **SDR104 208 MHz, 1,8 V** | **60-61,5** | **46** | tuning `0xfe47`, fase 12 |
+| Windows (referencia, misma tarjeta y equipo) | SDR104 | 83 | 74 | 85/76 en otra medición |
+
+La diferencia restante con Windows (~27 % en lectura, ~38 % en escritura) no tiene todavía explicación; candidatos [HIPÓTESIS]: tamaño de petición/DMA (1 MiB frente a lo que usa Windows), tiempos entre
+comandos, escritura por páginas con la IRQ de fin, y que Linux no usa la FIFO/doble búfer de la misma forma.
+
+## 9. Dudas abiertas
 
 - [NO CLARO] Qué valor de `REV` (MMIO 0x7f con función 0) da tu chip, y por tanto si es la variante A o la B. Todo el §1 depende de ello.
 - [NO CLARO] La frecuencia real de las fuentes de reloj 0x00, 0x10, 0x20 y 0x30 en el 6625.
