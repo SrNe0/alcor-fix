@@ -59,6 +59,7 @@ echo "referencia de lectura OK en esta configuracion"
 # 2. escritura
 head -c "$SIZE" /dev/urandom > "$TMP" || die "no puedo generar datos"
 HW="$(sha256sum "$TMP" | cut -d' ' -f1)"
+dd if="$REFF" of=/dev/null bs=1M count=1 iflag=direct status=none 2>/dev/null   # calentar: el primer hueco medido no debe incluir el urandom ni el hash
 s0="$(snap)"; ahora_us; t0=$T
 if ! dd if="$TMP" of="$FILE" bs=4M oflag=direct conv=fsync status=none 2>/dev/null; then
     echo "*** dd de escritura fallo; $FILE se conserva ***"; echo "RESULTADO: FALLO (escritura)"; exit 1

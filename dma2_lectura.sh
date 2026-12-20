@@ -63,6 +63,7 @@ echo "coste del hash de $SIZE B en esta CPU: $((HUS / 1000)) ms (si la lectura s
 for r in $(seq 1 "$REPS"); do
     [ -e "$DIR/ABORTADO-REQUIERE-APAGADO.txt" ] && die "el vigilante creo ABORTADO-REQUIERE-APAGADO.txt: paro."
     # pasada A: velocidad SIN hash (dd a /dev/null, O_DIRECT); aqui se miden las estadisticas
+    dd if="$FILE" of=/dev/null bs=1M count=1 iflag=direct status=none 2>/dev/null   # calentar: el primer hueco no debe incluir el hash anterior
     s0="$(snap)"; ahora_us; t0=$T
     dd if="$FILE" of=/dev/null bs=4M iflag=direct status=none 2>/dev/null || { echo "    *** dd fallo ***"; FALLO=1; break; }
     ahora_us; t1=$T; s1="$(snap)"

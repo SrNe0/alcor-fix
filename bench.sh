@@ -168,6 +168,8 @@ informe_tm() {
         if (d["tm_c13_n"]>0) printf "    [%s]   CMD13 (consulta de estado): %d, %.1f us cada uno, %.1f ms en total\n", lab, d["tm_c13_n"], us(d["tm_c13_ns"],d["tm_c13_n"]), d["tm_c13_ns"]/1e6;
         if (d["tm_gap_n"]>0) printf "    [%s]   hueco entre peticiones de datos (fin de una -> inicio de la siguiente; incluye CMD13, nucleo MMC y dd): %d, %.1f us de media, %.1f ms en total (%.1f%% de la pared)\n", lab, d["tm_gap_n"], us(d["tm_gap_ns"],d["tm_gap_n"]), d["tm_gap_ns"]/1e6, 100*d["tm_gap_ns"]/1000/wall;
         printf "    [%s]   reparto de la pared (%.0f ms): paginas en el chip %.1f ms | re-armado software %.1f ms | resto de las peticiones %.1f ms | huecos %.1f ms\n", lab, wall/1000, (d["tm_first_ns"]+d["tm_cyc_ns"]+d["tm_tail_ns"])/1e6, d["tm_rearm_ns"]/1e6, (d["tm_req_ns"]-sum)/1e6, d["tm_gap_ns"]/1e6;
+        dif = (d["tm_req_ns"]+d["tm_gap_ns"])/1e6 - wall/1000;
+        printf "    [%s]   cuenta: peticiones DMA %.1f + huecos %.1f = %.1f ms frente a pared %.1f ms (diferencia %+.1f ms; %s)\n", lab, d["tm_req_ns"]/1e6, d["tm_gap_ns"]/1e6, (d["tm_req_ns"]+d["tm_gap_ns"])/1e6, wall/1000, dif, (dif > 50 ? "SOBRAN ms: el primer hueco incluye tiempo anterior a la fase; los huecos de arriba estan inflados" : (dif < -50 ? "FALTAN ms: tiempo fuera de las peticiones DMA (fsync, sync, dd, peticiones PIO, huecos de mas de 1 s)" : "cuadra"));
     }'
 }
 
@@ -206,6 +208,10 @@ for size in $SIZES; do
 
     wmb=""; rmb=""
     # escritura
+    # "calentar": el primer hueco medido es el tiempo desde la ultima peticion de datos anterior (< 1 s). Sin esto incluiria
+    # lo que se tardo en generar y hashear los datos (cientos de ms) y que no es parte de la fase: una peticion de 1 MiB
+    # justo antes de tomar la instantanea deja ese primer hueco en milisegundos (el dd siguiente trunca el fichero).
+    dd if="$src" of="$dst" bs=1M count=1 oflag=direct status=none 2>/dev/null
     s0="$(snap)"; ahora_us; t0=$T
     if ! dd if="$src" of="$dst" bs=$bs oflag=direct conv=fsync status=none 2>"$TMPD/dd.err"; then
         echo "    dd con oflag=direct fallo ($(head -1 "$TMPD/dd.err")); reintento sin direct"
@@ -221,6 +227,7 @@ for size in $SIZES; do
     sync -f "$MNT" 2>/dev/null || sync
 
     # lectura + hash (iflag=direct: lee de la tarjeta, no de la cache)
+    dd if="$dst" of=/dev/null bs=1M count=1 iflag=direct status=none 2>/dev/null   # calentar (ver arriba)
     s0="$(snap)"; ahora_us; t0=$T
     h1="$(dd if="$dst" bs=$bs iflag=direct status=none 2>"$TMPD/dd.err" | sha256sum | cut -d' ' -f1)"
     if [ -s "$TMPD/dd.err" ]; then
