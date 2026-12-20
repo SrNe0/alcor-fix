@@ -128,6 +128,15 @@ static uint dma_seg_max_pages = 1;
 module_param(dma_seg_max_pages, uint, 0644);
 MODULE_PARM_DESC(dma_seg_max_pages, "alcor-fix: dma_mode=2: paginas de 4 KiB maximas por tramo (def. 1 = como el modo 0; tope 4096)");
 
+/*
+ * Diagnostico del mapeo (def. 0, sin efecto): con N > 0 se imprimen (dev_info) las N primeras peticiones
+ * que se mapean: nents de entrada, el valor DEVUELTO por dma_map_sg, el segmento maximo y la frontera que
+ * veia el IOMMU en ese instante y los 4 primeros pares (direccion, longitud) de los segmentos mapeados.
+ */
+static int dma_map_dbg;
+module_param(dma_map_dbg, int, 0644);
+MODULE_PARM_DESC(dma_map_dbg, "alcor-fix: imprimir el resultado de dma_map_sg de las N primeras peticiones (def. 0 = nada)");
+
 static bool dma_mode2_writes;
 module_param(dma_mode2_writes, bool, 0644);
 MODULE_PARM_DESC(dma_mode2_writes, "alcor-fix: dma_mode=2: usar tramos tambien en escrituras (def. 0: las escrituras siguen en una pagina por IRQ)");
@@ -2140,8 +2149,31 @@ static void alcor_pre_req(struct mmc_host *mmc,
 
 	/* This data might be unmapped at this time */
 
+	/*
+	 * dma_mode=2: el hijo de plataforma comparte el dma_parms del PCI (mfd_add_device) y el nucleo MMC
+	 * fija en mmc_init_queue() el segmento maximo del dispositivo del host a mmc->max_seg_size (4 KiB)
+	 * cada vez que crea la cola de una tarjeta: pisa el valor del probe. Se vuelve a fijar justo antes
+	 * de mapear; sin esto el IOMMU nunca fusiona (__finalise_sg usa dma_get_max_seg_size()).
+	 */
+	if (host->dma_m2)
+		dma_set_max_seg_size(alcor_dma_dev(host), max_blk_count * 512);
 	sg_len = dma_map_sg(alcor_dma_dev(host), data->sg, data->sg_len,
 			    mmc_get_dma_dir(data));
+	if (READ_ONCE(dma_map_dbg) > 0) {
+		struct scatterlist *dsg;
+		int di;
+
+		dma_map_dbg--;
+		dev_info(host->dev,
+			 "alcor-fix: dma_map_sg: CMD%u nents=%u devuelto=%d max_seg=%u boundary=0x%lx dma_mode=%d (mmc->max_seg_size=%u)\n",
+			 cmd->opcode, data->sg_len, sg_len,
+			 dma_get_max_seg_size(alcor_dma_dev(host)),
+			 dma_get_seg_boundary(alcor_dma_dev(host)),
+			 host->dma_m2, mmc->max_seg_size);
+		for_each_sg(data->sg, dsg, min_t(int, sg_len, 4), di)
+			dev_info(host->dev, "alcor-fix: dma_map_sg:   [%d] dma=0x%llx len=%u\n",
+				 di, (u64)sg_dma_address(dsg), sg_dma_len(dsg));
+	}
 	if (!sg_len)
 		return;
 
