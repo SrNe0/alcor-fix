@@ -502,3 +502,12 @@ Nuevo paquete `dkms/alcor-au6625-0.5` (el 0.4 se conserva en el repositorio); `A
 - `bench.sh` / `dma2_*.sh`: bytes por petición y CMD12 por MB. `dma2_comun.sh`: patrón único de alertas del journal, limitado al tiempo de la prueba y sin las líneas normales de arranque (`AER: enabled`, `DPC: enabled`, DMAR, PME, `_OSC`); lo usan también el vigilante y `dma2_estabilidad.sh` (antes contaba 20 «alertas» que eran inicialización).
 - `dkms/alcor-au6625-0.6` (la 0.5 se conserva); `dkms/modprobe-alcor-fix.conf` = `use_dma=1 max_blk_count=8192 uhs=104 dma_mode=2 dma_seg_max_pages=1024 dma_mode2_writes=1`, el de la 0.5 queda como `modprobe-alcor-fix-0.5.conf`; `dkms/sincronizar.sh` copia al árbol 0.6. **Valores por defecto del módulo sin cambios.**
 - Medido (`fio`, SDR104, Samsung EVO Select U3, sha256 correcto): lectura 87,9-89,5 MB/s con `dma2_lectura.sh` (A1-A4), 93,0 MB/s con `fio` bs=4M cola 8; escritura 72,5 MB/s verificada con REMOUNT y 74,8 / 75,5 MB/s con `fio` bs=4M cola 1 / 8. CMD12: 27 × 3,0 ms = 82 ms por 100 MB (con 1 MiB por petición: 102 × 3,3 ms = 339 ms).
+
+## Trigesimosexta tanda (rama v0.7-exp, 2026-12-20, NO publicada): `dma_bounce`, DMA con bufer intermedio
+
+**Versión `alcor-fix-0.7-exp` (solo `src/`; los paquetes DKMS 0.5 y 0.6 y las etiquetas no se tocan). Sin probar en hardware.**
+- `alcor.c`: parámetro `dma_bounce` (0444; 0 = no, defecto, igual que la 0.6; 1 = siempre, también con IOMMU; 2 = solo sin IOMMU de traducción). Bufer contiguo reservado una vez (`GFP_DMA32`, `dma_map_single`; `max_blk_count*512`, si no 1 MiB, si no ninguno), escritura = copia antes del comando, lectura = copia en un trabajo (proceso) antes de completar, con `dma_sync_single_*`. Sin IOMMU de traducción el DMA solo va por el bufer; si no se reservó, PIO. `dma_mode=2` se permite sin IOMMU solo con bufer. `pre_req` no mapea en este modo.
+- Contadores `stat_bnc_reqs/bytes/ns/pio`; `bench.sh` y `dma2_*.sh` imprimen la línea «bounce» (ms por MiB y % de la pared). `dma2_comun.sh`: también `BUG:`/`Oops`/`Bad page`/`general protection` como alertas.
+- `probar.sh`: con `dma_bounce` no exige IOMMU de traducción y aborta si el bufer no se reservó o el parámetro no quedó como se pidió.
+- `NOTAS.md` §11 (motivos de seguridad vigentes y no vigentes, diseño, coste), `docs/escalera-dma-mode2.md` §9 (escalera A/B/C con los pasos de GRUB).
+

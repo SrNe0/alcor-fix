@@ -266,3 +266,36 @@ con 4 MiB desaparecen unos 250 ms de cada 100 MB y la escritura sube a ≈ 68-70
 soltar el bus), la mejora será menor o nula. Watchdog de escritura: ahora 3 s + 4 ms por página del tramo; un `timeout` en B2 y no en B1 apunta a ese límite.
 Si algo falla: vigilante duro = apagado completo; blando = el driver ya está en modo 0 (ver §3).
 
+
+## 9. Escalera `dma_bounce` (rama `v0.7-exp`, sin IOMMU de traducción)
+
+Qué se prueba: que el DMA funciona **con un bufer intermedio** (NOTAS §11): el chip solo ve un bufer contiguo propio por debajo de 4 GiB; las peticiones se copian a/desde él. Orden: primero **con la IOMMU puesta** (red de seguridad activa, A), después sin traducción (B, C). Mismos criterios que en §5-§8 más lo que se indica. El módulo se carga siempre con `probar.sh` (carga `src/`, versión `alcor-fix-0.7-exp`); la `.conf` de DKMS 0.6 no sabe nada de `dma_bounce` y no se toca. Si el DKMS 0.6 cargó `alcor` al arrancar, `probar.sh` lo descarga y carga el de `src/`.
+
+Antes de empezar, `make -C src` debe haber compilado sin avisos y el vigilante (`sudo ./dma2_vigilante.sh`) estar en otra terminal. **Criterio de parada común**: un solo `sha256` distinto, `EIO`, `contador!=escrito`, `puntero!=esperado`, `fallbacks a PIO` ≠ 0 o una alerta del vigilante/`dma2_comun.sh` → parar y pasar la salida. Sin IOMMU, un `BUG:`/`Oops`/`Bad page state`/`general protection` en el journal = **apagado completo y no seguir**.
+
+En la salida debe aparecer la línea `bounce: N peticiones por el bufer, X MiB copiados en Y ms (Z ms por MiB; W % de la pared)` y `peticiones no elegibles -> PIO` pequeño (solo las de 1 bloque / CMD17 del arranque). En el journal: `alcor-fix: bufer intermedio de 4096 KiB (dma 0x..., por debajo de 4 GiB)`.
+
+### A. IOMMU activa y `dma_bounce=1` (como el arranque normal; solo cambia el camino de datos)
+```
+sudo PARAMS_ALCOR="use_dma=1 max_blk_count=8192 uhs=104 pio_stats=1 dma_timing=1 dma_mode=2 dma_seg_max_pages=1024 dma_mode2_writes=1 dma_bounce=1" ./probar.sh
+./dma2_lectura.sh leer                   # sha256 contra la referencia (creada con dma_mode=0 en la 0.6)
+REMOUNT=1 ./dma2_escritura.sh            # escritura verificada tras desmontar y montar
+```
+A1: lectura (dos pasadas, sha256). A2: escritura con REMOUNT. A3: `fio`, igual que en §8 (bs=4M, lectura Q1/Q8 y escritura Q1). Comparar con la 0.6 (lectura ≈ 88-93 MB/s, escritura ≈ 72-75 MB/s): la diferencia es el coste de la copia (esperado ≈ 2-3 %; si es mayor, mirar `ms por MiB`). Variante A0 más prudente, si se quiere: `dma_mode=0 max_blk_count=240 dma_bounce=1`.
+
+### B. Un arranque con `iommu=pt` (dominio *identity*: sin traducción) y `dma_bounce=2`
+No se toca `/etc/default/grub`: se edita **solo esta vez** la línea del menú.
+1. Reiniciar; en el menú de GRUB, con la entrada de Linux seleccionada, pulsar **`e`**.
+2. Bajar a la línea que empieza por `linux` (o `linuxefi`) y, al final de esa línea, **quitar `intel_iommu=on`** y añadir **`iommu=pt`** (si hay `iommu=` o `intel_iommu=` más, dejar solo `iommu=pt`).
+3. **Ctrl-X** (o F10) para arrancar. El siguiente reinicio vuelve a la configuración normal.
+4. Comprobar: `cat /sys/bus/pci/devices/0000:02:00.0/iommu_group/type` debe dar `identity`; `cat /proc/cmdline` sin `intel_iommu=on`.
+5. Con DKMS 0.6 instalado el módulo se cargará solo en `use_dma=0`-forzado (PIO, esperado: sin IOMMU de traducción). Descargar y cargar el de `src/`:
+```
+sudo PARAMS_ALCOR="use_dma=1 max_blk_count=8192 uhs=104 pio_stats=1 dma_timing=1 dma_mode=2 dma_seg_max_pages=1024 dma_mode2_writes=1 dma_bounce=2" ./probar.sh
+```
+`probar.sh` aborta si el bufer no se reservó (sin él, en PIO, la prueba no valdría). Después igual que A: `./dma2_lectura.sh leer`, `REMOUNT=1 ./dma2_escritura.sh`, `fio`, y la estabilidad (`dma2_estabilidad.sh`). Una prueba negativa útil (opcional, solo de lectura): cargar con `dma_bounce=0` en este mismo arranque debe dejar `use_dma=0` y `stat_dma_reqs=0` (el DMA directo sigue prohibido sin IOMMU).
+
+### C. (Opcional) `intel_iommu=off`
+Igual que B pero añadiendo `intel_iommu=off` en lugar de `iommu=pt` (`iommu_group/type` no existirá: `probar.sh` lo acepta con `dma_bounce`). Solo si B salió limpia. Con `intel_iommu=off` no hay dominio ni siquiera *identity*: es el caso más cercano a un portátil sin IOMMU.
+
+Si algo falla: vigilante duro = apagado completo; blando = el driver ya ha vuelto a `dma_mode` 0 (§3). Para volver a la configuración habitual basta reiniciar sin editar el menú.
