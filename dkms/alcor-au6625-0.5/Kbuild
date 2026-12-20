@@ -1,0 +1,2 @@
+# alcor-au6625 (alcor-fix): modulos modificados para el lector Alcor AU6625.
+obj-m += alcor_pci.o alcor.o

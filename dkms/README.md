@@ -1,10 +1,10 @@
 # alcor-au6625 (DKMS)
 
-Módulos `alcor_pci` y `alcor` modificados (versión interna `alcor-fix-0.4`, paquete DKMS `alcor-au6625` 0.4)
+Módulos `alcor_pci` y `alcor` modificados (versión interna `alcor-fix-0.5`, paquete DKMS `alcor-au6625` 0.5)
 para el lector SD Alcor AU6625 (1aea:6625). Se recompilan solos con cada kernel nuevo y sustituyen
 a los del kernel.
 
-Contenido de `alcor-au6625-0.4/`: `dkms.conf`, `Kbuild`, `Makefile` (solo para compilar a mano) y las
+Contenido de `alcor-au6625-0.5/`: `dkms.conf`, `Kbuild`, `Makefile` (solo para compilar a mano) y las
 fuentes `alcor.c`, `alcor_pci.c`, `alcor_pci.h`. Si cambias algo en `../src/`, ejecuta antes
 `./sincronizar.sh` (copia las fuentes al árbol DKMS) y sube la versión si ya está instalada (ver al final).
 
@@ -29,9 +29,9 @@ fuentes `alcor.c`, `alcor_pci.c`, `alcor_pci.h`. Si cambias algo en `../src/`, e
 Requiere `dkms` y `linux-headers` del kernel en uso (ambos instalados).
 
 ```
-sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.4
-sudo dkms build alcor-au6625/0.4
-sudo dkms install alcor-au6625/0.4
+sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.5
+sudo dkms build alcor-au6625/0.5
+sudo dkms install alcor-au6625/0.5
 sudo dracut-rebuild         # OBLIGATORIO: el arranque carga los módulos del initramfs, no los de /usr/lib/modules
 dkms status
 ```
@@ -54,7 +54,7 @@ sudo rmmod alcor alcor_pci      # si estaban cargados (también los de probar.sh
 sudo modprobe alcor
 ```
 
-Comprobación (debe salir `updates/dkms` y `alcor-fix-0.4`):
+Comprobación (debe salir `updates/dkms` y `alcor-fix-0.5`):
 
 ```
 modinfo -n alcor alcor_pci
@@ -70,8 +70,8 @@ ejemplo `options alcor pwr_off_ms=100`.
 ## Desinstalación / vuelta atrás
 
 ```
-sudo dkms remove alcor-au6625/0.4 --all      # borra los .ko de updates/dkms y ejecuta depmod
-sudo rm -rf /usr/src/alcor-au6625-0.4        # solo si dkms add dejó ahí una copia
+sudo dkms remove alcor-au6625/0.5 --all      # borra los .ko de updates/dkms y ejecuta depmod
+sudo rm -rf /usr/src/alcor-au6625-0.5        # solo si dkms add dejó ahí una copia
 sudo dracut-rebuild                          # obligatorio: quita los módulos del initramfs
 sudo rmmod alcor alcor_pci
 sudo modprobe alcor                          # vuelve a cargar los del kernel
@@ -87,6 +87,25 @@ sistema levantado.
 
 ## Actualizar a una versión nueva
 
-Cambia `PACKAGE_VERSION` en `dkms.conf` (y el nombre del directorio, p. ej. `alcor-au6625-0.4`), ejecuta
+Cambia `PACKAGE_VERSION` en `dkms.conf` (y el nombre del directorio, p. ej. `alcor-au6625-0.6`), ejecuta
 `./sincronizar.sh` adaptado, y haz `dkms remove alcor-au6625/<versión vieja> --all` antes de `add/build/install` de la nueva y termina con
 `sudo dracut-rebuild` + `sudo lsinitrd /boot/initramfs-linux.img | grep alcor`.
+
+### De la 0.4 a la 0.5 (la 0.4 sigue instalada)
+La 0.5 trae `dma_mode=2` (ver `NOTAS.md` §10 y `docs/escalera-dma-mode2.md`). Sus **valores por defecto son los de la 0.4**: sin
+`modprobe-alcor-fix.conf` el módulo sigue en PIO. El `.conf` nuevo activa `dma_mode=2 dma_seg_max_pages=256
+dma_mode2_writes=1`; el de la 0.4 se conserva como `modprobe-alcor-fix-0.4.conf` por si quieres volver.
+```
+sudo dkms remove alcor-au6625/0.4 --all
+sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.5
+sudo dkms build alcor-au6625/0.5
+sudo dkms install alcor-au6625/0.5
+sudo install -m 644 ~/alcor-fix/dkms/modprobe-alcor-fix.conf /etc/modprobe.d/alcor-fix.conf
+sudo dracut-rebuild
+sudo lsinitrd /boot/initramfs-linux.img | grep alcor         # alcor*.ko.zst y etc/modprobe.d/alcor-fix.conf
+# reiniciar, o con la tarjeta desmontada: sudo rmmod alcor alcor_pci && sudo modprobe alcor
+cat /sys/module/alcor/version                                # alcor-fix-0.5
+grep . /sys/module/alcor/parameters/{use_dma,dma_mode,dma_seg_max_pages,dma_mode2_writes,uhs}
+```
+Volver a la 0.4 con sus opciones: `sudo dkms remove alcor-au6625/0.5 --all`, `dkms add/build/install` de `alcor-au6625-0.4`,
+`sudo install -m 644 ~/alcor-fix/dkms/modprobe-alcor-fix-0.4.conf /etc/modprobe.d/alcor-fix.conf` y `sudo dracut-rebuild`.

@@ -479,3 +479,14 @@ Se eliminan `uhs_f1`, `uhs_aux18v` y los bits 2-5 de `uhs_win` (0x52, LTR, 0x51 
 ## Trigesimotercera tanda (master): fusion de `uhs` y paquete DKMS 0.4
 
 Se fusiona la rama `uhs` en `master` (alcor-fix-0.4). Nuevo paquete `dkms/alcor-au6625-0.4` (el 0.3 se conserva en el repositorio), con ABI `alcor-fix-abi-3` (cambia la interfaz entre modulos: `alcor_pci` exporta el grabador de accesos MMIO que usa `uhs_diag`; **hay que instalar los dos modulos juntos**, como siempre). `modprobe-alcor-fix.conf`: `options alcor use_dma=1 max_blk_count=2048 uhs=104`. Valor por defecto del modulo sin el .conf: `uhs=0`, sin cambios. README: como desactivar UHS (`uhs=0`); UPSTREAM.md: punto 9 (parche UHS-I). srcversion de `alcor.ko` compilado en este equipo: `FC10AF2E60FA7D17D7727D3`.
+
+## Trigesimocuarta tanda (master): alcor-fix-0.5, `dma_mode=2`
+
+Nuevo paquete `dkms/alcor-au6625-0.5` (el 0.4 se conserva en el repositorio); `ALCOR_FIX_VERSION` = `alcor-fix-0.5`, ABI sin cambios (`alcor-fix-abi-3`). Contenido respecto a la 0.4, todo en `alcor.c` (detalle en `NOTAS.md` §10.8-10.10, `docs/plan-dma-adma.md` y `docs/escalera-dma-mode2.md`):
+- **`dma_mode=2`** (parámetro `0444`, def. 0): el chip recibe tramos de hasta `dma_seg_max_pages` páginas contiguas (def. 1, tope 4096; 256 = 1 MiB) con el contador de páginas (MMIO 0x05) y la dirección (MMIO 0x00), sin tocar MMIO 0x0c: una IRQ `DMA_END` por tramo en lugar de una por página. `dma_mode2_writes` (def. 0) lo extiende a las escrituras. Solo con `use_dma != 0`, familia 6625 e IOMMU de traducción; si no, avisa y usa `dma_mode=0`.
+- Con `dma_mode=2`, `mmc->max_seg_size` = `max_blk_count` × 512 (el núcleo MMC lo copia al límite de segmento del PCI y el IOMMU fusiona las páginas); con `dma_mode=0` sigue en 4 KiB.
+- Red de seguridad: lectura de vuelta del contador y del puntero tras cada armado, comprobación de alineación a 4 KiB y de 32 bits de cada segmento mapeado, y ante cualquier anomalía o error en un tramo largo: `-EIO` y modo 0 hasta recargar el módulo.
+- Medición: `dma_timing` (tiempos por página, re-armado, CMD12/CMD13, huecos), `dma_map_dbg`, contadores de tramos y segmentos; `bench.sh`, `dma2_lectura.sh`, `dma2_escritura.sh`, `dma2_vigilante.sh`.
+- **Valores por defecto del módulo sin cambios** (`use_dma=0`, `dma_mode=0`, `uhs=0`). `dkms/modprobe-alcor-fix.conf` pasa a activar `use_dma=1 max_blk_count=2048 uhs=104 dma_mode=2 dma_seg_max_pages=256 dma_mode2_writes=1`; el de la 0.4 queda como `dkms/modprobe-alcor-fix-0.4.conf`. `dkms/sincronizar.sh` copia ahora al árbol 0.5.
+- Medido (Samsung EVO Select U3, SDR104, `fio` O_DIRECT 1 MiB): lectura 87-89 MB/s, escritura 60-62 MB/s (Windows 83 / 74). **Pendiente antes de publicar la 0.5 como versión estable:** `dma2_estabilidad.sh` completo (copia + diff, 1 GB con REMOUNT, reinserción, suspend/resume).
+
