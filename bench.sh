@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # bench.sh: velocidad e integridad de la tarjeta montada (NO necesita sudo).
 #
-# Uso:   ./bench.sh [punto_de_montaje]        (def.: /run/media/$USER/SDCARD)
+# Uso:   ./bench.sh [punto_de_montaje]        (def.: el unico mmcblk montado, o /run/media/$USER/SDCARD)
 #   SIZES="4096 1048576 104857600"  tamanos en bytes (multiplos de 4096; def. 4 KB, 1 MB, 100 MB)
 #   REPS=1                          repeticiones por tamano (cada una con datos aleatorios nuevos)
 #   BENCH_FORCE=1                   permitir un punto de montaje que no sea mmcblk (solo para probar el script)
@@ -23,7 +23,18 @@ set -u
 # Con LC_NUMERIC=es_* EPOCHREALTIME y awk usan coma decimal y la aritmetica se rompe.
 export LC_ALL=C
 
-MNT="${1:-/run/media/$USER/SDCARD}"
+# punto_montaje_tarjeta: punto de montaje del mmcblk montado (con o sin particiones: /dev/mmcblk0 o /dev/mmcblk0p1), cualquiera que
+# sea la etiqueta del sistema de archivos. Imprime uno; si no hay ninguno, el valor por defecto de siempre; si hay varios, ERROR.
+punto_montaje_tarjeta() {
+    local l n
+    l="$(findmnt -rn -o SOURCE,TARGET 2>/dev/null | awk '$1 ~ /^\/dev\/mmcblk[0-9]+(p[0-9]+)?$/ {print $2}' | sort -u)"
+    n="$(printf '%s' "$l" | grep -c .)"
+    if [ "$n" -eq 1 ]; then printf '%b\n' "$l"
+    elif [ "$n" -eq 0 ]; then echo "/run/media/$USER/SDCARD"
+    else echo "ERROR: hay $n tarjetas/particiones mmcblk montadas ($(printf '%s' "$l" | tr '\n' ' ')): pasa el punto de montaje como argumento" >&2; return 1
+    fi
+}
+MNT="${1:-$(punto_montaje_tarjeta)}" || exit 2
 SIZES="${SIZES:-4096 1048576 104857600}"
 REPS="${REPS:-1}"
 BENCH_FORCE="${BENCH_FORCE:-0}"

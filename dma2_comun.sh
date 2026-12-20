@@ -7,6 +7,18 @@ EXCLUIR_RE="PME# supported|_OSC:|OS native features|(AER|DPC): [Ee]nabled|DPC: e
 
 # (BUG/Oops/Bad page/general protection: sin IOMMU un DMA a una direccion equivocada se veria como corrupcion de memoria, no como un fallo del IOMMU.)
 
+# punto_montaje_tarjeta: punto de montaje del mmcblk montado (con o sin particiones: /dev/mmcblk0 o /dev/mmcblk0p1), cualquiera que
+# sea la etiqueta del sistema de archivos. Imprime uno; si no hay ninguno, el valor por defecto de siempre; si hay varios, ERROR.
+punto_montaje_tarjeta() {
+    local l n
+    l="$(findmnt -rn -o SOURCE,TARGET 2>/dev/null | awk '$1 ~ /^\/dev\/mmcblk[0-9]+(p[0-9]+)?$/ {print $2}' | sort -u)"
+    n="$(printf '%s' "$l" | grep -c .)"
+    if [ "$n" -eq 1 ]; then printf '%b\n' "$l"
+    elif [ "$n" -eq 0 ]; then echo "/run/media/$USER/SDCARD"
+    else echo "ERROR: hay $n tarjetas/particiones mmcblk montadas ($(printf '%s' "$l" | tr '\n' ' ')): pasa el punto de montaje como argumento" >&2; return 1
+    fi
+}
+
 # alertas_desde "<fecha para journalctl --since>": imprime el recuento y, si hay, las primeras lineas. Devuelve 0 si hay 0 alertas
 # o si el journal no es legible (sin sudo puede no serlo: entonces lo dice y lo mira el vigilante).
 alertas_desde() {

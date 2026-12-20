@@ -11,7 +11,7 @@ T0="$(date '+%Y-%m-%d %H:%M:%S')"
 export LC_ALL=C
 DIR="$(dirname "$(readlink -f "$0")")"
 source "$DIR/dma2_comun.sh"
-MODO="${1:-}"; MNT="${2:-/run/media/$USER/SDCARD}"
+MODO="${1:-}"; MNT="${2:-$(punto_montaje_tarjeta)}" || { echo "RESULTADO: NO EJECUTADO"; exit 2; }
 SRC="${SRC:-$HOME/Documents/sd}"; GB_MIB="${GB_MIB:-1024}"; REMOUNT="${REMOUNT:-1}"
 PAR=/sys/module/alcor/parameters; BASE="$MNT/.dma2-estab"; MAN="$DIR/logs/dma2-estab.manifest"
 die() { echo "ERROR: $*" >&2; echo "RESULTADO: NO EJECUTADO"; exit 2; }
@@ -32,9 +32,9 @@ remontar() {   # desmonta y vuelve a montar con udisksctl (vacia la cache de pag
     [ "$REMOUNT" = 1 ] && command -v udisksctl > /dev/null || { echo "(sin remontar: se lee con O_DIRECT)"; return 0; }
     sync -f "$MNT" 2>/dev/null || sync
     if udisksctl unmount -b "$DEV" > /dev/null && udisksctl mount -b "$DEV" > /dev/null; then
-        MNT="$(findmnt -no TARGET "$DEV")"; BASE="$MNT/.dma2-estab"; DIRECT=0; echo "remontado en $MNT"
+        MNT="$(findmnt -no TARGET "$DEV" | head -n1)"; BASE="$MNT/.dma2-estab"; DIRECT=0; echo "remontado en $MNT"
     else
-        MNT="$(findmnt -no TARGET "$DEV" 2>/dev/null || echo "$MNT")"; BASE="$MNT/.dma2-estab"
+        NM="$(findmnt -no TARGET "$DEV" 2>/dev/null | head -n1)"; [ -z "$NM" ] || MNT="$NM"; BASE="$MNT/.dma2-estab"
         echo "AVISO: no pude remontar (¿aun montado?): se lee con O_DIRECT"
     fi
 }

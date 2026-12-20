@@ -16,7 +16,7 @@ T0="$(date '+%Y-%m-%d %H:%M:%S')"
 export LC_ALL=C
 DIR="$(dirname "$(readlink -f "$0")")"
 source "$DIR/dma2_comun.sh"
-MNT="${1:-/run/media/$USER/SDCARD}"
+MNT="${1:-$(punto_montaje_tarjeta)}" || { echo "RESULTADO: NO EJECUTADO"; exit 2; }
 PAR=/sys/module/alcor/parameters
 REF="$DIR/logs/dma2-ref.sha256"
 REFF="$MNT/.dma2-ref.bin"
@@ -76,7 +76,7 @@ informe escritura "$s0" "$s1" "$us"; informe_dma escritura "$s0" "$s1"; informe_
 if [ "$REMOUNT" = 1 ]; then
     if command -v udisksctl > /dev/null; then
         udisksctl unmount -b "$SRC_DEV" > /dev/null && udisksctl mount -b "$SRC_DEV" > /dev/null || die "no pude desmontar/montar con udisksctl (el fichero se conserva)."
-        MNT="$(findmnt -no TARGET "$SRC_DEV")"; FILE="$MNT/.dma2-wtest.bin"
+        MNT="$(findmnt -no TARGET "$SRC_DEV" | head -n1)"; FILE="$MNT/.dma2-wtest.bin"
         echo "remontado en $MNT"
     else
         echo "AVISO: REMOUNT=1 pero no hay udisksctl; se relee solo con O_DIRECT."

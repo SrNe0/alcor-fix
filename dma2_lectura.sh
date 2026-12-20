@@ -11,7 +11,7 @@ T0="$(date '+%Y-%m-%d %H:%M:%S')"
 export LC_ALL=C
 DIR="$(dirname "$(readlink -f "$0")")"
 source "$DIR/dma2_comun.sh"
-ACC="${1:-}"; MNT="${2:-/run/media/$USER/SDCARD}"
+ACC="${1:-}"; MNT="${2:-$(punto_montaje_tarjeta)}" || { echo "RESULTADO: NO EJECUTADO"; exit 2; }
 PAR=/sys/module/alcor/parameters
 REF="$DIR/logs/dma2-ref.sha256"
 FILE="$MNT/.dma2-ref.bin"
