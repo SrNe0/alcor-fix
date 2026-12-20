@@ -7,8 +7,10 @@
 # logs/dma2-estab.manifest (logs/ no se sube). Nunca toca otros ficheros de la tarjeta.
 # Variables: SRC (def. ~/Documents/sd), GB_MIB (def. 1024), REMOUNT=0 para no desmontar/montar (se lee con O_DIRECT).
 set -u
+T0="$(date '+%Y-%m-%d %H:%M:%S')"
 export LC_ALL=C
 DIR="$(dirname "$(readlink -f "$0")")"
+source "$DIR/dma2_comun.sh"
 MODO="${1:-}"; MNT="${2:-/run/media/$USER/SDCARD}"
 SRC="${SRC:-$HOME/Documents/sd}"; GB_MIB="${GB_MIB:-1024}"; REMOUNT="${REMOUNT:-1}"
 PAR=/sys/module/alcor/parameters; BASE="$MNT/.dma2-estab"; MAN="$DIR/logs/dma2-estab.manifest"
@@ -51,7 +53,7 @@ verificar() {  # compara todo lo del manifiesto con la tarjeta; imprime fallos
     echo "verificados $n ficheros; fallos: $mal"
     [ "$mal" = 0 ]
 }
-fin() { echo "journal (si es legible) con AER/DPC/TLP/DMAR/anomalia ultimos 20 min: $(journalctl -k --since '-20min' --no-pager 2>/dev/null | grep -Eci 'AER:|DPC|MalfTLP|DMAR.*fault|IO_PAGE_FAULT|dma_mode=2: anomalia|alcor-fix: DMA: (puntero|contador|el chip)')"; }
+fin() { alertas_desde "$T0"; }
 
 echo "=== dma2_estabilidad $MODO $(date -Is) kernel $(uname -r) ==="
 case "$MODO" in

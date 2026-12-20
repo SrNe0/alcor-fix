@@ -7,8 +7,10 @@
 #        real; aqui salen los tiempos) y otra con sha256 contra el de referencia (la comparable con bench.sh); muestra tramos, segmentos DMA, IRQ y (con dma_timing=1) los tiempos por pagina.
 # Aborta si existe ABORTADO-REQUIERE-APAGADO.txt, si la tarjeta no esta montada o si los parametros no son los esperados.
 set -u
+T0="$(date '+%Y-%m-%d %H:%M:%S')"
 export LC_ALL=C
 DIR="$(dirname "$(readlink -f "$0")")"
+source "$DIR/dma2_comun.sh"
 ACC="${1:-}"; MNT="${2:-/run/media/$USER/SDCARD}"
 PAR=/sys/module/alcor/parameters
 REF="$DIR/logs/dma2-ref.sha256"
@@ -78,10 +80,6 @@ for r in $(seq 1 "$REPS"); do
     echo "--- lectura $r, con hash (como bench.sh): $(mbs "$SIZE" "$us") MB/s ($((us / 1000)) ms) ---"
     if [ "$H1" = "$H0" ]; then echo "    sha256 OK"; else echo "    *** SHA256 DISTINTO ***  esperado $H0  leido $H1"; FALLO=1; break; fi
 done
-if J="$(journalctl -k --since "-2min" --no-pager -o short-monotonic 2>/dev/null)" && [ -n "$J" ]; then
-    echo "journal (ultimos 2 min) con AER/DPC/TLP/DMAR/anomalia: $(echo "$J" | grep -Eci 'AER:|DPC|MalfTLP|DMAR.*fault|IO_PAGE_FAULT|alcor-fix: dma_mode=2: anomalia|alcor-fix: DMA: (puntero|contador|el chip)' )"
-else
-    echo "(journalctl no legible sin sudo: el vigilante en la otra terminal es el que lo mira)"
-fi
+alertas_desde "$T0" || FALLO=1
 if [ "$FALLO" = 1 ]; then echo "RESULTADO: FALLO"; exit 1; fi
 echo "RESULTADO: lecturas correctas ($REPS) con dma_mode=$(p dma_mode) dma_seg_max_pages=$(p dma_seg_max_pages)"

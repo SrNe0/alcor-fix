@@ -7,10 +7,11 @@
 # Uso: sudo ./dma2_vigilante.sh        (Ctrl-C para terminar)
 set -u
 DIR="$(dirname "$(readlink -f "$0")")"
+source "$DIR/dma2_comun.sh"
+PATRON="$ALERTA_RE"
 DEV=02:00.0
 MARCA="$DIR/ABORTADO-REQUIERE-APAGADO.txt"
 # AER/DPC/TLP/enlace; IOMMU (DMAR en Intel, AMD-Vi/IO_PAGE_FAULT en AMD); anomalias de alcor-fix
-PATRON="AER:|DPC|MalfTLP|Malformed|DMAR.*(fault|DMA Read|DMA Write)|DMAR: \\[|IO_PAGE_FAULT|not ready|can't recover|D3cold|CHIP[ =]*(0x)?ff|INT_STATUS=0xffffffff|alcor-fix: dma_mode=2: anomalia|alcor-fix: DMA: (puntero|contador|no pude|el chip termino)"
 [ "$(id -u)" -eq 0 ] || { echo "Ejecuta con sudo." >&2; exit 1; }
 alarma() {
     echo
@@ -26,9 +27,9 @@ alarma() {
 VID="$(setpci -s "$DEV" VENDOR_ID 2>&1)"
 [ "$VID" = "1aea" ] || { echo "$DEV no responde ahora (VENDOR_ID=$VID): no empieces." >&2; exit 1; }
 [ -e "$MARCA" ] && echo "AVISO: ya existe $MARCA (una prueba anterior se aborto)."
-echo "Vigilando el journal del nucleo y $DEV (patrones: $PATRON). Ctrl-C para terminar."
+echo "Vigilando el journal del nucleo y $DEV (patrones: ALERTA_RE de dma2_comun.sh, sin las lineas de inicializacion). Ctrl-C para terminar."
 journalctl -k -f -n 0 -o short-monotonic --no-pager 2>/dev/null | while IFS= read -r l; do
-    if printf '%s' "$l" | grep -Eq "$PATRON"; then
+    if printf '%s' "$l" | grep -Eq "$PATRON" && ! printf '%s' "$l" | grep -Eq "$EXCLUIR_RE"; then
         echo "$l"
         alarma "journal: $l"
     fi

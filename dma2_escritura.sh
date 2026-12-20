@@ -12,8 +12,10 @@
 # Aviso: los metadatos del sistema de ficheros (FAT/exFAT: tabla, directorios) tambien se escriben por este camino;
 # haz copia de lo que importe de la tarjeta antes de empezar.
 set -u
+T0="$(date '+%Y-%m-%d %H:%M:%S')"
 export LC_ALL=C
 DIR="$(dirname "$(readlink -f "$0")")"
+source "$DIR/dma2_comun.sh"
 MNT="${1:-/run/media/$USER/SDCARD}"
 PAR=/sys/module/alcor/parameters
 REF="$DIR/logs/dma2-ref.sha256"
@@ -95,9 +97,5 @@ if [ "$HB" != "$HW" ]; then
 fi
 echo "sha256 OK"
 rm -f "$FILE"; sync -f "$MNT" 2>/dev/null || sync
-if J="$(journalctl -k --since "-3min" --no-pager -o short-monotonic 2>/dev/null)" && [ -n "$J" ]; then
-    echo "journal (ultimos 3 min) con AER/DPC/TLP/DMAR/anomalia: $(echo "$J" | grep -Eci 'AER:|DPC|MalfTLP|DMAR.*fault|IO_PAGE_FAULT|alcor-fix: dma_mode=2: anomalia|alcor-fix: DMA: (puntero|contador|el chip)')"
-else
-    echo "(journalctl no legible sin sudo: lo mira el vigilante)"
-fi
+alertas_desde "$T0" || { echo "RESULTADO: escritura verificada, PERO hay alertas en el journal (ver arriba)"; exit 1; }
 echo "RESULTADO: escritura correcta con dma_mode=2 dma_seg_max_pages=$(p dma_seg_max_pages)"
