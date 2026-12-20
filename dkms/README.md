@@ -1,10 +1,10 @@
 # alcor-au6625 (DKMS)
 
-Módulos `alcor_pci` y `alcor` modificados (versión interna `alcor-fix-0.3`, paquete DKMS `alcor-au6625` 0.3)
+Módulos `alcor_pci` y `alcor` modificados (versión interna `alcor-fix-0.4`, paquete DKMS `alcor-au6625` 0.4)
 para el lector SD Alcor AU6625 (1aea:6625). Se recompilan solos con cada kernel nuevo y sustituyen
 a los del kernel.
 
-Contenido de `alcor-au6625-0.3/`: `dkms.conf`, `Kbuild`, `Makefile` (solo para compilar a mano) y las
+Contenido de `alcor-au6625-0.4/`: `dkms.conf`, `Kbuild`, `Makefile` (solo para compilar a mano) y las
 fuentes `alcor.c`, `alcor_pci.c`, `alcor_pci.h`. Si cambias algo en `../src/`, ejecuta antes
 `./sincronizar.sh` (copia las fuentes al árbol DKMS) y sube la versión si ya está instalada (ver al final).
 
@@ -29,9 +29,9 @@ fuentes `alcor.c`, `alcor_pci.c`, `alcor_pci.h`. Si cambias algo en `../src/`, e
 Requiere `dkms` y `linux-headers` del kernel en uso (ambos instalados).
 
 ```
-sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.3
-sudo dkms build alcor-au6625/0.3
-sudo dkms install alcor-au6625/0.3
+sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.4
+sudo dkms build alcor-au6625/0.4
+sudo dkms install alcor-au6625/0.4
 sudo dracut-rebuild         # OBLIGATORIO: el arranque carga los módulos del initramfs, no los de /usr/lib/modules
 dkms status
 ```
@@ -54,7 +54,7 @@ sudo rmmod alcor alcor_pci      # si estaban cargados (también los de probar.sh
 sudo modprobe alcor
 ```
 
-Comprobación (debe salir `updates/dkms` y `alcor-fix-0.3`):
+Comprobación (debe salir `updates/dkms` y `alcor-fix-0.4`):
 
 ```
 modinfo -n alcor alcor_pci
@@ -70,8 +70,8 @@ ejemplo `options alcor pwr_off_ms=100`.
 ## Desinstalación / vuelta atrás
 
 ```
-sudo dkms remove alcor-au6625/0.3 --all      # borra los .ko de updates/dkms y ejecuta depmod
-sudo rm -rf /usr/src/alcor-au6625-0.3        # solo si dkms add dejó ahí una copia
+sudo dkms remove alcor-au6625/0.4 --all      # borra los .ko de updates/dkms y ejecuta depmod
+sudo rm -rf /usr/src/alcor-au6625-0.4        # solo si dkms add dejó ahí una copia
 sudo dracut-rebuild                          # obligatorio: quita los módulos del initramfs
 sudo rmmod alcor alcor_pci
 sudo modprobe alcor                          # vuelve a cargar los del kernel
