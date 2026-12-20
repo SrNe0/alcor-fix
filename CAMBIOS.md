@@ -456,3 +456,14 @@ Nota: con `uhs_diag` el reloj sigue parado ~+20 ms más por las muestras; con `u
 ## Vigesimoctava tanda (rama `uhs`): `uhs_win` bit 5, ignorar la comprobacion «en alto»
 
 Diagnostico experimental (def. 0): con `uhs_win` bit 5 (32), si tras el cambio a 1,8 V las lineas leen bajo, `card_busy()` registra 0x84 (`UHS: uhs_win bit5: lineas en BAJO (0x84=0x....)... se IGNORA`) y devuelve exito, asi que el nucleo sigue con la inicializacion UHS (SDR50, CMD19/tuning). Sirve para saber si la lectura de 0x84 a 1,8 V es fiable o si el cambio en realidad funciona. No cuenta como fallo de `uhs_tries`. Si la tarjeta de verdad no conmuto, el tuning (16 fases) o la E/S fallaran y actua el fallback normal (caps UHS fuera, el nucleo apaga y reintenta sin S18R a 3,3 V). La comprobacion «en bajo» tras CMD11 no se toca.
+
+## Vigesimonovena tanda (rama `uhs`): UHS funciona (SDR50); la comprobacion de lineas a 1,8 V deja de decidir
+
+**Resultado en hardware** (`uhs=50 uhs_win=55`, log `20261219-202055.txt`): la EVO entra en SDR50 a 1,8 V; tuning `0xfff3`, elegida 9; `bench.sh` 100 MB: **lectura 39,08 MB/s, escritura 32,46 MB/s** (antes ~21/~17), 3/3 sha256 OK, 0 errores; lectura de 206 MB verificada con `diff`, `fsck` limpio. Conclusion (NOTAS 8.13): el cambio de tension siempre funciono; 0x84 no refleja las lineas a 1,8 V en este chip y nuestra comprobacion abortaba un cambio bueno.
+- `card_busy()`: tras el cambio a 1,8 V ya no se decide con 0x84 (se registra como informativo si lee bajo); valida el tuning y, si falla, el fallback de siempre (caps UHS fuera, 3,3 V). Se mantiene la comprobacion «todo en bajo» tras CMD11. Windows si comprueba `0x84 & 0x800F == 0x800F` a los 10 ms; por que en Linux lee distinto queda como pregunta abierta.
+- `uhs_win`: bit 5 obsoleto (aceptado), **bit 6 (64)** = comprobacion estricta de antes (solo para comparar). Los bits 2-4 solo activan la configuracion de arranque (antes cualquier bit > 3 lo hacia).
+- Por defecto (sin `uhs`) nada cambia.
+
+## Trigesima tanda (rama `uhs`): `uhs=104` (SDR104, experimental)
+
+`uhs=104` anade `MMC_CAP_UHS_SDR104`; reloj 208 MHz, pads, PLL 416, 0x88 y 0x86[7:6] ya los programaban `set_clock`/`set_timing` (NOTAS 8.3). `uhs_mode` (fallback por errores de E/S a 50 MHz) cubre SDR50 y SDR104. Si el tuning de SDR104 no halla fase buena se quita solo el cap SDR104 (el nucleo reinicia la tarjeta y negocia SDR50; `host->no104`, se rearma al quitar la tarjeta). Compila sin avisos; **sin probar en hardware**. No se escribe 0x0C.

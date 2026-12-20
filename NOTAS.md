@@ -802,6 +802,29 @@ Conclusión: **la hipótesis «regulador de pads en otro registro» no tiene res
 `uhs_f1`) no replique ya. Si el 1,8 V de los pads depende de algo más, no lo controla este driver (otra capa: BIOS/ACPI/firmware, otro estado previo de la tarjeta, o un comportamiento del propio
 chip dependiente de un estado que Windows deja de pasada).
 
+### 8.13 Resultado en hardware: SDR50 funciona; 0x84 no refleja las líneas a 1,8 V
+
+**[SEGURO, medido]** Con `uhs=50 uhs_win=55` (la comprobación «líneas en alto» tras el cambio a 1,8 V ignorada) la Samsung EVO Select entra en **SDR50 a 1,8 V y 100 MHz**
+(log `logs/20261219-202055.txt`):
+- tuning CMD19: fases buenas `0xfff3` (buenas 0-1 y 4-15), tramo más largo 4-15, elegida **9** (`(4+15)>>1`);
+- `bench.sh` 100 MB: **lectura 39,08 MB/s, escritura 32,46 MB/s** (High Speed 3,3 V: ~21/~17 MB/s); 3/3 sha256 correctos, 0 errores;
+- lectura de 206 MB comparada con la copia con `diff` sin diferencias; `fsck` limpio.
+
+Conclusión: **el cambio de tensión siempre funcionó** (CMD11, `0x83=0`, `0x85=0x01`, `0x83=0x80`, reloj). Lo que fallaba era nuestra comprobación: en este chip **la lectura de
+0x84 (16 bits) a 1,8 V no refleja el estado de CMD/DAT0-3** (se queda en `0x01f0` aunque la tarjeta ya opere a 1,8 V y responda a CMD19, CMD18, CMD25). Es independiente del
+reloj (bit 0), de la espera (`uhs_check_ms`), de 0xF1, 0x51, 0x52 y LTR (todo descartado en las pruebas previas, §8.9-§8.12).
+
+**Qué comprueba Windows tras el cambio** (una rutina del driver, sd.c): tras `0x83=0x80` y el reloj, espera 10 ms y exige `(0x84 & 0x800F) == 0x800F` (lectura de 16 bits); si no, devuelve error.
+Es decir, Windows sí usa esa lectura, y en Windows (volcado SDR104, §8.10) lee `FF 81`. Por qué en Linux lee distinto **es una pregunta abierta [HIPÓTESIS]**: ¿lectura de 16 bits frente a dos de
+8 bits?, ¿algún estado previo que Windows deja? Como no se puede replicar de forma fiable, **Linux ya no decide con 0x84 tras el cambio**: el núcleo valida con el tuning (CMD19, 16 fases)
+y, si ninguna fase es buena, el fallback existente quita los caps UHS y la tarjeta vuelve a High Speed a 3,3 V. La comprobación «todo en bajo» tras CMD11 sí se mantiene (funciona).
+`uhs_win` bit 6 (64) recupera la comprobación estricta de antes, solo para comparar; el bit 5 queda obsoleto (aceptado, ya es el comportamiento por defecto).
+
+**SDR104** (`uhs=104`, experimental, sin probar en hardware): `MMC_CAP_UHS_SDR104` además de SDR12/25/50. Los valores ya los programa `set_clock` según §8.3: 208 MHz → `0x72=0x01B3`, `0x88=1`,
+PLL 416 (`0x1a6=0x6e98`, `0x1aa=0x40`), pads `0x43/0x04/0x00`, `0x86` bits 7:6 = 11 (los pone `set_timing` con reloj > 25 MHz). El tuning es el mismo (16 fases, `0x69=0x0C`). Si el
+tuning de SDR104 no halla fase buena se quita solo el cap SDR104 y el núcleo reinicia la tarjeta, que negocia SDR50; si también falla SDR50, el fallback habitual a High Speed.
+Se vuelve a permitir SDR104 al quitar la tarjeta. Referencia de Windows con la misma tarjeta: 85 MB/s lectura, 76 MB/s escritura.
+
 ## 9. Dudas abiertas
 
 - [NO CLARO] Qué valor de `REV` (MMIO 0x7f con función 0) da tu chip, y por tanto si es la variante A o la B. Todo el §1 depende de ello.
