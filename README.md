@@ -57,6 +57,15 @@ your own risk and keep backups of the card contents.
 - UHS-I is opt-in (`uhs=50` / `uhs=104`); if tuning or I/O fails the module falls back to SDR50, then to High
   Speed at 3.3 V.
 
+## Other HP laptops: please test and report
+
+The AU6625 (PCI `1aea:6625`) reportedly appears on about two dozen HP boards (PCI subsystem vendor `103c`), for example
+the Pavilion Gaming 15-cx, Pavilion 15-dk and ENVY 13-ad families. This code has only been tested on **one** laptop (Pavilion Gaming 15-cx0xxx) with one
+reader revision and one card, so reports from other machines are very welcome, working or not. If you have one:
+1. `lspci -nn -d 1aea:` and `sudo lspci -nnvv -d 1aea:6625` (subsystem IDs, link state), `cat /sys/class/dmi/id/product_name`, `uname -r`, the card model.
+2. Try first with the **safe defaults** (install as in "Install" but without the `.conf`: PIO, no UHS), then add options one step at a time (`use_dma=1`, then `uhs=50`/`104`, last `dma_mode=2`). DMA needs a translating IOMMU.
+3. Open an issue with the output of `journalctl -k -b | grep -Ei 'alcor|mmc0|aer'`, what worked, what did not, and speeds (`fio` or `./bench.sh`). Do not post private data from the card.
+
 ## Upstream
 
 The first upstream patch (fixing the order of `remove`, which made `rmmod` take 41 s with a card inserted) was
@@ -257,6 +266,13 @@ mensajes por petición son `dev_dbg` o solo del modo de diagnóstico armado), `p
 `alcor-fix: IOMMU en traduccion … DMA permitido` y los de `mmc0` del núcleo. Parámetros de diagnóstico
 (`dma_arm*`, `dma_solo_armado`, `dma_ptr_strict`, `dma_max_pages`) y, con el valor por defecto 240, `max_blk_count` y los scripts `probar.sh`, `bench.sh`,
 `dma_prueba.sh`, `dma_prueba_escritura.sh` (esta última **escribe en la tarjeta**) solo hacen falta para depurar.
+
+## Otros portátiles HP: ¿puedes probarlo?
+
+El AU6625 (PCI `1aea:6625`) aparece, según se cree, en unas dos docenas de placas de HP (subsistema PCI con fabricante `103c`), por ejemplo las familias Pavilion Gaming 15-cx, Pavilion 15-dk y ENVY 13-ad. Este código solo se ha probado en **un** portátil (Pavilion Gaming 15-cx0xxx), con una revisión del lector y una tarjeta, así que cualquier reporte de otros equipos es bienvenido, funcione o no. Si tienes uno:
+1. `lspci -nn -d 1aea:` y `sudo lspci -nnvv -d 1aea:6625` (subsistema y estado del enlace), `cat /sys/class/dmi/id/product_name`, `uname -r` y el modelo de la tarjeta.
+2. Prueba primero con los **valores por defecto seguros** (instala como arriba pero sin el `.conf`: PIO, sin UHS) y ve añadiendo opciones de una en una (`use_dma=1`, luego `uhs=50`/`104`, y por último `dma_mode=2`). El DMA exige IOMMU de traducción.
+3. Abre un issue con la salida de `journalctl -k -b | grep -Ei 'alcor|mmc0|aer'`, qué funcionó y qué no, y las velocidades (`fio` o `./bench.sh`). No publiques datos privados de la tarjeta.
 
 ## Contenido
 
