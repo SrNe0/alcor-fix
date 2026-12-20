@@ -1,4 +1,6 @@
-# AUR package `alcor-au6625-dkms`
+# Package `alcor-au6625-dkms` (AUR: pending)
+
+Until the AUR account is available the package is installed from this directory: `makepkg -si` (remove: `sudo pacman -R alcor-au6625-dkms`).
 
 Files for the AUR repository (`PKGBUILD`, `alcor-au6625-dkms.install`, `.SRCINFO`). The AUR repo must contain only those three files.
 The package downloads the GitHub tag `v<pkgver>` and installs `dkms/alcor-au6625-<pkgver>` in `/usr/src`.
