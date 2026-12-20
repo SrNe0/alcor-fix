@@ -1050,3 +1050,12 @@ Si 0x6c tuviera solo 21 bits, una petición de 2 MiB programaría 0 bytes: el ch
 
 **Cambios (rama `v0.6-exp`):** con `dma_mode=2`, `max_blk_count` admite hasta 8192 (con `dma_mode=0` sigue el tope de 2048 y se avisa); `mmc->max_seg_size`, `max_segs` y los límites DMA del PCI siguen a `max_blk_count`; si `dma_mode=2` no se puede activar el tope vuelve a 2048; si `dma_seg_max_pages` es menor que las páginas de la petición se arman **varios tramos por petición** (ya era así: p. ej. 4 MiB con 256 páginas por tramo = 4 tramos). Versión `alcor-fix-0.6-exp`. La 0.5 publicada y su paquete DKMS no se tocan.
 
+**Resultados en hardware (2026-12-20, `alcor-fix-0.6`)** — todo con sha256 correcto, 0 EIO / contador / puntero, 0 reinicios del chip y el vigilante en silencio:
+- **0x6c admite 4 MiB** (y 0x05 = 1024 páginas): la incógnita de la tabla queda resuelta hasta 4 MiB; más allá sigue sin probarse.
+- Lecturas A1-A4 (`max_blk_count`/`dma_seg_max_pages` = 4096/256, 4096/512, 8192/256, 8192/1024): **87,9-89,5 MB/s** (`dma2_lectura.sh`, sin hash). `fio` bs=4M, cola 8: 93,0 MB/s. El tamaño del tramo no importa para la lectura: está en el límite del bus y la tarjeta.
+- Escritura 8192/1024 con REMOUNT (`dma2_escritura.sh`): **72,5 MB/s**; `fio` bs=4M: **74,8 MB/s** (cola 1) y **75,5 MB/s** (cola 8).
+- **CMD12:** 27 × 3,0 ms = 82 ms por 100 MB, frente a 102 × 3,3 ms = 339 ms con peticiones de 1 MiB: la espera por CMD12 **no crece** con el tamaño de la petición (era la hipótesis a contrastar) y se cumple lo previsto: ≈ 250 ms menos por 100 MB.
+- **Comparación con Windows (74 / 83):** CrystalDiskMark usa bloques de 1 MiB; con `fio` bs=1M y O_DIRECT el núcleo manda peticiones de 1 MiB y la escritura será menor que la de bs=4M (≈ las cifras de la 0.5), así que **el 74,8 con bs=4M no es una comparación directa**. Medir con bs=1M es lo justo para comparar con esa cifra de Windows.
+- Estabilidad: copia de 57 ficheros + 1 GiB con remontado y `diff` limpio, reinserción de la tarjeta y suspender/reanudar correctos.
+- Observación: en el arranque aparecen 9 mensajes `AER: Correctable Error` del puerto raíz 00:1b.0 (el del lector) a los 2,5 s, antes de cargar el módulo y sin relación con las pruebas; `dma2_comun.sh` los cuenta como alertas si caen dentro de la ventana de una prueba.
+
