@@ -467,3 +467,11 @@ Diagnostico experimental (def. 0): con `uhs_win` bit 5 (32), si tras el cambio a
 ## Trigesima tanda (rama `uhs`): `uhs=104` (SDR104, experimental)
 
 `uhs=104` anade `MMC_CAP_UHS_SDR104`; reloj 208 MHz, pads, PLL 416, 0x88 y 0x86[7:6] ya los programaban `set_clock`/`set_timing` (NOTAS 8.3). `uhs_mode` (fallback por errores de E/S a 50 MHz) cubre SDR50 y SDR104. Si el tuning de SDR104 no halla fase buena se quita solo el cap SDR104 (el nucleo reinicia la tarjeta y negocia SDR50; `host->no104`, se rearma al quitar la tarjeta). Compila sin avisos; **sin probar en hardware**. No se escribe 0x0C.
+
+## Trigesimoprimera tanda (rama `uhs`): SDR104 validado en hardware
+
+`uhs=104 use_dma=1 max_blk_count=2048`, sin `uhs_f1` ni bits de `uhs_win`, EVO Select U3: tuning `0xfe47` (elegida 12; reproducible al reinsertar; tras resume `0xfe4f`, 12); `bench.sh` 100 MB x6: **lectura 60,0-61,5 MB/s, escritura 46,0-46,4 MB/s**, 18/18 sha256, 0 errores del kernel; copia de 206 MB + `diff` identica; reinsercion y suspend/resume correctos (sigue en SDR104 a 1,8 V). SDR50 minimo (solo `uhs=50`): 39/32 MB/s. Progreso (NOTAS 8.14): PIO 1,35/3,76 -> 0.3 21,2/17,0 -> SDR50 39/32 -> SDR104 60/46; Windows 83/74.
+
+## Trigesimosegunda tanda (rama `uhs`): limpieza para fusionar
+
+Se eliminan `uhs_f1`, `uhs_aux18v` y los bits 2-5 de `uhs_win` (0x52, LTR, 0x51 y la comprobacion ignorada), junto con sus campos y funciones (~200 lineas): no hicieron falta. `uhs_win` queda como diagnostico con los bits 0 (reloj de identificacion justo tras 0x83=0x80), 1 (pads Sdr100 antes de CMD11) y 6 (comprobacion estricta de 0x84). Se mantienen `uhs` (def. 0), `uhs_diag` (def. 0), `uhs_check_ms`, `uhs_tries`. Comportamiento por defecto (uhs=0) sin cambios. Los analisis de NOTAS 8.9-8.12 quedan como documentacion de Windows.

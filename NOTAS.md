@@ -825,6 +825,28 @@ PLL 416 (`0x1a6=0x6e98`, `0x1aa=0x40`), pads `0x43/0x04/0x00`, `0x86` bits 7:6 =
 tuning de SDR104 no halla fase buena se quita solo el cap SDR104 y el núcleo reinicia la tarjeta, que negocia SDR50; si también falla SDR50, el fallback habitual a High Speed.
 Se vuelve a permitir SDR104 al quitar la tarjeta. Referencia de Windows con la misma tarjeta: 85 MB/s lectura, 76 MB/s escritura.
 
+### 8.14 SDR104 validado en hardware y tabla de progreso
+
+**[SEGURO, medido]** `uhs=104 use_dma=1 max_blk_count=2048`, **sin** `uhs_f1` ni bits de `uhs_win`, Samsung EVO Select U3, rama `uhs`:
+- tuning `0xfe47`, fase elegida **12** (reproducible tras reinsertar la tarjeta; tras suspend/resume `0xfe4f`, también 12);
+- `bench.sh` 100 MB × 6: lectura **60,0-61,5 MB/s**, escritura **46,0-46,4 MB/s**; 18/18 sha256 correctos; 0 errores del kernel;
+- copia de 206 MB y `diff` idénticos; reinserción correcta; suspend/resume correctos (sigue en SDR104 a 1,8 V, lectura idéntica);
+- SDR50 mínimo (solo `uhs=50`): 39 / 32 MB/s, también correcto.
+
+Como `uhs_f1`, `uhs_aux18v` y los bits 2-5 de `uhs_win` no hicieron falta (ni 0 y 1), **se eliminaron** (quedan `uhs_win` bits 0, 1 y 6 como diagnóstico). Todo el análisis de §8.9-8.12 sobre
+esos registros (0xF1, 0x51-0x57, LTR) sigue siendo válido como documentación de lo que hace Windows, pero **no es necesario para UHS**.
+
+| Etapa | Modo | Lectura MB/s | Escritura MB/s | Notas |
+|---|---|---|---|---|
+| Driver original (PIO) | High Speed 50 MHz, 3,3 V | 1,35 | 3,76 | |
+| alcor-fix 0.3 (`use_dma=1 max_blk_count=2048`) | High Speed 50 MHz, 3,3 V | 21,2 | 17,0 | DMA en lectura y escritura |
+| + `uhs=50` | SDR50 100 MHz, 1,8 V | 39 | 32 | tuning 16 fases; 0x84 no se usa tras el cambio |
+| + `uhs=104` | **SDR104 208 MHz, 1,8 V** | **60-61,5** | **46** | tuning `0xfe47`, fase 12 |
+| Windows (referencia, misma tarjeta y equipo) | SDR104 | 83 | 74 | 85/76 en otra medición |
+
+La diferencia restante con Windows (~27 % en lectura, ~38 % en escritura) no tiene todavía explicación; candidatos [HIPÓTESIS]: tamaño de petición/DMA (1 MiB frente a lo que usa Windows), tiempos entre
+comandos, escritura por páginas con la IRQ de fin, y que Linux no usa la FIFO/doble búfer de la misma forma.
+
 ## 9. Dudas abiertas
 
 - [NO CLARO] Qué valor de `REV` (MMIO 0x7f con función 0) da tu chip, y por tanto si es la variante A o la B. Todo el §1 depende de ello.
