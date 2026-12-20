@@ -1,5 +1,20 @@
 # alcor-fix: Linux fix for the Alcor Micro AU6625 SD card reader (PCI 1aea:6625)
 
+**What it is:** modified `alcor_pci` / `alcor` kernel modules (DKMS) that make the Alcor Micro **AU6625** SD card reader (PCI `1aea:6625`, found in many HP laptops) work well on Linux: reliable detection, **DMA** (with or without an IOMMU, through a bounce buffer) and **UHS-I SDR104**. The in-tree driver does not work on the test laptop.
+
+| Linux, alcor-fix 0.7 vs Windows (same laptop and card) | Read | Write |
+|---|---|---|
+| **alcor-fix 0.7** (`fio`, O_DIRECT, 4 MiB blocks, SDR104) | **92 MB/s** | **74 MB/s** |
+| Windows (official driver) \* | 83 MB/s | 74 MB/s |
+
+\* The Windows figures are **a single CrystalDiskMark capture** (profile and queue depth not recorded): an orientation, not a benchmark. CrystalDiskMark uses 1 MiB blocks, so this is not a like-for-like comparison (see "History / measurements").
+
+**Install** (Arch and derivatives; on other distributions see "Install" below): `git clone https://github.com/SrNe0/alcor-fix.git && cd alcor-fix/aur && makepkg -si`
+
+Experimental, out-of-tree code verified on **one laptop** (HP Pavilion Gaming 15-cx0xxx) and two cards; without an IOMMU the DMA has less protection (see "Warning: experimental").
+
+---
+
 **English summary** (the full documentation is in Spanish below).
 
 ## What this is
@@ -8,37 +23,9 @@ Modified versions of the `alcor_pci` and `alcor` kernel modules that make the Al
 reader work well on Linux: reliable detection and initialization, **DMA** transfers (**with or without an IOMMU**),
 requests of up to 4 MiB, and **UHS-I (SDR50 / SDR104)** with 1.8 V signalling and tuning. Internal version `alcor-fix-0.7`, DKMS package
 `alcor-au6625` 0.7: **installing the package is all you need** (no `/etc/modprobe.d` file, no `intel_iommu=on`). Developed and tested on Linux 7.3.9 (EndeavourOS) with an AU6625 (CHIP 0x25, REV 0xb8) in an
-HP Pavilion Gaming Laptop 15-cx0xxx and one Samsung EVO Select U3 (239 GB SDXC) card.
-
-| Stage | Bus mode | Read | Write |
-|---|---|---|---|
-| alcor-fix, PIO (`use_dma=0`) * | High Speed, 50 MHz, 3.3 V | 1.35 MB/s | 3.76 MB/s |
-| alcor-fix 0.3 (`use_dma=1 max_blk_count=2048`) | High Speed, 50 MHz, 3.3 V | 21.2 MB/s | 17.0 MB/s |
-| + `uhs=50` | SDR50, 100 MHz, 1.8 V | 39 MB/s | 32 MB/s |
-| + `uhs=104` (alcor-fix 0.4, `dma_mode=0`, one 4 KiB page per interrupt) | **SDR104, 208 MHz, 1.8 V** | **70.5 MB/s** (`fio`; 60-61.5 with `bench.sh`, which includes the hash) | **~45 MB/s** |
-| alcor-fix 0.5 (`dma_mode=2`, 256 pages per interrupt, 1 MiB requests) ** | SDR104, 208 MHz, 1.8 V | 86.8 MB/s | 62.8 MB/s |
-| **alcor-fix 0.6** (`dma_mode=2`, 1024 pages per interrupt, **4 MiB requests**) ** | SDR104, 208 MHz, 1.8 V | **93.0 MB/s** | **74.8-75.5 MB/s** |
-| **alcor-fix 0.7**, defaults, **without IOMMU** (bounce buffer, `intel_iommu=on` removed) **** | SDR104, 208 MHz, 1.8 V | 88.4 MB/s (`dd`; `fio` queue depth 8: **91.8-92.0**) | 72.7 MB/s (verified, remount); `fio` `bs=4M`: **72.9-74.3** |
-| alcor-fix 0.7 with a translating IOMMU and `dma_bounce=1` (test of the buffer with the IOMMU safety net on) **** | SDR104, 208 MHz, 1.8 V | 88.5 MB/s | 72.9 MB/s (verified); `fio`: 74.2 |
-| alcor-fix 0.7, defaults, no IOMMU, **second card**: Kingston SDHC 8 GB class 4 (exFAT, no partition table) ***** | High Speed, 50 MHz, 3.3 V (the card has no UHS: correct) | 22.3 MB/s (`fio` bs=4M, queue depth 8; 89 % of the 25 MB/s bus limit) | 5.0 MB/s (card limit) |
-| Windows (official driver, same card and laptop) *** | SDR104 | 83 MB/s | 74 MB/s |
-
-\* Measured with a Kingston microSDHC class 4 card; the in-tree driver does not work on this machine (AER/DPC when the card is enumerated).
-
-\*\* `fio`, O_DIRECT, 100 MB, queue depth 1: 0.4 and 0.5 with 1 MiB blocks (0.5 with queue depth 8: 88.6 / 62.3 MB/s); **0.6 with 4 MiB blocks** (`bs=4M`: writes 74.8 queue depth 1 / 75.5 queue depth 8, reads 93.0 queue depth 8; `dd` reads and a verified `dma2_escritura.sh` write give 87.9-89.5 / 72.5 MB/s), sha256 verified, no kernel errors. `dma_mode=2` makes the chip transfer up to 1 MiB (0.5) or 4 MiB (0.6) per interrupt instead of one 4 KiB page; 4 MiB requests need 4x fewer stop commands (CMD12: 27 x 3.0 ms instead of 102 x 3.3 ms per 100 MB) (details: `docs/escalera-dma-mode2.md`, `NOTAS.md` §10). Method: `fio` is the reference; the older `bench.sh` figures use `dd | sha256sum`, which does not overlap reading and hashing (~0.2 s of hash per 100 MiB on this CPU) and therefore understate reads. Reads are now at the bus/card limit; writes are limited by the card and by the stop command after each request (~2.9 ms per MiB), not by DMA.
-
-\*\*\*\* 0.7 on the same laptop, card and request size as 0.6 (4 MiB), sha256 verified, 0 EIO, 0 pointer/counter mismatches, 0 kernel alerts, plus a stability run (57 files + 1 GiB copy, `diff` clean), and the **installed DKMS package with no `/etc/modprobe.d` file and `intel_iommu=on` removed from GRUB**: 500 MB of random data copied, unmounted/remounted and sha256 OK, reads unchanged after suspend/resume and after card re-insertion (88.4 MB/s, sha256 OK, no alerts). The extra memory copy of the bounce buffer costs about **0.14 ms per MiB (1.2 % of the transfer time)** and is invisible in the speed figures (see `NOTAS.md` §11).
-
-\*\*\*\*\* A second, very different card checked with the 0.7 package installed (no IOMMU, no `.conf`): it is detected without UHS, 300 MB of random data copied, unmounted/remounted and sha256 OK, 0 errors in the journal. The write figure is the card's own limit, not the driver's.
-
-\*\*\* The Windows figures come from **a single CrystalDiskMark capture** (test profile and queue depth not recorded), not from a repeated measurement: treat them as an orientation, not as a benchmark.
-
-**Fair comparison with Windows:** CrystalDiskMark uses 1 MiB blocks, which reach this driver as 1 MiB requests; with `fio` `bs=1M` and O_DIRECT the 0.6 write speed will be lower than the `bs=4M` figure above (about the 0.5 value, since the request size is what changed). The 74.8 / 75.5 MB/s are therefore **not** a like-for-like comparison with the 74 MB/s of Windows; the 0.6 mainly helps large sequential copies (file managers, `cp`, `dd`).
+HP Pavilion Gaming Laptop 15-cx0xxx and two cards (Samsung EVO Select U3 239 GB SDXC; Kingston SDHC 8 GB class 4).
 
 **Since 0.7 the module defaults are the fast ones, chosen per chip family**: on an AU6625-family chip (CHIP 0x25) they are `use_dma=1 uhs=104 dma_mode=2 dma_bounce=2 max_blk_count=8192 dma_seg_max_pages=1024 dma_mode2_writes=1`; on any other Alcor chip the module stays in PIO without UHS as before. Anything you set by hand (`/etc/modprobe.d`, kernel command line) overrides the automatic value; `dkms/modprobe-alcor-fix.conf` is only an *example* to change or disable things. The effective values are printed in the journal (`alcor-fix: parametros efectivos`) and visible in `/sys/module/alcor/parameters/`. If the driver sees an anomaly in a multi-page transfer it falls back to `dma_mode=0` by itself until the module is reloaded. Risks of changing the defaults (only one laptop/card verified) and what a kernel patch would do differently: `NOTAS.md` §11.7.
-
-100 MB with `bench.sh`, sha256 verified, no kernel errors; a 206 MB copy was verified with `diff`; card
-re-insertion and suspend/resume work (the card stays in SDR104 at 1.8 V).
 
 ## Install
 
@@ -74,7 +61,7 @@ That is all: **no `/etc/modprobe.d` file and no `intel_iommu=on`** are needed (i
 
 ## Warning: experimental
 
-This is **out-of-tree, experimental** code, tested with a single reader model/revision and one card. Use it at
+This is **out-of-tree, experimental** code, tested with a single reader model/revision and two cards. Use it at
 your own risk and keep backups of the card contents.
 - **DMA without an IOMMU goes through a bounce buffer, and that gives less protection.** A bus-master device writes to whatever address it is given. With a translating IOMMU (`intel_iommu=on`) a wrong address is blocked and logged. Without one, a wrong write would land in real RAM. Since 0.7, when there is no translating IOMMU (`dma_bounce=2`, the default) the chip is only ever given the address of **one private 4 MiB buffer below 4 GiB**, reserved once when the module loads (the same idea as `sdhci`'s bounce buffer): writes are copied into it before the command, reads are copied out of it afterwards. That removes any dependence on scattered pages and on the chip's 32-bit limit, and a stray or late transfer to an address the driver programmed can only land inside that buffer. It does **not** make the chip safe against an address the driver never programmed (only an IOMMU does that). Nothing like that has been seen: pointer and counter are read back after every transfer, and on a laptop with no IOMMU at all (`intel_iommu=on` removed) all tests ended with sha256 correct and no kernel alerts. If the buffer cannot be reserved, the module uses PIO. The measured price of the extra copy is 0.14 ms per MiB (1.2 %). To disable: `dma_bounce=0` (PIO without IOMMU) or `use_dma=0`. Details and the list of which security reasons still hold: `NOTAS.md` §11.
 - With a translating IOMMU the default (`dma_bounce=2`) keeps the direct DMA path of 0.6 (no copy); `dma_bounce=1` forces the buffer even then.
@@ -85,10 +72,40 @@ your own risk and keep backups of the card contents.
 
 The AU6625 (PCI `1aea:6625`) reportedly appears on about two dozen HP boards (PCI subsystem vendor `103c`), for example
 the Pavilion Gaming 15-cx, Pavilion 15-dk and ENVY 13-ad families. This code has only been tested on **one** laptop (Pavilion Gaming 15-cx0xxx) with one
-reader revision and one card, so reports from other machines are very welcome, working or not. If you have one:
+reader revision and two cards, so reports from other machines are very welcome, working or not. If you have one:
 1. `lspci -nn -d 1aea:` and `sudo lspci -nnvv -d 1aea:6625` (subsystem IDs, link state), `cat /sys/class/dmi/id/product_name`, `uname -r`, the card model.
 2. The 0.7 defaults are the fast ones. If you want to be careful, install as in "Install" and first load the module with `options alcor use_dma=0 uhs=0` (PIO, High Speed: slow but the most conservative), then remove options one step at a time (`uhs=0` first, then `use_dma=0`; `dma_mode=0` and `dma_bounce=0` are the other switches). No IOMMU setting is needed.
 3. Open an issue with the output of `journalctl -k -b | grep -Ei 'alcor|mmc0|aer'`, what worked, what did not, and speeds (`fio` or `./bench.sh`). Do not post private data from the card.
+
+## History / measurements
+
+| Stage | Bus mode | Read | Write |
+|---|---|---|---|
+| alcor-fix, PIO (`use_dma=0`) * | High Speed, 50 MHz, 3.3 V | 1.35 MB/s | 3.76 MB/s |
+| alcor-fix 0.3 (`use_dma=1 max_blk_count=2048`) | High Speed, 50 MHz, 3.3 V | 21.2 MB/s | 17.0 MB/s |
+| + `uhs=50` | SDR50, 100 MHz, 1.8 V | 39 MB/s | 32 MB/s |
+| + `uhs=104` (alcor-fix 0.4, `dma_mode=0`, one 4 KiB page per interrupt) | **SDR104, 208 MHz, 1.8 V** | **70.5 MB/s** (`fio`; 60-61.5 with `bench.sh`, which includes the hash) | **~45 MB/s** |
+| alcor-fix 0.5 (`dma_mode=2`, 256 pages per interrupt, 1 MiB requests) ** | SDR104, 208 MHz, 1.8 V | 86.8 MB/s | 62.8 MB/s |
+| **alcor-fix 0.6** (`dma_mode=2`, 1024 pages per interrupt, **4 MiB requests**) ** | SDR104, 208 MHz, 1.8 V | **93.0 MB/s** | **74.8-75.5 MB/s** |
+| **alcor-fix 0.7**, defaults, **without IOMMU** (bounce buffer, `intel_iommu=on` removed) **** | SDR104, 208 MHz, 1.8 V | 88.4 MB/s (`dd`; `fio` queue depth 8: **91.8-92.0**) | 72.7 MB/s (verified, remount); `fio` `bs=4M`: **72.9-74.3** |
+| alcor-fix 0.7 with a translating IOMMU and `dma_bounce=1` (test of the buffer with the IOMMU safety net on) **** | SDR104, 208 MHz, 1.8 V | 88.5 MB/s | 72.9 MB/s (verified); `fio`: 74.2 |
+| alcor-fix 0.7, defaults, no IOMMU, **second card**: Kingston SDHC 8 GB class 4 (exFAT, no partition table) ***** | High Speed, 50 MHz, 3.3 V (the card has no UHS: correct) | 22.3 MB/s (`fio` bs=4M, queue depth 8; 89 % of the 25 MB/s bus limit) | 5.0 MB/s (card limit) |
+| Windows (official driver, same card and laptop) *** | SDR104 | 83 MB/s | 74 MB/s |
+
+\* Measured with a Kingston microSDHC class 4 card; the in-tree driver does not work on this machine (AER/DPC when the card is enumerated).
+
+\*\* `fio`, O_DIRECT, 100 MB, queue depth 1: 0.4 and 0.5 with 1 MiB blocks (0.5 with queue depth 8: 88.6 / 62.3 MB/s); **0.6 with 4 MiB blocks** (`bs=4M`: writes 74.8 queue depth 1 / 75.5 queue depth 8, reads 93.0 queue depth 8; `dd` reads and a verified `dma2_escritura.sh` write give 87.9-89.5 / 72.5 MB/s), sha256 verified, no kernel errors. `dma_mode=2` makes the chip transfer up to 1 MiB (0.5) or 4 MiB (0.6) per interrupt instead of one 4 KiB page; 4 MiB requests need 4x fewer stop commands (CMD12: 27 x 3.0 ms instead of 102 x 3.3 ms per 100 MB) (details: `docs/escalera-dma-mode2.md`, `NOTAS.md` §10). Method: `fio` is the reference; the older `bench.sh` figures use `dd | sha256sum`, which does not overlap reading and hashing (~0.2 s of hash per 100 MiB on this CPU) and therefore understate reads. Reads are now at the bus/card limit; writes are limited by the card and by the stop command after each request (~2.9 ms per MiB), not by DMA.
+
+\*\*\*\* 0.7 on the same laptop, card and request size as 0.6 (4 MiB), sha256 verified, 0 EIO, 0 pointer/counter mismatches, 0 kernel alerts, plus a stability run (57 files + 1 GiB copy, `diff` clean), and the **installed DKMS package with no `/etc/modprobe.d` file and `intel_iommu=on` removed from GRUB**: 500 MB of random data copied, unmounted/remounted and sha256 OK, reads unchanged after suspend/resume and after card re-insertion (88.4 MB/s, sha256 OK, no alerts). The extra memory copy of the bounce buffer costs about **0.14 ms per MiB (1.2 % of the transfer time)** and is invisible in the speed figures (see `NOTAS.md` §11).
+
+\*\*\*\*\* A second, very different card checked with the 0.7 package installed (no IOMMU, no `.conf`): it is detected without UHS, 300 MB of random data copied, unmounted/remounted and sha256 OK, 0 errors in the journal. The write figure is the card's own limit, not the driver's.
+
+\*\*\* The Windows figures come from **a single CrystalDiskMark capture** (test profile and queue depth not recorded), not from a repeated measurement: treat them as an orientation, not as a benchmark.
+
+**Fair comparison with Windows:** CrystalDiskMark uses 1 MiB blocks, which reach this driver as 1 MiB requests; with `fio` `bs=1M` and O_DIRECT the 0.6 write speed will be lower than the `bs=4M` figure above (about the 0.5 value, since the request size is what changed). The 74.8 / 75.5 MB/s are therefore **not** a like-for-like comparison with the 74 MB/s of Windows; the 0.6 mainly helps large sequential copies (file managers, `cp`, `dd`).
+
+100 MB with `bench.sh`, sha256 verified, no kernel errors; a 206 MB copy was verified with `diff`; card
+re-insertion and suspend/resume work (the card stays in SDR104 at 1.8 V).
 
 ## Upstream
 
@@ -113,85 +130,25 @@ Oleksij Rempel); the original headers are kept.
 
 ## Español
 
+**Qué es:** módulos `alcor_pci` / `alcor` modificados (DKMS) para que el lector SD Alcor Micro **AU6625** (PCI `1aea:6625`, presente en muchos portátiles HP) funcione bien en Linux: detección fiable, **DMA** (con o sin IOMMU, mediante un búfer intermedio) y **UHS-I SDR104**. El driver del kernel no funciona en el portátil de pruebas.
+
+| Linux, alcor-fix 0.7 frente a Windows (mismo portátil y tarjeta) | Lectura | Escritura |
+|---|---|---|
+| **alcor-fix 0.7** (`fio`, O_DIRECT, bloques de 4 MiB, SDR104) | **92 MB/s** | **74 MB/s** |
+| Windows (driver oficial) \* | 83 MB/s | 74 MB/s |
+
+\* Las cifras de Windows salen de **una sola captura de CrystalDiskMark** (no se anotó el perfil ni la cola): son orientativas, no un benchmark. CrystalDiskMark usa bloques de 1 MiB, así que no es una comparación directa (ver «Historial de medidas y parámetros»).
+
+**Instalar** (Arch y derivadas; en otras distribuciones, «Instalar» más abajo): `git clone https://github.com/SrNe0/alcor-fix.git && cd alcor-fix/aur && makepkg -si`
+
+Código experimental, fuera del árbol del kernel, verificado en **un portátil** (HP Pavilion Gaming 15-cx0xxx) y dos tarjetas; sin IOMMU el DMA tiene menos protección (ver «IOMMU: ya no hace falta»).
+
+
 # alcor-fix: lector SD Alcor AU6625 (PCI 1aea:6625) en Linux
 
 Versión de los módulos `alcor_pci` y `alcor` con soporte del AU6625, hecha a partir de `NOTAS.md`
 (comportamiento del hardware) y del código de Linux 7.3.9. Versión interna **`alcor-fix-0.7`**, paquete
 DKMS **`alcor-au6625` 0.7**: **basta instalar el paquete** (sin archivo en `/etc/modprobe.d` y sin `intel_iommu=on`). Detalle de cada cambio y su sección de NOTAS en `CAMBIOS.md`.
-
-| Modo | Lectura | Escritura |
-|---|---|---|
-| PIO (`use_dma=0`) | 1,35 MB/s | 3,76 MB/s |
-| DMA (`use_dma=1`), peticiones de 240 bloques | 16,3 MB/s | 4,25 MB/s |
-
-Cifras medidas con una **Kingston microSDHC clase 4** (la tarjeta de pruebas inicial). El driver del árbol no funciona en este equipo (AER/DPC al enumerar la tarjeta), así que no hay comparación con él.
-
-Con una **Samsung EVO Select U3 de 239 GB** (SDXC, High Speed a 50 MHz), `use_dma=1`, 100 MB con `bench.sh`
-(sha256 correcto, 0 fallbacks, 0 EIO):
-
-| `max_blk_count` | Lectura | Escritura | Peticiones de 100 MB |
-|---|---|---|---|
-| 240 (defecto del módulo) | 20,7 MB/s | 11,0 MB/s | 875 (117 KiB) |
-| **2048** (el de `modprobe-alcor-fix.conf`) | **21,2 MB/s** | **17,0 MB/s** | 100 (1 MiB) |
-
-La lectura ya está en el techo práctico de High Speed (~25 MB/s teóricos); la escritura mejoraba por tener
-menos peticiones (cada una cuesta un CMD12 y la espera de ocupado de la tarjeta). Además se copiaron 206 MB de
-archivos variados a la tarjeta con `max_blk_count=2048` y, tras `drop_caches`, `diff -r` los dio idénticos.
-
-### UHS-I (SDR50 / SDR104)
-
-Con `uhs=104` (en `modprobe-alcor-fix.conf`) la tarjeta se negocia a **1,8 V**: SDR104 a 208 MHz con tuning de 16 fases.
-Medido con la misma Samsung EVO Select U3 (100 MB con `bench.sh`, sha256 correcto, 0 errores; copia de 206 MB + `diff`
-idéntica; reinserción y suspend/resume correctos):
-
-| `uhs` | Modo | Lectura | Escritura |
-|---|---|---|---|
-| 0 (defecto del módulo) | High Speed, 50 MHz, 3,3 V | 21,2 MB/s | 17,0 MB/s |
-| 50 | SDR50, 100 MHz, 1,8 V | 39 MB/s | 32 MB/s |
-| **104** | **SDR104, 208 MHz, 1,8 V** | **60-61,5 MB/s** | **46 MB/s** |
-
-(Windows con la misma tarjeta: 83 / 74 MB/s, CrystalDiskMark.) Si el tuning de SDR104 no halla fase buena, el módulo reintenta en SDR50; si
-tampoco, o si hay un error de E/S, vuelve a High Speed a 3,3 V (o limita el reloj a 50 MHz) y lo anota en el journal
-(`alcor-fix: UHS …`). El modo final: `journalctl -k -b | grep -E 'new .*card|alcor-fix: UHS'` y
-`sudo cat /sys/kernel/debug/mmc0/ios`.
-
-#### `dma_mode=2` (desde la 0.7 es el valor por defecto en la familia 6625; en la 0.5 y la 0.6 lo activaba el `.conf`)
-
-Con `dma_mode=2` el chip mueve **tramos de hasta `dma_seg_max_pages` páginas (0.5: 256 = 1 MiB; 0.6: 1024 = 4 MiB) por cada interrupción** y, en la 0.6, peticiones de hasta 4 MiB (`max_blk_count=8192`): cuatro veces menos CMD12 (27 × 3,0 ms en vez de 102 × 3,3 ms por 100 MB), en lugar de una página de 4 KiB por interrupción. Medido con **`fio`** (O_DIRECT, bloques de 1 MiB, cola 1, SDR104, la misma Samsung EVO Select U3, 100 MB, sha256 correcto, 0 errores, journal limpio):
-
-| | Lectura | Escritura |
-|---|---|---|
-| 0.4, `uhs=104`, `dma_mode=0` (una página por interrupción) | 70,5 MB/s | ~45 MB/s |
-| 0.5, `dma_mode=2`, 256 páginas por tramo, peticiones de 1 MiB (`fio` bs=1M) | 86,8 MB/s | 62,8 MB/s |
-| **0.6, `dma_mode=2`, 1024 páginas por tramo, peticiones de 4 MiB** (`fio` bs=4M, cola 1; lectura con cola 8) | **93,0 MB/s** | **74,8 MB/s** (cola 8: 75,5) |
-| **0.7, valores por defecto, SIN IOMMU** (búfer intermedio; `intel_iommu=on` quitado), peticiones de 4 MiB | 88,4 MB/s (`dd`); **91,8-92,0** (`fio`, cola 8) | 72,7 MB/s (verificada con remontaje); `fio` bs=4M: **72,9-74,3** |
-| 0.7 con IOMMU de traducción y `dma_bounce=1` (prueba del búfer con la red de seguridad de la IOMMU) | 88,5 MB/s | 72,9 MB/s (verificada); `fio`: 74,2 |
-| 0.7, valores por defecto, sin IOMMU, **segunda tarjeta**: Kingston SDHC 8 GB clase 4 (exFAT, sin tabla de particiones); High Speed 50 MHz 3,3 V (no admite UHS: correcto) | 22,3 MB/s (`fio` bs=4M, cola 8; 89 % de los 25 MB/s del bus) | 5,0 MB/s (límite de la tarjeta) |
-| Windows (misma tarjeta y portátil) | 83 MB/s | 74 MB/s |
-
-(Segunda tarjeta con la 0.7: se detecta sin UHS, 300 MB aleatorios copiados, desmontados/montados y con sha256 correcto, 0 errores en el journal; la escritura es el límite de la propia tarjeta.) (0.5 con cola 8: 88,6 / 62,3 MB/s; 0.6 con `dd` a `/dev/null` 87,9-89,5 MB/s y escritura verificada con REMOUNT 72,5 MB/s. Cifras de `bench.sh` con `dma_mode=0`: 60-61,5 / 46 MB/s, pero incluyen el hash.) **La cifra de Windows sale de una sola captura de CrystalDiskMark** (no se anotó el perfil de la prueba ni la profundidad de cola): es una referencia orientativa, no una medida repetida. **Comparación justa con Windows:** CrystalDiskMark usa bloques de 1 MiB, que llegan al driver como peticiones de 1 MiB; con `fio` `bs=1M` y O_DIRECT la escritura de la 0.6 saldrá **menor** que la cifra de `bs=4M` (≈ la de la 0.5, porque lo que cambió es el tamaño de la petición). Los 74,8-75,5 MB/s no son por tanto una comparación directa con los 74 de Windows; la 0.6 mejora sobre todo las copias secuenciales grandes (gestor de ficheros, `cp`, `dd`).
-
-**Sobre el método.** `fio` es la referencia. `bench.sh` lee con `dd | sha256sum`, que **no solapa la lectura y el hash**: `dd` no pide el bloque siguiente hasta que el hash ha consumido el anterior. En este procesador (sin extensiones SHA) el hash de 100 MiB cuesta ≈ 0,2 s, así que sus cifras de lectura subestiman la velocidad real. La lectura ya está en el límite del bus y de la tarjeta; la escritura, limitada por la tarjeta y por el CMD12 de cada petición (≈ 2,9 ms por MiB), no por el DMA (plan de mejora: `docs/plan-cmd23-peticiones.md`).
-
-**Desde la 0.7 los valores por defecto del módulo son los rápidos, elegidos según la familia del chip:** en un chip de la familia AU6625 (CHIP 0x25) son `use_dma=1 uhs=104 dma_mode=2 dma_bounce=2 max_blk_count=8192 dma_seg_max_pages=1024 dma_mode2_writes=1`; en cualquier otro chip Alcor el módulo sigue en PIO y sin UHS. Lo que pongas a mano (`/etc/modprobe.d`, línea del kernel) manda sobre el valor automático; `dkms/modprobe-alcor-fix.conf` es solo un *ejemplo* para cambiar o desactivar cosas. Los valores efectivos salen en el journal (`alcor-fix: parametros efectivos`) y en `/sys/module/alcor/parameters/`. Los riesgos de haber cambiado los defaults (solo hay un portátil y una tarjeta verificados) y qué haría distinto un parche para el kernel están en `NOTAS.md` §11.7. Si el driver detecta una anomalía en un tramo de varias páginas vuelve solo al modo 0 hasta recargar el módulo. Para volver atrás, ver «Volver a PIO» más abajo.
-
-**Si una tarjeta da problemas con UHS** (errores de E/S, no la detecta, cuelgues): desactívalo con `uhs=0` (vuelve a
-High Speed a 3,3 V, ~21/17 MB/s) sin perder el DMA:
-
-```
-sudo sed -i '/^options alcor/{s/ uhs=[0-9]*//;s/$/ uhs=0/}' /etc/modprobe.d/alcor-fix.conf   # o edita a mano: options alcor use_dma=1 max_blk_count=2048 uhs=0
-sudo dracut-rebuild                                                          # obligatorio
-sudo rmmod alcor alcor_pci && sudo modprobe alcor                            # con la tarjeta desmontada, o reinicia
-```
-Parámetros de diagnóstico (todos con valor por defecto que no hace nada): `uhs_diag=1` (traza y volcados del cambio de
-tensión), `uhs_tries` (fallos del cambio a 1,8 V antes de rendirse, def. 3), `uhs_check_ms`, `uhs_win` (bits 0, 1 y 6).
-Detalle y análisis en `NOTAS.md` §8 y `CAMBIOS.md`.
-
-### `max_blk_count`
-Bloques de 512 B máximos por petición (parámetro del módulo `alcor`, solo al cargar). **Por defecto (0.7): automático**,
-**8192** (4 MiB) con `dma_mode=2` efectivo y **240** si no (240 era el valor del driver original del fabricante; no es un límite medido del chip). Con `dma_mode=2` es la única forma de pasar de 2048 = 1 MiB. El registro de longitud (MMIO 0x6c) se ha probado hasta 4 MiB; más no. Si el chip terminase una transferencia
-antes de lo programado, el módulo lo detecta (`-EIO`, contador `stat_dma_eio`). Para volver a 240: quitar
-`max_blk_count=…` del archivo de `modprobe.d` y recargar el módulo (ver «Volver a PIO»).
 
 ## IOMMU: ya no hace falta (búfer intermedio, 0.7)
 
@@ -315,6 +272,82 @@ El AU6625 (PCI `1aea:6625`) aparece, según se cree, en unas dos docenas de plac
 1. `lspci -nn -d 1aea:` y `sudo lspci -nnvv -d 1aea:6625` (subsistema y estado del enlace), `cat /sys/class/dmi/id/product_name`, `uname -r` y el modelo de la tarjeta.
 2. Los valores por defecto de la 0.7 son los rápidos. Si quieres ir con cuidado, instala como arriba y carga primero el módulo con `options alcor use_dma=0 uhs=0` (PIO y High Speed: lento pero lo más conservador) y ve quitando opciones de una en una (primero `uhs=0`, luego `use_dma=0`; `dma_mode=0` y `dma_bounce=0` son los otros interruptores). No hace falta ningún ajuste de IOMMU.
 3. Abre un issue con la salida de `journalctl -k -b | grep -Ei 'alcor|mmc0|aer'`, qué funcionó y qué no, y las velocidades (`fio` o `./bench.sh`). No publiques datos privados de la tarjeta.
+
+## Historial de medidas y parámetros
+
+| Modo | Lectura | Escritura |
+|---|---|---|
+| PIO (`use_dma=0`) | 1,35 MB/s | 3,76 MB/s |
+| DMA (`use_dma=1`), peticiones de 240 bloques | 16,3 MB/s | 4,25 MB/s |
+
+Cifras medidas con una **Kingston microSDHC clase 4** (la tarjeta de pruebas inicial). El driver del árbol no funciona en este equipo (AER/DPC al enumerar la tarjeta), así que no hay comparación con él.
+
+Con una **Samsung EVO Select U3 de 239 GB** (SDXC, High Speed a 50 MHz), `use_dma=1`, 100 MB con `bench.sh`
+(sha256 correcto, 0 fallbacks, 0 EIO):
+
+| `max_blk_count` | Lectura | Escritura | Peticiones de 100 MB |
+|---|---|---|---|
+| 240 (defecto del módulo) | 20,7 MB/s | 11,0 MB/s | 875 (117 KiB) |
+| **2048** (el de `modprobe-alcor-fix.conf`) | **21,2 MB/s** | **17,0 MB/s** | 100 (1 MiB) |
+
+La lectura ya está en el techo práctico de High Speed (~25 MB/s teóricos); la escritura mejoraba por tener
+menos peticiones (cada una cuesta un CMD12 y la espera de ocupado de la tarjeta). Además se copiaron 206 MB de
+archivos variados a la tarjeta con `max_blk_count=2048` y, tras `drop_caches`, `diff -r` los dio idénticos.
+
+### UHS-I (SDR50 / SDR104)
+
+Con `uhs=104` (en `modprobe-alcor-fix.conf`) la tarjeta se negocia a **1,8 V**: SDR104 a 208 MHz con tuning de 16 fases.
+Medido con la misma Samsung EVO Select U3 (100 MB con `bench.sh`, sha256 correcto, 0 errores; copia de 206 MB + `diff`
+idéntica; reinserción y suspend/resume correctos):
+
+| `uhs` | Modo | Lectura | Escritura |
+|---|---|---|---|
+| 0 (defecto del módulo) | High Speed, 50 MHz, 3,3 V | 21,2 MB/s | 17,0 MB/s |
+| 50 | SDR50, 100 MHz, 1,8 V | 39 MB/s | 32 MB/s |
+| **104** | **SDR104, 208 MHz, 1,8 V** | **60-61,5 MB/s** | **46 MB/s** |
+
+(Windows con la misma tarjeta: 83 / 74 MB/s, CrystalDiskMark.) Si el tuning de SDR104 no halla fase buena, el módulo reintenta en SDR50; si
+tampoco, o si hay un error de E/S, vuelve a High Speed a 3,3 V (o limita el reloj a 50 MHz) y lo anota en el journal
+(`alcor-fix: UHS …`). El modo final: `journalctl -k -b | grep -E 'new .*card|alcor-fix: UHS'` y
+`sudo cat /sys/kernel/debug/mmc0/ios`.
+
+#### `dma_mode=2` (desde la 0.7 es el valor por defecto en la familia 6625; en la 0.5 y la 0.6 lo activaba el `.conf`)
+
+Con `dma_mode=2` el chip mueve **tramos de hasta `dma_seg_max_pages` páginas (0.5: 256 = 1 MiB; 0.6: 1024 = 4 MiB) por cada interrupción** y, en la 0.6, peticiones de hasta 4 MiB (`max_blk_count=8192`): cuatro veces menos CMD12 (27 × 3,0 ms en vez de 102 × 3,3 ms por 100 MB), en lugar de una página de 4 KiB por interrupción. Medido con **`fio`** (O_DIRECT, bloques de 1 MiB, cola 1, SDR104, la misma Samsung EVO Select U3, 100 MB, sha256 correcto, 0 errores, journal limpio):
+
+| | Lectura | Escritura |
+|---|---|---|
+| 0.4, `uhs=104`, `dma_mode=0` (una página por interrupción) | 70,5 MB/s | ~45 MB/s |
+| 0.5, `dma_mode=2`, 256 páginas por tramo, peticiones de 1 MiB (`fio` bs=1M) | 86,8 MB/s | 62,8 MB/s |
+| **0.6, `dma_mode=2`, 1024 páginas por tramo, peticiones de 4 MiB** (`fio` bs=4M, cola 1; lectura con cola 8) | **93,0 MB/s** | **74,8 MB/s** (cola 8: 75,5) |
+| **0.7, valores por defecto, SIN IOMMU** (búfer intermedio; `intel_iommu=on` quitado), peticiones de 4 MiB | 88,4 MB/s (`dd`); **91,8-92,0** (`fio`, cola 8) | 72,7 MB/s (verificada con remontaje); `fio` bs=4M: **72,9-74,3** |
+| 0.7 con IOMMU de traducción y `dma_bounce=1` (prueba del búfer con la red de seguridad de la IOMMU) | 88,5 MB/s | 72,9 MB/s (verificada); `fio`: 74,2 |
+| 0.7, valores por defecto, sin IOMMU, **segunda tarjeta**: Kingston SDHC 8 GB clase 4 (exFAT, sin tabla de particiones); High Speed 50 MHz 3,3 V (no admite UHS: correcto) | 22,3 MB/s (`fio` bs=4M, cola 8; 89 % de los 25 MB/s del bus) | 5,0 MB/s (límite de la tarjeta) |
+| Windows (misma tarjeta y portátil) | 83 MB/s | 74 MB/s |
+
+(Segunda tarjeta con la 0.7: se detecta sin UHS, 300 MB aleatorios copiados, desmontados/montados y con sha256 correcto, 0 errores en el journal; la escritura es el límite de la propia tarjeta.) (0.5 con cola 8: 88,6 / 62,3 MB/s; 0.6 con `dd` a `/dev/null` 87,9-89,5 MB/s y escritura verificada con REMOUNT 72,5 MB/s. Cifras de `bench.sh` con `dma_mode=0`: 60-61,5 / 46 MB/s, pero incluyen el hash.) **La cifra de Windows sale de una sola captura de CrystalDiskMark** (no se anotó el perfil de la prueba ni la profundidad de cola): es una referencia orientativa, no una medida repetida. **Comparación justa con Windows:** CrystalDiskMark usa bloques de 1 MiB, que llegan al driver como peticiones de 1 MiB; con `fio` `bs=1M` y O_DIRECT la escritura de la 0.6 saldrá **menor** que la cifra de `bs=4M` (≈ la de la 0.5, porque lo que cambió es el tamaño de la petición). Los 74,8-75,5 MB/s no son por tanto una comparación directa con los 74 de Windows; la 0.6 mejora sobre todo las copias secuenciales grandes (gestor de ficheros, `cp`, `dd`).
+
+**Sobre el método.** `fio` es la referencia. `bench.sh` lee con `dd | sha256sum`, que **no solapa la lectura y el hash**: `dd` no pide el bloque siguiente hasta que el hash ha consumido el anterior. En este procesador (sin extensiones SHA) el hash de 100 MiB cuesta ≈ 0,2 s, así que sus cifras de lectura subestiman la velocidad real. La lectura ya está en el límite del bus y de la tarjeta; la escritura, limitada por la tarjeta y por el CMD12 de cada petición (≈ 2,9 ms por MiB), no por el DMA (plan de mejora: `docs/plan-cmd23-peticiones.md`).
+
+**Desde la 0.7 los valores por defecto del módulo son los rápidos, elegidos según la familia del chip:** en un chip de la familia AU6625 (CHIP 0x25) son `use_dma=1 uhs=104 dma_mode=2 dma_bounce=2 max_blk_count=8192 dma_seg_max_pages=1024 dma_mode2_writes=1`; en cualquier otro chip Alcor el módulo sigue en PIO y sin UHS. Lo que pongas a mano (`/etc/modprobe.d`, línea del kernel) manda sobre el valor automático; `dkms/modprobe-alcor-fix.conf` es solo un *ejemplo* para cambiar o desactivar cosas. Los valores efectivos salen en el journal (`alcor-fix: parametros efectivos`) y en `/sys/module/alcor/parameters/`. Los riesgos de haber cambiado los defaults (solo hay un portátil y una tarjeta verificados) y qué haría distinto un parche para el kernel están en `NOTAS.md` §11.7. Si el driver detecta una anomalía en un tramo de varias páginas vuelve solo al modo 0 hasta recargar el módulo. Para volver atrás, ver «Volver a PIO» más abajo.
+
+**Si una tarjeta da problemas con UHS** (errores de E/S, no la detecta, cuelgues): desactívalo con `uhs=0` (vuelve a
+High Speed a 3,3 V, ~21/17 MB/s) sin perder el DMA:
+
+```
+sudo sed -i '/^options alcor/{s/ uhs=[0-9]*//;s/$/ uhs=0/}' /etc/modprobe.d/alcor-fix.conf   # o edita a mano: options alcor use_dma=1 max_blk_count=2048 uhs=0
+sudo dracut-rebuild                                                          # obligatorio
+sudo rmmod alcor alcor_pci && sudo modprobe alcor                            # con la tarjeta desmontada, o reinicia
+```
+Parámetros de diagnóstico (todos con valor por defecto que no hace nada): `uhs_diag=1` (traza y volcados del cambio de
+tensión), `uhs_tries` (fallos del cambio a 1,8 V antes de rendirse, def. 3), `uhs_check_ms`, `uhs_win` (bits 0, 1 y 6).
+Detalle y análisis en `NOTAS.md` §8 y `CAMBIOS.md`.
+
+### `max_blk_count`
+Bloques de 512 B máximos por petición (parámetro del módulo `alcor`, solo al cargar). **Por defecto (0.7): automático**,
+**8192** (4 MiB) con `dma_mode=2` efectivo y **240** si no (240 era el valor del driver original del fabricante; no es un límite medido del chip). Con `dma_mode=2` es la única forma de pasar de 2048 = 1 MiB. El registro de longitud (MMIO 0x6c) se ha probado hasta 4 MiB; más no. Si el chip terminase una transferencia
+antes de lo programado, el módulo lo detecta (`-EIO`, contador `stat_dma_eio`). Para volver a 240: quitar
+`max_blk_count=…` del archivo de `modprobe.d` y recargar el módulo (ver «Volver a PIO»).
 
 ## Contenido
 
