@@ -1059,3 +1059,42 @@ Si 0x6c tuviera solo 21 bits, una petición de 2 MiB programaría 0 bytes: el ch
 - Estabilidad: copia de 57 ficheros + 1 GiB con remontado y `diff` limpio, reinserción de la tarjeta y suspender/reanudar correctos.
 - Observación: en el arranque aparecen 9 mensajes `AER: Correctable Error` del puerto raíz 00:1b.0 (el del lector) a los 2,5 s, antes de cargar el módulo y sin relación con las pruebas; `dma2_comun.sh` los cuenta como alertas si caen dentro de la ventana de una prueba.
 
+## 11. DMA sin IOMMU de traducción: bufer intermedio (`dma_bounce`, rama `0.7-exp`, no publicada)
+
+### 11.1 Qué exige hoy el driver (0.6)
+Al cargar, con `use_dma != 0` el driver pregunta al dominio IOMMU de `0000:02:00.0`: solo si es de **traducción** (`DMA` o `DMA-FQ`) permite el DMA. Con dominio `identity` (`iommu=pt`), sin IOMMU (`intel_iommu=off`) o sin grupo, fuerza `use_dma=0` (PIO) salvo `dma_sin_iommu=1`, que lo permite «bajo tu responsabilidad». `dma_mode=2` exige además la traducción y **`dma_sin_iommu` no lo habilita**. `probar.sh` aborta si no hay grupo IOMMU o no es de traducción.
+
+### 11.2 Por qué se puso y qué sigue vigente
+Los motivos del principio eran de seguridad: el chip es un maestro de bus que escribe donde le diga el registro de dirección (MMIO 0x00). Con la IOMMU, una dirección equivocada se queda en un fallo registrado en vez de escribir en RAM. Estado de cada motivo con lo medido hasta la 0.6:
+
+| Motivo | Estado |
+|---|---|
+| Se desconocía si el chip movía más datos de los armados o iba a una dirección distinta de la programada | **Ya no vigente en condiciones normales.** En todas las escaleras (lectura y escritura, de 1 a 1024 páginas por tramo, 1 a 4 MiB por petición, estabilidad con copia + 1 GiB, reinserción y suspender) `dma_ptr_mismatch = 0`, `dma_cnt_mismatch = 0`, `dma_eio = 0`, 0 fallbacks, y ningún fallo de DMAR/IOMMU en el journal: las direcciones que el chip tocó estuvieron siempre dentro de lo mapeado. Cada tramo se relee (contador y puntero) y el fin de datos se contrasta con lo armado |
+| Programar el contador de páginas sin haber escrito antes la dirección (hipótesis del MalfTLP con MMIO 0x0C = 0x10, NOTAS §10.7) | **Resuelto en el driver**: 0x0C nunca se escribe; la dirección se escribe y se relee antes de arrancar cada tramo |
+| Direcciones por encima de 4 GiB (el chip solo direcciona 32 bits) | **Resuelto sin IOMMU** con un bufer reservado con `GFP_DMA32` y comprobado (`dirección + tamaño ≤ 4 GiB`) |
+| Páginas dispersas: el chip solo recibe una dirección por tramo, hay que fundir páginas | **Ya no importa** con el bufer: el chip ve un único segmento contiguo |
+| **Estado del chip tras un error, un reset, la extracción de la tarjeta o un fallo de suspensión** (un registro de dirección que conserve un valor antiguo y un motor que escriba tarde en una página que ya no es nuestra) | **Vigente sin IOMMU y sin bufer**; **mitigado con el bufer**: todas las direcciones que el driver ha programado están dentro de un único bufer propio y permanente, así que un DMA tardío o duplicado cae, como mucho, dentro de ese bufer (corrompe la petición en curso, que se detecta con el sha256 y se reintenta), no en una página arbitraria del sistema |
+| **Una dirección que el chip use SIN que el driver la haya programado** (valor de reset, bug del chip, un registro que el driver no conoce) | **Vigente y NO mitigable sin IOMMU.** El bufer no puede impedir una escritura a una dirección que el driver no le dio al chip; solo la IOMMU lo convierte en un fallo registrado. No se ha visto nunca con la 0.6 (con IOMMU habría salido en el journal), pero **no hay medida sin IOMMU** de que no pase |
+
+Conclusión del análisis: el motivo «no sabemos si el driver programa direcciones correctas» ya no se sostiene; el motivo «un chip que escriba donde no se le ha dicho» sigue sin poder descartarse sin IOMMU. Por eso el bufer **sustituye** al camino «DMA directo a páginas del bloque sin IOMMU» (que sigue prohibido salvo `dma_sin_iommu=1`) pero **no es equivalente** a tener IOMMU: se documenta como un modo con menos protección, se prueba por escalones y empieza por lo ya medido con la red de seguridad de la IOMMU puesta (`dma_bounce=1`).
+
+### 11.3 Diseño (sigue el patrón de `sdhci_allocate_bounce_buffer()` del árbol 7.3)
+- **Un bufer contiguo reservado una vez** al cargar el módulo (no por petición): `alloc_pages(GFP_KERNEL | GFP_DMA32 | __GFP_NOWARN | __GFP_NORETRY)` y `dma_map_single(..., DMA_BIDIRECTIONAL)`, como sdhci; se comprueba el error del mapeo, la alineación a 4 KiB y que `dirección + tamaño ≤ 4 GiB`. Tamaño: lo que dé `max_blk_count × 512` (hasta 4 MiB con `dma_mode=2`); si no hay memoria contigua, **1 MiB**; si tampoco, **sin bufer**. Con un bufer menor que la petición pedida, `max_blk_count` baja a lo que cabe. Se libera al descargar (acción `devm`).
+- **Escritura**: en `alcor_request()` (contexto de proceso, antes de enviar CMD25): `dma_sync_single_for_cpu` → `sg_copy_to_buffer` → `dma_sync_single_for_device`. **Lectura**: al terminar el DMA sin errores, `alcor_request_complete()` no completa en la IRQ: encola un trabajo que hace `dma_sync_single_for_cpu` → `sg_copy_from_buffer` a las páginas del bloque y solo entonces completa la petición (no se copian megabytes en la IRQ; sdhci hace lo mismo al terminar). Con error no se copia nada.
+- `pre_req()` no mapea nada en este modo (el bufer es único: la petición siguiente no puede preparar nada mientras la anterior lo usa; sdhci lo evita igual). El `dma_map_sg` por petición desaparece, y con él la dependencia de que el IOMMU funda páginas.
+- El chip recibe **un solo segmento** (`bounce_addr`, longitud de la petición): con `dma_mode=2`, tramos de `dma_seg_max_pages` páginas contiguas; con `dma_mode=0`, una página por IRQ, como siempre. Todas las comprobaciones (puntero, contador, fin anticipado, anomalía → modo 0) siguen igual.
+- **Lo que no es elegible va por PIO**, nunca por DMA directo: peticiones que no son CMD18/CMD25, de menos de 4 KiB, no múltiplos de 4 KiB, `blksz` no múltiplo de 4, o mayores que el bufer (contador `stat_bnc_pio`). Si `dma_bounce` está activo pero el bufer no se pudo reservar: **sin IOMMU de traducción → `use_dma=0`** (salvo `dma_sin_iommu=1`, que da el camino directo de siempre); con IOMMU de traducción → el camino de la 0.6.
+- El fallback a PIO a mitad de una petición con bufer anula la copia de salida (PIO escribe directamente en las páginas del bloque).
+
+### 11.4 Parámetro `dma_bounce` (0444)
+| Valor | Efecto |
+|---|---|
+| **0** (defecto) | Sin bufer. **Idéntico a la 0.6** (con IOMMU de traducción todo igual; sin ella, `use_dma=0`) |
+| 1 | Siempre por el bufer, **también con IOMMU en traducción** (para probar con la red de seguridad de la IOMMU activa) |
+| 2 | Automático: por el bufer **solo si no hay IOMMU de traducción**; con IOMMU, como la 0.6 |
+
+Exige `use_dma=1` (con `use_dma=2` se ignora con aviso). Combina con `dma_mode=0` y con `dma_mode=2` (sin IOMMU, `dma_mode=2` pasa a permitirse **solo con bufer**).
+
+### 11.5 Coste y estadísticas
+Cada petición añade una copia de memoria: de las páginas del bloque al bufer (escritura) o al revés (lectura), no solapada con el DMA. [HIPÓTESIS] Con ≈ 4 GB/s de copia son ≈ 0,25 ms por MiB, ≈ 2-3 % de lo que tarda la tarjeta a 90 MB/s (≈ 11 ms por MiB), y en lectura la copia de salida bloquea la petición siguiente. Se mide: `stat_bnc_reqs`, `stat_bnc_bytes`, `stat_bnc_ns`, `stat_bnc_pio`; `bench.sh` y `dma2_*.sh` imprimen «bounce: N peticiones, X MiB copiados en Y ms (Z ms por MiB; W % de la pared), K no elegibles → PIO».
+
