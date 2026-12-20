@@ -521,3 +521,9 @@ Nuevo paquete `dkms/alcor-au6625-0.5` (el 0.4 se conserva en el repositorio); `A
 - Verificación final del paquete DKMS 0.7 instalado, sin IOMMU y sin `/etc/modprobe.d` (`NOTAS.md` §11.8): `fio` bs=4M escritura 72,9 / lectura cola 8 91,8 MB/s; 500 MB con `cp` + remontaje + sha256 correctos; lectura tras suspender y tras reinsertar 88,4 MB/s, sha256 correcto, 0 alertas. Corregido `dma2_escritura.sh`/`dma2_estabilidad.sh`: `dma_mode2_writes` se acepta como `Y` o `1`.
 - Segunda tarjeta verificada con la 0.7 (`NOTAS.md` §11.9): Kingston SDHC 8 GB clase 4, exFAT sin tabla de particiones, High Speed 50 MHz 3,3 V (sin UHS, correcto); `fio` bs=4M lectura cola 8 22,3 MB/s (89 % del bus), escritura 5,0 MB/s (límite de la tarjeta); 300 MB con `cp` + remontaje + sha256 correctos; 0 errores. `dma2_*.sh` y `bench.sh`: el punto de montaje por defecto es el `mmcblk` montado (con o sin particiones, cualquier etiqueta).
 
+## Trigesimoctava tanda (2026-12-20): paquete AUR `alcor-au6625-dkms` 0.7 (preparado, sin publicar)
+
+- `aur/`: `PKGBUILD` (arch=any, depends=dkms, `GPL-2.0-or-later` como en los ficheros originales, fuente = tarball del tag `v0.7` con sha256 real, instala `dkms/alcor-au6625-0.7` en `/usr/src/alcor-au6625-0.7`, comprueba que `PACKAGE_VERSION` coincide con `pkgver`), `alcor-au6625-dkms.install` (mensajes; no reconstruye nada), `.SRCINFO`.
+- Comprobado el comportamiento de los hooks estándar: los de mkinitcpio y eos-dracut se disparan con `usr/src/*/dkms.conf` y corren después del de DKMS, así que regeneran el initramfs solos; no se incluye ningún hook propio.
+- README (en/es): instalación por AUR como método principal y la manual como alternativa.
+
