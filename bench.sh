@@ -106,7 +106,7 @@ echo "tamanos: $SIZES  repeticiones: $REPS"
 echo
 
 # ---- contadores ----
-NAMES="irqs irq_ns irq_buf irq_dend irq_dmaend irq_cmd irq_wake thr_runs thr_ns rd_blocks rd_ns wr_blocks wr_ns data_reqs data_ns data_blocks dma_reqs dma_pages dma_same_addr dma_fallbacks dma_ptr_mismatch dma_cnt_mismatch dma_eio tm_reqs tm_req_ns tm_first_n tm_first_ns tm_cyc_n tm_cyc_ns tm_rearm_n tm_rearm_ns tm_dend_n tm_dend_ns tm_tail_n tm_tail_ns tm_stread_n tm_stread_ns tm_busy_n tm_busy_ns tm_c13_n tm_c13_ns tm_gap_n tm_gap_ns tm_h0 tm_h1 tm_h2 tm_h3 tm_h4 tm_h5 tm_h6 tm_h7"
+NAMES="irqs irq_ns irq_buf irq_dend irq_dmaend irq_cmd irq_wake thr_runs thr_ns rd_blocks rd_ns wr_blocks wr_ns data_reqs data_ns data_blocks dma_reqs dma_pages dma_same_addr dma_fallbacks dma_ptr_mismatch dma_cnt_mismatch dma_eio tm_reqs tm_req_ns tm_first_n tm_first_ns tm_cyc_n tm_cyc_ns tm_rearm_n tm_rearm_ns tm_dend_n tm_dend_ns tm_tail_n tm_tail_ns tm_stread_n tm_stread_ns tm_busy_n tm_busy_ns tm_c13_n tm_c13_ns tm_gap_n tm_gap_ns tm_h0 tm_h1 tm_h2 tm_h3 tm_h4 tm_h5 tm_h6 tm_h7 dma_runs dma_segs dma_seg_reqs dma_sgh0 dma_sgh1 dma_sgh2 dma_sgh3 dma_sgh4 dma_sgh5 tm_first_pg tm_cyc_pg tm_rearm_pg"
 snap() { local n; for n in $NAMES; do echo -n "$(cat "$PAR/stat_$n" 2>/dev/null || echo 0) "; done; echo; }
 # informe de una fase: $1 etiqueta, $2 snapshot antes, $3 despues, $4 us de pared
 informe() {
@@ -132,7 +132,11 @@ informe_dma() {
         n=split(names,N," "); split(a,A," "); split(b,B," ");
         for(i=1;i<=n;i++) d[N[i]]=B[i]-A[i];
         if ((ud!="0" && ud!="?") || d["dma_reqs"]>0 || d["dma_pages"]>0 || d["dma_fallbacks"]>0 || d["dma_ptr_mismatch"]>0 || d["dma_cnt_mismatch"]>0 || d["dma_eio"]>0)
-            printf "    [%s] DMA: %d reqs, %d paginas, fallbacks a PIO %d, puntero!=esperado %d, contador!=1 %d, EIO %d%s\n", lab, d["dma_reqs"], d["dma_pages"], d["dma_fallbacks"], d["dma_ptr_mismatch"], d["dma_cnt_mismatch"], d["dma_eio"], (d["dma_ptr_mismatch"]+d["dma_cnt_mismatch"]+d["dma_eio"]>0 ? "   <-- REVISAR" : "");
+            printf "    [%s] DMA: %d reqs, %d paginas, fallbacks a PIO %d, puntero!=esperado %d, contador!=escrito %d, EIO %d%s\n", lab, d["dma_reqs"], d["dma_pages"], d["dma_fallbacks"], d["dma_ptr_mismatch"], d["dma_cnt_mismatch"], d["dma_eio"], (d["dma_ptr_mismatch"]+d["dma_cnt_mismatch"]+d["dma_eio"]>0 ? "   <-- REVISAR" : "");
+        if (d["dma_runs"]>0 && d["dma_reqs"]>0) {
+            printf "    [%s] tramos: %d (%.1f por peticion, %.1f paginas por tramo; IRQ DMA_END %d = %.1f por peticion)\n", lab, d["dma_runs"], d["dma_runs"]/d["dma_reqs"], d["dma_pages"]/d["dma_runs"], d["irq_dmaend"], d["irq_dmaend"]/d["dma_reqs"];
+            if (d["dma_seg_reqs"]>0) printf "    [%s] segmentos DMA mapeados: %.1f por peticion (el IOMMU %s); longitud en paginas: 1: %d | 2-3: %d | 4-15: %d | 16-63: %d | 64-255: %d | >=256: %d\n", lab, d["dma_segs"]/d["dma_seg_reqs"], (d["dma_segs"]/d["dma_seg_reqs"] < d["dma_pages"]/d["dma_reqs"] ? "fusiona" : "NO fusiona"), d["dma_sgh0"], d["dma_sgh1"], d["dma_sgh2"], d["dma_sgh3"], d["dma_sgh4"], d["dma_sgh5"];
+        }
     }'
 }
 
@@ -148,15 +152,16 @@ informe_tm() {
         for(i=1;i<=n;i++) d[N[i]]=B[i]-A[i];
         if (d["tm_reqs"]==0) { printf "    [%s] dma_timing: sin peticiones DMA en esta fase\n", lab; exit }
         ideal = 4096/(mhz*bits/8);      # us por pagina a mhz MHz con bits lineas (sin CRC ni pausas)
-        cyc=us(d["tm_cyc_ns"],d["tm_cyc_n"]); rea=us(d["tm_rearm_ns"],d["tm_rearm_n"]);
+        cyc=us(d["tm_cyc_ns"],d["tm_cyc_pg"]>0 ? d["tm_cyc_pg"] : d["tm_cyc_n"]); rea=us(d["tm_rearm_ns"],d["tm_rearm_pg"]>0 ? d["tm_rearm_pg"] : d["tm_rearm_n"]);
+        ppt = (d["tm_cyc_n"]>0 && d["tm_cyc_pg"]>0) ? d["tm_cyc_pg"]/d["tm_cyc_n"] : 1;
         fst=us(d["tm_first_ns"],d["tm_first_n"]); per=cyc+rea;
-        printf "    [%s] TIEMPOS (dma_timing; %d peticiones, %d paginas; bus %d MHz x %d bits: ideal %.1f us/pagina = %.1f MB/s)\n", lab, d["tm_reqs"], d["tm_first_n"]+d["tm_cyc_n"], mhz, bits, ideal, 4096/ideal;
-        printf "    [%s]   armada -> IRQ de la pagina 2..N: %.1f us de media (bus + tarjeta + latencia IRQ; exceso sobre el ideal %.1f us)\n", lab, cyc, cyc-ideal;
-        printf "    [%s]   IRQ -> pagina siguiente armada:  %.1f us de media (software; la lectura de INT_STATUS sola: %.1f us)\n", lab, rea, us(d["tm_stread_ns"],d["tm_stread_n"]);
+        printf "    [%s] TIEMPOS (dma_timing; %d peticiones, %d tramos de %.1f paginas de media; bus %d MHz x %d bits: ideal %.1f us/pagina = %.1f MB/s)\n", lab, d["tm_reqs"], d["tm_first_n"]+d["tm_cyc_n"], ppt, mhz, bits, ideal, 4096/ideal;
+        printf "    [%s]   armada -> IRQ de los tramos 2..N: %.1f us POR PAGINA (bus + tarjeta + latencia IRQ; exceso sobre el ideal %.1f us)\n", lab, cyc, cyc-ideal;
+        printf "    [%s]   IRQ -> tramo siguiente armado:  %.1f us POR PAGINA (%.1f us por tramo; la lectura de INT_STATUS sola: %.1f us)\n", lab, rea, us(d["tm_rearm_ns"],d["tm_rearm_n"]), us(d["tm_stread_ns"],d["tm_stread_n"]);
         if (per>0) printf "    [%s]   periodo por pagina = %.1f us -> %.1f MB/s en regimen; con re-armado 0: %.1f MB/s; con ciclo = ideal: %.1f MB/s\n", lab, per, 4096/per, (cyc>0?4096/cyc:0), 4096/(ideal+rea);
-        printf "    [%s]   histograma del ciclo armada->IRQ (paginas 2..N): <=40us %d | <=48 %d | <=56 %d | <=64 %d | <=80 %d | <=128 %d | <=512 %d | >512us %d\n", lab, d["tm_h0"],d["tm_h1"],d["tm_h2"],d["tm_h3"],d["tm_h4"],d["tm_h5"],d["tm_h6"],d["tm_h7"];
+        printf "    [%s]   histograma del ciclo armada->IRQ por pagina (tramos 2..N; un tramo cuenta tantas veces como paginas): <=40us %d | <=48 %d | <=56 %d | <=64 %d | <=80 %d | <=128 %d | <=512 %d | >512us %d\n", lab, d["tm_h0"],d["tm_h1"],d["tm_h2"],d["tm_h3"],d["tm_h4"],d["tm_h5"],d["tm_h6"],d["tm_h7"];
         r=d["tm_reqs"];
-        printf "    [%s]   por peticion (%d paginas de media): pagina 1 (armada -> IRQ, incluye latencia de la tarjeta) %.1f us; ultimo DMA_END -> DATA_END %.1f us; ultimo DMA_END -> fin de datos %.1f us\n", lab, (d["tm_first_n"]+d["tm_cyc_n"])/r, fst, us(d["tm_dend_ns"],r), us(d["tm_tail_ns"],r);
+        printf "    [%s]   por peticion (%.1f tramos de media): primer tramo (armada -> IRQ, incluye latencia de la tarjeta) %.1f us; ultimo DMA_END -> DATA_END %.1f us; ultimo DMA_END -> fin de datos %.1f us\n", lab, (d["tm_first_n"]+d["tm_cyc_n"])/r, fst, us(d["tm_dend_ns"],r), us(d["tm_tail_ns"],r);
         sum = d["tm_first_ns"]+d["tm_cyc_ns"]+d["tm_rearm_ns"]+d["tm_tail_ns"];
         printf "    [%s]   pared de la peticion (alcor_request -> fin) %.1f us de media: datos %.1f us (%.0f%%) + resto %.1f us (CMD18/25, respuesta, CMD12, armado inicial)\n", lab, d["tm_req_ns"]/r/1000, sum/r/1000, 100*sum/d["tm_req_ns"], (d["tm_req_ns"]-sum)/r/1000;
         if (d["tm_busy_n"]>0) printf "    [%s]   comandos R1b (CMD12 con busy): %d, espera media envio -> CMD_END %.1f us, total %.1f ms\n", lab, d["tm_busy_n"], us(d["tm_busy_ns"],d["tm_busy_n"]), d["tm_busy_ns"]/1e6;
