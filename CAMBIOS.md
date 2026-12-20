@@ -475,3 +475,7 @@ Diagnostico experimental (def. 0): con `uhs_win` bit 5 (32), si tras el cambio a
 ## Trigesimosegunda tanda (rama `uhs`): limpieza para fusionar
 
 Se eliminan `uhs_f1`, `uhs_aux18v` y los bits 2-5 de `uhs_win` (0x52, LTR, 0x51 y la comprobacion ignorada), junto con sus campos y funciones (~200 lineas): no hicieron falta. `uhs_win` queda como diagnostico con los bits 0 (reloj de identificacion justo tras 0x83=0x80), 1 (pads Sdr100 antes de CMD11) y 6 (comprobacion estricta de 0x84). Se mantienen `uhs` (def. 0), `uhs_diag` (def. 0), `uhs_check_ms`, `uhs_tries`. Comportamiento por defecto (uhs=0) sin cambios. Los analisis de NOTAS 8.9-8.12 quedan como documentacion de Windows.
+
+## Trigesimotercera tanda (master): fusion de `uhs` y paquete DKMS 0.4
+
+Se fusiona la rama `uhs` en `master` (alcor-fix-0.4). Nuevo paquete `dkms/alcor-au6625-0.4` (el 0.3 se conserva en el repositorio), con ABI `alcor-fix-abi-3` (cambia la interfaz entre modulos: `alcor_pci` exporta el grabador de accesos MMIO que usa `uhs_diag`; **hay que instalar los dos modulos juntos**, como siempre). `modprobe-alcor-fix.conf`: `options alcor use_dma=1 max_blk_count=2048 uhs=104`. Valor por defecto del modulo sin el .conf: `uhs=0`, sin cambios. README: como desactivar UHS (`uhs=0`); UPSTREAM.md: punto 9 (parche UHS-I). srcversion de `alcor.ko` compilado en este equipo: `FC10AF2E60FA7D17D7727D3`.
