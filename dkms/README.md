@@ -1,10 +1,10 @@
 # alcor-au6625 (DKMS)
 
-Módulos `alcor_pci` y `alcor` modificados (versión interna `alcor-fix-0.6`, paquete DKMS `alcor-au6625` 0.6)
+Módulos `alcor_pci` y `alcor` modificados (versión interna `alcor-fix-0.7`, paquete DKMS `alcor-au6625` 0.7)
 para el lector SD Alcor AU6625 (1aea:6625). Se recompilan solos con cada kernel nuevo y sustituyen
 a los del kernel.
 
-Contenido de `alcor-au6625-0.6/`: `dkms.conf`, `Kbuild`, `Makefile` (solo para compilar a mano) y las
+Contenido de `alcor-au6625-0.7/`: `dkms.conf`, `Kbuild`, `Makefile` (solo para compilar a mano) y las
 fuentes `alcor.c`, `alcor_pci.c`, `alcor_pci.h`. Si cambias algo en `../src/`, ejecuta antes
 `./sincronizar.sh` (copia las fuentes al árbol DKMS) y sube la versión si ya está instalada (ver al final).
 
@@ -29,9 +29,9 @@ fuentes `alcor.c`, `alcor_pci.c`, `alcor_pci.h`. Si cambias algo en `../src/`, e
 Requiere `dkms` y `linux-headers` del kernel en uso (ambos instalados).
 
 ```
-sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.6
-sudo dkms build alcor-au6625/0.6
-sudo dkms install alcor-au6625/0.6
+sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.7
+sudo dkms build alcor-au6625/0.7
+sudo dkms install alcor-au6625/0.7
 sudo dracut-rebuild         # OBLIGATORIO: el arranque carga los módulos del initramfs, no los de /usr/lib/modules
 dkms status
 ```
@@ -54,7 +54,7 @@ sudo rmmod alcor alcor_pci      # si estaban cargados (también los de probar.sh
 sudo modprobe alcor
 ```
 
-Comprobación (debe salir `updates/dkms` y `alcor-fix-0.6`):
+Comprobación (debe salir `updates/dkms` y `alcor-fix-0.7`):
 
 ```
 modinfo -n alcor alcor_pci
@@ -63,15 +63,15 @@ cat /sys/module/alcor/version
 journalctl -k -b | grep -i 'alcor-fix: CHIP'
 ```
 
-Para el DMA (`use_dma=1`, `max_blk_count=2048`) ver `modprobe-alcor-fix.conf` y el `README.md` principal. Sin parámetros el módulo usa PIO. Los parámetros (`pwr_off_ms`, `pwr_settle_ms`,
+Desde la 0.7 **no hace falta ningún archivo en `/etc/modprobe.d`**: los valores por defecto del módulo son los buenos para la familia AU6625 (`NOTAS.md` §11.7); `modprobe-alcor-fix.conf` es solo un ejemplo para cambiar o desactivar cosas. Los parámetros (`pwr_off_ms`, `pwr_settle_ms`,
 `cmd_delay_us`, `detect_delay_ms`, `force_pio`) pueden fijarse en `/etc/modprobe.d/alcor-au6625.conf`, por
 ejemplo `options alcor pwr_off_ms=100`.
 
 ## Desinstalación / vuelta atrás
 
 ```
-sudo dkms remove alcor-au6625/0.6 --all      # borra los .ko de updates/dkms y ejecuta depmod
-sudo rm -rf /usr/src/alcor-au6625-0.6        # solo si dkms add dejó ahí una copia
+sudo dkms remove alcor-au6625/0.7 --all      # borra los .ko de updates/dkms y ejecuta depmod
+sudo rm -rf /usr/src/alcor-au6625-0.7        # solo si dkms add dejó ahí una copia
 sudo dracut-rebuild                          # obligatorio: quita los módulos del initramfs
 sudo rmmod alcor alcor_pci
 sudo modprobe alcor                          # vuelve a cargar los del kernel
@@ -90,6 +90,22 @@ sistema levantado.
 Cambia `PACKAGE_VERSION` en `dkms.conf` (y el nombre del directorio, p. ej. `alcor-au6625-0.7`), ejecuta
 `./sincronizar.sh` adaptado, y haz `dkms remove alcor-au6625/<versión vieja> --all` antes de `add/build/install` de la nueva y termina con
 `sudo dracut-rebuild` + `sudo lsinitrd /boot/initramfs-linux.img | grep alcor`.
+
+### De la 0.6 a la 0.7 (la 0.6 sigue instalada, con su `/etc/modprobe.d/alcor-fix.conf`)
+La 0.7 añade el búfer intermedio (`dma_bounce`, `NOTAS.md` §11) y sus **valores por defecto son los rápidos** (en la familia 6625: `use_dma=1 uhs=104 dma_mode=2 dma_bounce=2 max_blk_count=8192 dma_seg_max_pages=1024 dma_mode2_writes=1`), así que el `.conf` sobra.
+```
+sudo dkms remove alcor-au6625/0.6 --all
+sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.7
+sudo dkms build alcor-au6625/0.7
+sudo dkms install alcor-au6625/0.7
+sudo rm -f /etc/modprobe.d/alcor-fix.conf
+sudo dracut-rebuild
+sudo lsinitrd /boot/initramfs-linux.img | grep alcor         # alcor*.ko.zst y SIN etc/modprobe.d/alcor-fix.conf
+# reiniciar, o con la tarjeta desmontada: sudo rmmod alcor alcor_pci && sudo modprobe alcor
+cat /sys/module/alcor/version                                # alcor-fix-0.7
+grep . /sys/module/alcor/parameters/{use_dma,uhs,dma_mode,dma_bounce,max_blk_count,dma_seg_max_pages,dma_mode2_writes}   # 1 104 2 2 8192 1024 1
+```
+Volver a la 0.6: `sudo dkms remove alcor-au6625/0.7 --all`, `dkms add/build/install` de `alcor-au6625-0.6`, `sudo install -m 644 ~/alcor-fix/dkms/modprobe-alcor-fix-0.6.conf /etc/modprobe.d/alcor-fix.conf` y `sudo dracut-rebuild`.
 
 ### De la 0.5 a la 0.6 (la 0.5 sigue instalada)
 La 0.6 añade peticiones de hasta 4 MiB con `dma_mode=2` (`NOTAS.md` §10.12). Sus **valores por defecto son los de siempre** (sin `modprobe-alcor-fix.conf`: PIO). El `.conf` nuevo

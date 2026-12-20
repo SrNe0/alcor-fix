@@ -300,3 +300,14 @@ sudo PARAMS_ALCOR="use_dma=1 max_blk_count=8192 uhs=104 pio_stats=1 dma_timing=1
 Igual que B pero añadiendo `intel_iommu=off`. En este equipo B ya es «sin IOMMU», así que C es redundante; se deja por si otro equipo/kernel sí activa un dominio *identity* con `iommu=pt` solo.
 
 Si algo falla: vigilante duro = apagado completo; blando = el driver ya ha vuelto a `dma_mode` 0 (§3). Para volver a la configuración habitual basta reiniciar sin editar el menú.
+
+### D. Quitar `intel_iommu=on` de forma permanente (EndeavourOS con GRUB)
+Solo después de A-C limpias y con la 0.7 instalada (DKMS; sus valores por defecto ya usan el bufer sin IOMMU).
+```
+sudo cp -a /etc/default/grub /etc/default/grub.bak-iommu            # copia de seguridad
+sudo sed -i "/^GRUB_CMDLINE_LINUX_DEFAULT=/s/ intel_iommu=on//" /etc/default/grub
+grep CMDLINE /etc/default/grub                                     # ya sin intel_iommu=on (iommu=pt no hace falta; si lo quieres, no molesta)
+sudo grub-mkconfig -o /boot/grub/grub.cfg
+sudo reboot
+```
+Comprobar tras reiniciar: `cat /proc/cmdline` sin `intel_iommu=on`; `ls /sys/bus/pci/devices/0000:02:00.0/iommu_group` falla (sin IOMMU); `journalctl -k -b | grep 'alcor-fix: bufer intermedio'` (4096 KiB); `grep . /sys/module/alcor/parameters/{use_dma,dma_mode,dma_bounce}` = `1 2 2`; `dkms status`. Volver atrás: `sudo cp -a /etc/default/grub.bak-iommu /etc/default/grub && sudo grub-mkconfig -o /boot/grub/grub.cfg && sudo reboot` (la 0.7 sigue funcionando con IOMMU: va directo, sin copias).
