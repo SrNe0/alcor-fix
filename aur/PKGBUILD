@@ -1,0 +1,37 @@
+# Maintainer: Diego Medina <83541734+SrNe0@users.noreply.github.com>
+
+pkgname=alcor-au6625-dkms
+pkgver=0.7
+pkgrel=1
+pkgdesc='Alcor Micro AU6625 SD card reader driver: DMA and UHS-I (tested on HP AU6625 only)'
+arch=(any)
+url='https://github.com/SrNe0/alcor-fix'
+# the sources are the kernel's alcor/alcor_pci drivers (SPDX GPL-2.0+), modified
+license=(GPL-2.0-or-later)
+depends=(dkms)
+optdepends=('linux-headers: build the modules for the stock Arch kernel'
+            'linux-lts-headers: build the modules for the linux-lts kernel')
+install=$pkgname.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('638aca4fd8bcecad9dbf5432b72ea13dd03c4ce59103125034e5e63d8bd3ba08')
+
+prepare() {
+  cd "alcor-fix-$pkgver/dkms/alcor-au6625-$pkgver"
+  # the DKMS tree directory must be <name>-<version> and match PACKAGE_VERSION
+  grep -qx "PACKAGE_VERSION=\"$pkgver\"" dkms.conf
+}
+
+package() {
+  local src="alcor-fix-$pkgver/dkms/alcor-au6625-$pkgver"
+  local dest="$pkgdir/usr/src/alcor-au6625-$pkgver"
+  local f
+
+  for f in dkms.conf Kbuild Makefile alcor.c alcor_pci.c alcor_pci.h; do
+    install -Dm644 "$src/$f" "$dest/$f"
+  done
+
+  # optional example: since 0.7 no /etc/modprobe.d file is needed (all lines are comments)
+  install -Dm644 alcor-fix-$pkgver/dkms/modprobe-alcor-fix.conf \
+    "$pkgdir/usr/share/doc/$pkgname/modprobe-alcor-fix.conf"
+  install -Dm644 alcor-fix-$pkgver/README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

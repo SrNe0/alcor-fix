@@ -1,0 +1,15 @@
+pkgbase = alcor-au6625-dkms
+	pkgdesc = Alcor Micro AU6625 SD card reader driver: DMA and UHS-I (tested on HP AU6625 only)
+	pkgver = 0.7
+	pkgrel = 1
+	url = https://github.com/SrNe0/alcor-fix
+	install = alcor-au6625-dkms.install
+	arch = any
+	license = GPL-2.0-or-later
+	depends = dkms
+	optdepends = linux-headers: build the modules for the stock Arch kernel
+	optdepends = linux-lts-headers: build the modules for the linux-lts kernel
+	source = alcor-au6625-dkms-0.7.tar.gz::https://github.com/SrNe0/alcor-fix/archive/refs/tags/v0.7.tar.gz
+	sha256sums = 638aca4fd8bcecad9dbf5432b72ea13dd03c4ce59103125034e5e63d8bd3ba08
+
+pkgname = alcor-au6625-dkms

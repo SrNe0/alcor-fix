@@ -1,0 +1,32 @@
+post_install() {
+  cat <<EOF
+
+==> alcor-au6625-dkms: DKMS builds the alcor/alcor_pci modules for each installed
+    kernel (needs its headers, e.g. linux-headers). They replace the kernel's.
+==> Initramfs: the standard hooks (mkinitcpio, eos-dracut) rebuild it by themselves
+    when /usr/src/*/dkms.conf changes. Check that the new modules are inside:
+      lsinitcpio /boot/initramfs-linux.img | grep alcor          (mkinitcpio)
+      sudo lsinitrd /boot/initramfs-linux.img | grep alcor       (dracut)
+    If they are not, rebuild it: mkinitcpio -P (Arch) or dracut-rebuild (EndeavourOS).
+==> To use them without rebooting (card unmounted):
+      sudo rmmod alcor alcor_pci && sudo modprobe alcor
+    Check: cat /sys/module/alcor/version   (expected: alcor-fix-0.7)
+==> Only tested on an AU6625 (HP laptops). Any other Alcor chip stays in PIO.
+    No /etc/modprobe.d file is needed; example: /usr/share/doc/alcor-au6625-dkms/
+
+EOF
+}
+
+post_upgrade() {
+  post_install
+}
+
+pre_remove() {
+  cat <<EOF
+
+==> alcor-au6625-dkms: removing the package brings back the kernel's own alcor
+    modules (they do not work well on an AU6625). The standard hooks rebuild the
+    initramfs; if you do it by hand: mkinitcpio -P (Arch) or dracut-rebuild (EndeavourOS).
+
+EOF
+}
