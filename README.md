@@ -6,8 +6,8 @@
 
 Modified versions of the `alcor_pci` and `alcor` kernel modules that make the Alcor Micro **AU6625** card
 reader work well on Linux: reliable detection and initialization, **DMA** transfers, requests of up to 1 MiB,
-and **UHS-I (SDR50 / SDR104)** with 1.8 V signalling and tuning. Internal version `alcor-fix-0.5`, DKMS package
-`alcor-au6625` 0.5. Developed and tested on Linux 7.3.9 (EndeavourOS) with an AU6625 (CHIP 0x25, REV 0xb8) in an
+and **UHS-I (SDR50 / SDR104)** with 1.8 V signalling and tuning. Internal version `alcor-fix-0.6`, DKMS package
+`alcor-au6625` 0.6. Developed and tested on Linux 7.3.9 (EndeavourOS) with an AU6625 (CHIP 0x25, REV 0xb8) in an
 HP Pavilion Gaming Laptop 15-cx0xxx and one Samsung EVO Select U3 (239 GB SDXC) card.
 
 | Stage | Bus mode | Read | Write |
@@ -16,14 +16,17 @@ HP Pavilion Gaming Laptop 15-cx0xxx and one Samsung EVO Select U3 (239 GB SDXC) 
 | alcor-fix 0.3 (`use_dma=1 max_blk_count=2048`) | High Speed, 50 MHz, 3.3 V | 21.2 MB/s | 17.0 MB/s |
 | + `uhs=50` | SDR50, 100 MHz, 1.8 V | 39 MB/s | 32 MB/s |
 | + `uhs=104` (alcor-fix 0.4, `dma_mode=0`, one 4 KiB page per interrupt) | **SDR104, 208 MHz, 1.8 V** | **70.5 MB/s** (`fio`; 60-61.5 with `bench.sh`, which includes the hash) | **~45 MB/s** |
-| **alcor-fix 0.5** (`dma_mode=2`, 256 pages per interrupt, writes included) ** | SDR104, 208 MHz, 1.8 V | **86.8 MB/s** | **62.8 MB/s** |
+| alcor-fix 0.5 (`dma_mode=2`, 256 pages per interrupt, 1 MiB requests) ** | SDR104, 208 MHz, 1.8 V | 86.8 MB/s | 62.8 MB/s |
+| **alcor-fix 0.6** (`dma_mode=2`, 1024 pages per interrupt, **4 MiB requests**) ** | SDR104, 208 MHz, 1.8 V | **93.0 MB/s** | **74.8-75.5 MB/s** |
 | Windows (official driver, same card and laptop) *** | SDR104 | 83 MB/s | 74 MB/s |
 
 \* Measured with a Kingston microSDHC class 4 card; the in-tree driver does not work on this machine (AER/DPC when the card is enumerated).
 
-\*\* `fio`, O_DIRECT, 1 MiB blocks, queue depth 1 (queue depth 8 gives 88.6 / 62.3 MB/s), 100 MB, sha256 verified, no kernel errors. The 0.5 mode `dma_mode=2` makes the chip transfer up to 1 MiB per interrupt instead of one 4 KiB page (details: `docs/escalera-dma-mode2.md`, `NOTAS.md` §10). Method: `fio` is the reference; the older `bench.sh` figures use `dd | sha256sum`, which does not overlap reading and hashing (~0.2 s of hash per 100 MiB on this CPU) and therefore understate reads. Reads are now at the bus/card limit; writes are limited by the card and by the stop command after each request (~2.9 ms per MiB), not by DMA.
+\*\* `fio`, O_DIRECT, 100 MB, queue depth 1: 0.4 and 0.5 with 1 MiB blocks (0.5 with queue depth 8: 88.6 / 62.3 MB/s); **0.6 with 4 MiB blocks** (`bs=4M`: writes 74.8 queue depth 1 / 75.5 queue depth 8, reads 93.0 queue depth 8; `dd` reads and a verified `dma2_escritura.sh` write give 87.9-89.5 / 72.5 MB/s), sha256 verified, no kernel errors. `dma_mode=2` makes the chip transfer up to 1 MiB (0.5) or 4 MiB (0.6) per interrupt instead of one 4 KiB page; 4 MiB requests need 4x fewer stop commands (CMD12: 27 x 3.0 ms instead of 102 x 3.3 ms per 100 MB) (details: `docs/escalera-dma-mode2.md`, `NOTAS.md` §10). Method: `fio` is the reference; the older `bench.sh` figures use `dd | sha256sum`, which does not overlap reading and hashing (~0.2 s of hash per 100 MiB on this CPU) and therefore understate reads. Reads are now at the bus/card limit; writes are limited by the card and by the stop command after each request (~2.9 ms per MiB), not by DMA.
 
 \*\*\* The Windows figures come from **a single CrystalDiskMark capture** (test profile and queue depth not recorded), not from a repeated measurement: treat them as an orientation, not as a benchmark.
+
+**Fair comparison with Windows:** CrystalDiskMark uses 1 MiB blocks, which reach this driver as 1 MiB requests; with `fio` `bs=1M` and O_DIRECT the 0.6 write speed will be lower than the `bs=4M` figure above (about the 0.5 value, since the request size is what changed). The 74.8 / 75.5 MB/s are therefore **not** a like-for-like comparison with the 74 MB/s of Windows; the 0.6 mainly helps large sequential copies (file managers, `cp`, `dd`).
 
 **Module defaults stay conservative** (no options = PIO, High Speed 3.3 V, `dma_mode=0`); the speed comes from the options in `dkms/modprobe-alcor-fix.conf`. If the driver sees an anomaly in a multi-page transfer it falls back to `dma_mode=0` by itself until the module is reloaded.
 
@@ -33,21 +36,22 @@ re-insertion and suspend/resume work (the card stays in SDR104 at 1.8 V).
 ## Install (DKMS)
 
 ```
-sudo dkms remove alcor-au6625/0.4 --all        # only if an older version is installed
-sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.5
-sudo dkms build alcor-au6625/0.5
-sudo dkms install alcor-au6625/0.5
+sudo dkms remove alcor-au6625/0.5 --all        # only if an older version (0.4 or 0.5) is installed: use its version number
+sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.6
+sudo dkms build alcor-au6625/0.6
+sudo dkms install alcor-au6625/0.6
 sudo install -m 644 ~/alcor-fix/dkms/modprobe-alcor-fix.conf /etc/modprobe.d/alcor-fix.conf
 # regenerate the initramfs (dracut on the test system; use your distribution's tool), then reboot
 ```
-The 0.5 `.conf` sets `options alcor use_dma=1 max_blk_count=2048 uhs=104 dma_mode=2 dma_seg_max_pages=256 dma_mode2_writes=1`.
+The 0.6 `.conf` sets `options alcor use_dma=1 max_blk_count=8192 uhs=104 dma_mode=2 dma_seg_max_pages=1024 dma_mode2_writes=1`.
 The default of the module itself (no options) is PIO, High Speed, 3.3 V.
 
 **Going back** (edit `/etc/modprobe.d/alcor-fix.conf`, regenerate the initramfs, reload the module or reboot):
+- 0.5 behaviour (1 MiB requests): `max_blk_count=2048 dma_seg_max_pages=256` (or install `dkms/modprobe-alcor-fix-0.5.conf`);
 - writes as in 0.4, fast reads: remove `dma_mode2_writes=1`;
-- exactly 0.4 behaviour: remove `dma_mode=2 dma_seg_max_pages=256 dma_mode2_writes=1` (or install `dkms/modprobe-alcor-fix-0.4.conf`);
+- exactly 0.4 behaviour: remove `dma_mode=2 dma_seg_max_pages=… dma_mode2_writes=1` (or install `dkms/modprobe-alcor-fix-0.4.conf`);
 - a card that misbehaves with UHS: `uhs=0`; plain PIO: `use_dma=0`;
-- the previous package: `sudo dkms remove alcor-au6625/0.5 --all` and install `alcor-au6625-0.4` as above.
+- the previous package: `sudo dkms remove alcor-au6625/0.6 --all` and install `alcor-au6625-0.5` (or `-0.4`) as above.
 
 ## Warning: experimental
 
@@ -92,8 +96,8 @@ Oleksij Rempel); the original headers are kept.
 # alcor-fix: lector SD Alcor AU6625 (PCI 1aea:6625) en Linux
 
 Versión de los módulos `alcor_pci` y `alcor` con soporte del AU6625, hecha a partir de `NOTAS.md`
-(comportamiento del hardware) y del código de Linux 7.3.9. Versión interna **`alcor-fix-0.5`**, paquete
-DKMS **`alcor-au6625` 0.5**. Detalle de cada cambio y su sección de NOTAS en `CAMBIOS.md`.
+(comportamiento del hardware) y del código de Linux 7.3.9. Versión interna **`alcor-fix-0.6`**, paquete
+DKMS **`alcor-au6625` 0.6**. Detalle de cada cambio y su sección de NOTAS en `CAMBIOS.md`.
 
 | Modo | Lectura | Escritura |
 |---|---|---|
@@ -131,21 +135,22 @@ tampoco, o si hay un error de E/S, vuelve a High Speed a 3,3 V (o limita el relo
 (`alcor-fix: UHS …`). El modo final: `journalctl -k -b | grep -E 'new .*card|alcor-fix: UHS'` y
 `sudo cat /sys/kernel/debug/mmc0/ios`.
 
-#### `dma_mode=2` (0.5: lo activa el `.conf`; el defecto del módulo sigue en `dma_mode=0`)
+#### `dma_mode=2` (0.5 y 0.6: lo activa el `.conf`; el defecto del módulo sigue en `dma_mode=0`)
 
-Con `dma_mode=2` el chip mueve **tramos de hasta `dma_seg_max_pages` páginas (máx. 256 = 1 MiB) por cada interrupción**, en lugar de una página de 4 KiB por interrupción. Medido con **`fio`** (O_DIRECT, bloques de 1 MiB, cola 1, SDR104, la misma Samsung EVO Select U3, 100 MB, sha256 correcto, 0 errores, journal limpio):
+Con `dma_mode=2` el chip mueve **tramos de hasta `dma_seg_max_pages` páginas (0.5: 256 = 1 MiB; 0.6: 1024 = 4 MiB) por cada interrupción** y, en la 0.6, peticiones de hasta 4 MiB (`max_blk_count=8192`): cuatro veces menos CMD12 (27 × 3,0 ms en vez de 102 × 3,3 ms por 100 MB), en lugar de una página de 4 KiB por interrupción. Medido con **`fio`** (O_DIRECT, bloques de 1 MiB, cola 1, SDR104, la misma Samsung EVO Select U3, 100 MB, sha256 correcto, 0 errores, journal limpio):
 
 | | Lectura | Escritura |
 |---|---|---|
 | 0.4, `uhs=104`, `dma_mode=0` (una página por interrupción) | 70,5 MB/s | ~45 MB/s |
-| **0.5, `dma_mode=2`, `dma_seg_max_pages=256`, `dma_mode2_writes=1`** | **86,8 MB/s** | **62,8 MB/s** |
+| 0.5, `dma_mode=2`, 256 páginas por tramo, peticiones de 1 MiB (`fio` bs=1M) | 86,8 MB/s | 62,8 MB/s |
+| **0.6, `dma_mode=2`, 1024 páginas por tramo, peticiones de 4 MiB** (`fio` bs=4M, cola 1; lectura con cola 8) | **93,0 MB/s** | **74,8 MB/s** (cola 8: 75,5) |
 | Windows (misma tarjeta y portátil) | 83 MB/s | 74 MB/s |
 
-(Con cola 8: 88,6 / 62,3 MB/s. Cifras de `bench.sh` con `dma_mode=0`: 60-61,5 / 46 MB/s, pero incluyen el hash.) **La cifra de Windows sale de una sola captura de CrystalDiskMark** (no se anotó el perfil de la prueba ni la profundidad de cola): es una referencia orientativa, no una medida repetida.
+(0.5 con cola 8: 88,6 / 62,3 MB/s; 0.6 con `dd` a `/dev/null` 87,9-89,5 MB/s y escritura verificada con REMOUNT 72,5 MB/s. Cifras de `bench.sh` con `dma_mode=0`: 60-61,5 / 46 MB/s, pero incluyen el hash.) **La cifra de Windows sale de una sola captura de CrystalDiskMark** (no se anotó el perfil de la prueba ni la profundidad de cola): es una referencia orientativa, no una medida repetida. **Comparación justa con Windows:** CrystalDiskMark usa bloques de 1 MiB, que llegan al driver como peticiones de 1 MiB; con `fio` `bs=1M` y O_DIRECT la escritura de la 0.6 saldrá **menor** que la cifra de `bs=4M` (≈ la de la 0.5, porque lo que cambió es el tamaño de la petición). Los 74,8-75,5 MB/s no son por tanto una comparación directa con los 74 de Windows; la 0.6 mejora sobre todo las copias secuenciales grandes (gestor de ficheros, `cp`, `dd`).
 
 **Sobre el método.** `fio` es la referencia. `bench.sh` lee con `dd | sha256sum`, que **no solapa la lectura y el hash**: `dd` no pide el bloque siguiente hasta que el hash ha consumido el anterior. En este procesador (sin extensiones SHA) el hash de 100 MiB cuesta ≈ 0,2 s, así que sus cifras de lectura subestiman la velocidad real. La lectura ya está en el límite del bus y de la tarjeta; la escritura, limitada por la tarjeta y por el CMD12 de cada petición (≈ 2,9 ms por MiB), no por el DMA (plan de mejora: `docs/plan-cmd23-peticiones.md`).
 
-**Los valores por defecto del módulo siguen siendo los seguros** (sin opciones: PIO, `dma_mode=0`, `uhs=0`); el `.conf` de la 0.5 activa `use_dma=1 max_blk_count=2048 uhs=104 dma_mode=2 dma_seg_max_pages=256 dma_mode2_writes=1`. Si el driver detecta una anomalía en un tramo de varias páginas vuelve solo al modo 0 hasta recargar el módulo. Para volver atrás, ver «Volver a PIO» más abajo.
+**Los valores por defecto del módulo siguen siendo los seguros** (sin opciones: PIO, `dma_mode=0`, `uhs=0`); el `.conf` de la 0.6 activa `use_dma=1 max_blk_count=8192 uhs=104 dma_mode=2 dma_seg_max_pages=1024 dma_mode2_writes=1`. Si el driver detecta una anomalía en un tramo de varias páginas vuelve solo al modo 0 hasta recargar el módulo. Para volver atrás, ver «Volver a PIO» más abajo.
 
 **Si una tarjeta da problemas con UHS** (errores de E/S, no la detecta, cuelgues): desactívalo con `uhs=0` (vuelve a
 High Speed a 3,3 V, ~21/17 MB/s) sin perder el DMA:
@@ -162,8 +167,7 @@ Detalle y análisis en `NOTAS.md` §8 y `CAMBIOS.md`.
 ### `max_blk_count`
 Bloques de 512 B máximos por petición (parámetro del módulo `alcor`, solo al cargar). **Por defecto en el código:
 240** (conservador, el valor del driver original del fabricante; no es un límite medido del chip). El archivo
-`modprobe-alcor-fix.conf` lo sube a **2048** (1 MiB, el tope aceptado por el módulo); no se ha probado más alto
-porque el ancho del registro de longitud (MMIO 0x6c) no está documentado. Si el chip terminase una transferencia
+`modprobe-alcor-fix.conf` de la 0.6 lo sube a **8192** (4 MiB; con `dma_mode=2`, que es la única forma de pasar de 2048 = 1 MiB). El registro de longitud (MMIO 0x6c) se ha probado hasta 4 MiB; más no. Si el chip terminase una transferencia
 antes de lo programado, el módulo lo detecta (`-EIO`, contador `stat_dma_eio`). Para volver a 240: quitar
 `max_blk_count=2048` del archivo de `modprobe.d` y recargar el módulo (ver «Volver a PIO»).
 
@@ -189,10 +193,10 @@ Requiere `dkms` y `linux-headers` del kernel en uso. Los módulos de DKMS van a 
 prioridad sobre los del kernel (que no se tocan). Se recompilan solos con cada kernel nuevo.
 
 ```
-sudo dkms remove alcor-au6625/0.4 --all          # solo si tenias la 0.4 (o anterior) instalada
-sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.5
-sudo dkms build alcor-au6625/0.5
-sudo dkms install alcor-au6625/0.5
+sudo dkms remove alcor-au6625/0.5 --all          # solo si tenias la 0.5 (o la 0.4) instalada: pon su numero
+sudo dkms add ~/alcor-fix/dkms/alcor-au6625-0.6
+sudo dkms build alcor-au6625/0.6
+sudo dkms install alcor-au6625/0.6
 sudo install -m 644 ~/alcor-fix/dkms/modprobe-alcor-fix.conf /etc/modprobe.d/alcor-fix.conf
 sudo dracut-rebuild                              # OBLIGATORIO (ver abajo)
 sudo lsinitrd /boot/initramfs-linux.img | grep alcor
@@ -215,12 +219,11 @@ sudo lsinitrd /boot/initramfs-linux.img | grep alcor    # debe salir updates/dkm
 
 ```
 sudo lsinitrd /boot/initramfs-linux.img | grep alcor    # updates/dkms/alcor*.ko.zst y etc/modprobe.d/alcor-fix.conf (sin sudo no muestra nada)
-dkms status                                          # alcor-au6625/0.5 ... installed
+dkms status                                          # alcor-au6625/0.6 ... installed
 modinfo -n alcor alcor_pci                           # .../updates/dkms/...
-cat /sys/module/alcor/version                        # alcor-fix-0.5
+cat /sys/module/alcor/version                        # alcor-fix-0.6
 cat /sys/module/alcor/parameters/use_dma             # 1 (si sale 0, mira el journal: ¿sin IOMMU?)
-cat /sys/module/alcor/parameters/max_blk_count       # 2048
-grep . /sys/module/alcor/parameters/{dma_mode,dma_seg_max_pages,dma_mode2_writes}   # 2, 256, Y (con el .conf de la 0.5)
+grep . /sys/module/alcor/parameters/{max_blk_count,dma_mode,dma_seg_max_pages,dma_mode2_writes}   # 8192, 2, 1024, Y (con el .conf de la 0.6)
 journalctl -k -b | grep -E 'alcor|mmc0'              # 2-3 lineas: CHIP/REV, "IOMMU en traduccion", "new ... card"
 ```
 Prueba de velocidad e integridad (sin sudo, tarjeta montada, escribe y borra un archivo temporal en ella):
@@ -231,9 +234,10 @@ Prueba de velocidad e integridad (sin sudo, tarjeta montada, escribe y borra un 
 ## Volver atrás (sin desinstalar)
 
 Con `/etc/modprobe.d/alcor-fix.conf` editado (y siempre `sudo dracut-rebuild` + recargar el módulo o reiniciar):
+- comportamiento de la 0.5 (peticiones de 1 MiB): `max_blk_count=2048 dma_seg_max_pages=256` (o instalar `dkms/modprobe-alcor-fix-0.5.conf`);
 - escrituras como en la 0.4 y lecturas rápidas: quitar `dma_mode2_writes=1`;
-- comportamiento exacto de la 0.4: quitar `dma_mode=2 dma_seg_max_pages=256 dma_mode2_writes=1` (o `sudo install -m 644 ~/alcor-fix/dkms/modprobe-alcor-fix-0.4.conf /etc/modprobe.d/alcor-fix.conf`);
-- paquete anterior: `sudo dkms remove alcor-au6625/0.5 --all` y instalar `alcor-au6625-0.4` como arriba.
+- comportamiento exacto de la 0.4: quitar `dma_mode=2 dma_seg_max_pages=… dma_mode2_writes=1` (o `sudo install -m 644 ~/alcor-fix/dkms/modprobe-alcor-fix-0.4.conf /etc/modprobe.d/alcor-fix.conf`);
+- paquete anterior: `sudo dkms remove alcor-au6625/0.6 --all` y instalar `alcor-au6625-0.5` (o `-0.4`) como arriba.
 
 ## Volver a PIO (sin desinstalar)
 
@@ -249,7 +253,7 @@ Con `use_dma=2` se hace DMA solo en lecturas (escrituras por PIO).
 ## Desinstalar
 
 ```
-sudo dkms remove alcor-au6625/0.5 --all
+sudo dkms remove alcor-au6625/0.6 --all
 sudo rm -f /etc/modprobe.d/alcor-fix.conf
 sudo dracut-rebuild                                  # obligatorio: si no, el initramfs sigue llevando los módulos y el conf
 sudo rmmod alcor alcor_pci; sudo modprobe alcor      # vuelven los del kernel
