@@ -41,7 +41,7 @@ snap() { local n; for n in $NAMES; do echo -n "$(cat "$PAR/stat_$n" 2>/dev/null 
 STATS=0; [ "$(p pio_stats)" = Y ] && STATS=1
 TM=0; [ "$(p dma_timing)" = Y ] && TM=1
 BUS_MHZ="${BUS_MHZ:-208}"; BUS_BITS="${BUS_BITS:-4}"
-for f in informe informe_dma informe_tm; do eval "$(sed -n "/^$f() {/,/^}/p" "$DIR/bench.sh")"; done
+for f in informe informe_dma informe_tm informe_bytes_req; do eval "$(sed -n "/^$f() {/,/^}/p" "$DIR/bench.sh")"; done
 ahora_us() { T="${EPOCHREALTIME/[.,]/}"; [[ "$T" =~ ^[0-9]+$ ]] || T=$(( $(date +%s%N) / 1000 )); T=$((10#$T)); }
 mbs() { awk -v b="$1" -v us="$2" 'BEGIN{ if(us<=0) us=1; printf "%.2f", b/us }'; }
 TMP="$(mktemp)"; trap 'rm -f "$TMP"' EXIT
@@ -67,7 +67,7 @@ fi
 sync -f "$MNT" 2>/dev/null || sync
 ahora_us; t1=$T; s1="$(snap)"; us=$((t1 - t0))
 echo "--- escritura: $(mbs "$SIZE" "$us") MB/s ($((us / 1000)) ms) ---"
-informe escritura "$s0" "$s1" "$us"; informe_dma escritura "$s0" "$s1"; informe_tm escritura "$s0" "$s1" "$us"
+informe escritura "$s0" "$s1" "$us"; informe_dma escritura "$s0" "$s1"; informe_bytes_req escritura "$s0" "$s1"; informe_tm escritura "$s0" "$s1" "$us"
 [ -e "$DIR/ABORTADO-REQUIERE-APAGADO.txt" ] && { echo "*** el vigilante salto durante la escritura; $FILE se conserva ***"; echo "RESULTADO: FALLO (vigilante)"; exit 1; }
 
 # 3. relectura sin cache
