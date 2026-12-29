@@ -265,19 +265,19 @@ MODULE_PARM_DESC(force_pio, "alcor-fix: no usar nunca DMA, solo PIO (def. 1)");
 
 static unsigned int cmd_delay_us = 20;
 module_param(cmd_delay_us, uint, 0644);
-MODULE_PARM_DESC(cmd_delay_us, "alcor-fix: espera antes de cada comando a reloj de identificacion (NOTAS 2.6 p.13; def. 20)");
+MODULE_PARM_DESC(cmd_delay_us, "alcor-fix: espera antes de cada comando a reloj de identificacion (NOTAS 2.6 p.13; def. 20; max 1000)");
 
 static unsigned int detect_delay_ms = 200;
 module_param(detect_delay_ms, uint, 0644);
-MODULE_PARM_DESC(detect_delay_ms, "alcor-fix: debounce de la deteccion de tarjeta; los cambios de DETECT_STATUS solo se notifican si siguen igual tras este tiempo (def. 200)");
+MODULE_PARM_DESC(detect_delay_ms, "alcor-fix: debounce de la deteccion de tarjeta; los cambios de DETECT_STATUS solo se notifican si siguen igual tras este tiempo (def. 200; max 5000)");
 
 static unsigned int pwr_off_ms = 100;
 module_param(pwr_off_ms, uint, 0644);
-MODULE_PARM_DESC(pwr_off_ms, "alcor-fix: espera del apagado previo en el encendido (NOTAS 2.6 p.1 dice 10; def. 100, medido)");
+MODULE_PARM_DESC(pwr_off_ms, "alcor-fix: espera del apagado previo en el encendido (NOTAS 2.6 p.1 dice 10; def. 100, medido; max 2000)");
 
 static unsigned int pwr_settle_ms = 50;
 module_param(pwr_settle_ms, uint, 0644);
-MODULE_PARM_DESC(pwr_settle_ms, "alcor-fix: espera extra al final del encendido (def. 50, medido)");
+MODULE_PARM_DESC(pwr_settle_ms, "alcor-fix: espera extra al final del encendido (def. 50, medido; max 2000)");
 
 /*
  * Diagnostico de velocidad (NO cambia el comportamiento). Con pio_stats=1 se
@@ -1017,8 +1017,9 @@ static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 		host->vchk = ALCOR_VCHK_LOW;	/* NOTAS 8.1 paso 3: lo comprobara card_busy() */
 	}
 	/* NOTAS 2.6 p.13: 20 us entre comandos a reloj de identificacion */
+	/* busy wait under cmd_mutex: bound the 0644 parameter (udelay > ~1 ms is discouraged) */
 	if (cmd_delay_us && host->ident_clk)
-		udelay(cmd_delay_us);
+		udelay(min(READ_ONCE(cmd_delay_us), 1000u));
 	alcor_prepare_data(host, cmd);
 
 	dev_dbg(host->dev, "send CMD. opcode: 0x%02x, arg; 0x%08x\n",
@@ -1609,7 +1610,7 @@ static void alcor_cd_irq(struct alcor_sdmmc_host *host, u32 intmask)
 
 	/* cada flanco reinicia la ventana: solo cuenta el estado final estable */
 	mod_delayed_work(system_dfl_wq, &host->cd_work,
-			 msecs_to_jiffies(detect_delay_ms));
+			 msecs_to_jiffies(min(READ_ONCE(detect_delay_ms), 5000u)));
 }
 
 /*
@@ -2557,7 +2558,7 @@ static void alcor_power_on_6625(struct alcor_sdmmc_host *host,
 	alcor_rmw8(host, AU6601_OUTPUT_ENABLE, AU6601_SD_CARD, 0);
 	alcor_rmw8(host, AU6601_POWER_CONTROL, AU6601_SD_CARD, 0);
 	alcor_write8(priv, 0, AU6601_OPT);
-	msleep(pwr_off_ms);
+	msleep(min(READ_ONCE(pwr_off_ms), 2000u));
 	alcor_trace(priv, "power_on 1: apagado previo + %u ms", pwr_off_ms);
 
 	/* 2-3 */
@@ -2594,7 +2595,7 @@ static void alcor_power_on_6625(struct alcor_sdmmc_host *host,
 	/* 9 */
 	alcor_write8(priv, 0x7d, AU6601_TIME_OUT_CTRL);
 	if (pwr_settle_ms)
-		msleep(pwr_settle_ms);
+		msleep(min(READ_ONCE(pwr_settle_ms), 2000u));
 	alcor_trace(priv, "power_on 9: TIME_OUT_CTRL=0x7d (fin)");
 }
 
