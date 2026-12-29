@@ -3067,22 +3067,41 @@ static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
 	/* por si un 0xffffffff anterior dejo INTx desactivada */
 	pci_intx(priv->pdev, 1);
 
+	/*
+	 * Upstream c688a972baa9 ("mmc: alcor: init cmd_mutex and timeout_work
+	 * before requesting the IRQ"): the line is IRQF_SHARED, so the handler
+	 * can run as soon as it is requested. alcor_irq_thread() takes
+	 * cmd_mutex at once, and alcor_cd_irq() schedules cd_work, so both
+	 * (and timeout_work) must be initialised first.
+	 */
+	mutex_init(&host->cmd_mutex);
+	INIT_DELAYED_WORK(&host->timeout_work, alcor_timeout_timer);
+	INIT_DELAYED_WORK(&host->cd_work, alcor_cd_work);
+
 	ret = devm_request_threaded_irq(&pdev->dev, priv->irq,
 			alcor_irq, alcor_irq_thread, IRQF_SHARED,
 			DRV_NAME_ALCOR_PCI_SDMMC, host);
 	if (ret)
 		return ret;
 
-	mutex_init(&host->cmd_mutex);
-	INIT_DELAYED_WORK(&host->timeout_work, alcor_timeout_timer);
-	INIT_DELAYED_WORK(&host->cd_work, alcor_cd_work);
-
 	alcor_init_mmc(host);
 	alcor_hw_init(host);
 
 	dev_set_drvdata(&pdev->dev, host);
 
-	return mmc_add_host(mmc);
+	ret = mmc_add_host(mmc);
+	if (ret) {
+		/*
+		 * hw_init() unmasked the card-detect IRQ: quiesce the chip and
+		 * flush the works before devm frees host (and the IRQ).
+		 */
+		alcor_hw_uninit(host);
+		synchronize_irq(priv->irq);
+		cancel_delayed_work_sync(&host->cd_work);
+		cancel_delayed_work_sync(&host->timeout_work);
+		cancel_work_sync(&host->bounce_work);
+	}
+	return ret;
 }
 
 static void alcor_pci_sdmmc_drv_remove(struct platform_device *pdev)
