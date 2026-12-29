@@ -83,8 +83,8 @@ sudo dkms remove alcor-au6625/0.7 --all
 sudo dkms add ~/Projects/alcor-fix/dkms/alcor-au6625-0.7.1
 sudo dkms build alcor-au6625/0.7.1 && sudo dkms install alcor-au6625/0.7.1
 sudo update-initramfs -u            # the stock modules are in Debian's initramfs
-# eject the card first, then:
-sudo rmmod alcor alcor_pci && sudo modprobe alcor
+# unmount in the SAME command line: the desktop auto-mounts the card as soon as it is detected
+udisksctl unmount -b /dev/mmcblk0p1; sudo rmmod alcor alcor_pci && sudo modprobe alcor
 cat /sys/module/alcor/version       # alcor-fix-0.7.1
 ```
 
@@ -122,3 +122,13 @@ cat /sys/module/alcor/version       # alcor-fix-0.7.1
 ### Install 0.7.2 over 0.7.1
 
 Same steps as section 5, with `0.7.1` → `0.7.2`. **Eject the card before `rmmod`**: at 22:40:15 a reload with the card mounted left the FAT volume dirty (`Volume was not properly unmounted`).
+
+### Result on hp15dk1 (2026-12-29 23:01)
+
+0.7.2 is installed via DKMS, and the initramfs was rebuilt.
+- **Load:** `alcor-fix-0.7.2` from `updates/dkms`; CHIP 0x25 REV 0xb8; IOMMU translating; `dma_mode=2`.
+- **Card:** SDR104. Tuning gave 0xfe67 and 0xfe63: the window 9-15 and phase 12 were stable, and edge phase 2 flickers.
+- **Speed and data:** 512 MiB written at 51.5 MB/s and read at 87.5 MB/s with direct I/O; `cmp` identical.
+- **Errors:** 0 `Timeout`, `anomalia`, `DMAR` or `AER` lines.
+
+The only problem was a reload done while the card was mounted, because the desktop had auto-mounted it again after `fsck`. That left the FAT dirty flag set; `fsck.fat -a` clears it.
