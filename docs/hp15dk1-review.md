@@ -117,7 +117,7 @@ cat /sys/module/alcor/version       # alcor-fix-0.7.1
 | Lockless hardirq fast path | Inherited | See section 2 |
 | `mdelay(20)` / `mdelay(100)` | Inherited | Only in the AU6601/AU6621 power-on path (not used on the AU6625). Upstream original, timing-sensitive per its comment |
 | Style (checkpatch `--strict`) | Style only | Long lines (the limit has been 100 columns since 2020), `} else`, Spanish words flagged as misspellings |
-| Static analysis | **Not run** | `sparse` (`make C=1`) and `smatch` are not installed on hp15dk1 |
+| Static analysis | **Clean** | See the table below |
 
 ### Install 0.7.2 over 0.7.1
 
@@ -132,3 +132,19 @@ Same steps as section 5, with `0.7.1` → `0.7.2`. **Eject the card before `rmmo
 - **Errors:** 0 `Timeout`, `anomalia`, `DMAR` or `AER` lines.
 
 The only problem was a reload done while the card was mounted, because the desktop had auto-mounted it again after `fsck`. That left the FAT dirty flag set; `fsck.fat -a` clears it.
+
+### Static analysis loop (2026-12-29, sources = `dkms/alcor-au6625-0.7.2`)
+
+Each tool was first proven able to see a planted bug in a small test module, so "0 findings" is not a tool that ran without checking anything.
+
+| Step | Command (out-of-tree form) | Tool version | Control | Result |
+|---|---|---|---|---|
+| 1 | `make -C $K M=$M W=1 C=1 CHECK=sparse modules` | sparse 0.6.4 (Debian) | `__iomem` cast flagged | **0 warnings** |
+| 2 | `make -C $K M=$M C=2 CHECK="smatch -p=kernel" modules` | smatch v0.5.0-9187-g5189e3fb (built from source) | lock held on one return path flagged | **0 warnings** |
+| 3 | `spatch -D report --no-show-diff --very-quiet --no-includes --include-headers --cocci-file R --dir src/`, for every rule `R` in `scripts/coccinelle` of Linux 7.4 (`87b6975`), i.e. what `make coccicheck MODE=report` runs | Coccinelle 1.3 | `ifnullfree` flagged `if (p) kfree(p)` | **77 rules, 0 findings**. `stream_open` prints notes about its own rule file only. 2 rules (`kmalloc_objs`, `devm_kmalloc_objs`) have no report mode and convert to the 7.x `kmalloc_obj()` API, which 6.12 lacks |
+
+Here `K=/usr/lib/modules/$(uname -r)/build` and `M` = a copy of `src/`.
+
+**Limits:**
+- smatch ran without its cross-function database (that needs a full kernel source build), so its interprocedural checks did not run. In the control it did not flag an unchecked `kmalloc()` or an uninitialised variable.
+- Coccinelle ran with `--no-includes`, as coccicheck does by default.
