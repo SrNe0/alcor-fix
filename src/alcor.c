@@ -371,6 +371,7 @@ struct alcor_sdmmc_host {
 	struct scatterlist bounce_sg;	/* un solo segmento DMA: el bufer */
 	unsigned int bounce_req:1;	/* esta peticion usa el bufer */
 	unsigned int bounce_rd:1;	/* ... y es una lectura que aun hay que copiar a las paginas del bloque */
+	unsigned int bounce_wait:1;	/* bounce_work queued for host->mrq (cleared by any other completion) */
 	struct work_struct bounce_work;	/* copia de salida de las lecturas, en contexto de proceso */
 
 	struct mutex cmd_mutex;
@@ -1157,11 +1158,11 @@ static void alcor_bounce_start(struct alcor_sdmmc_host *host, struct mmc_request
 			st.bnc_pio++;
 			return;
 		}
-		dma_sync_single_for_device(alcor_dma_dev(host), host->bounce_addr, bytes, DMA_TO_DEVICE);
+		dma_sync_single_for_device(alcor_dma_dev(host), host->bounce_addr, bytes, DMA_BIDIRECTIONAL);
 		st.bnc_ns += ktime_get_ns() - t0;
 		st.bnc_bytes += bytes;
 	} else {
-		dma_sync_single_for_device(alcor_dma_dev(host), host->bounce_addr, bytes, DMA_FROM_DEVICE);
+		dma_sync_single_for_device(alcor_dma_dev(host), host->bounce_addr, bytes, DMA_BIDIRECTIONAL);
 		host->bounce_rd = 1;
 	}
 	sg_init_one(&host->bounce_sg, host->bounce_buf, bytes);
@@ -1175,20 +1176,38 @@ static void alcor_bounce_start(struct alcor_sdmmc_host *host, struct mmc_request
 static void alcor_bounce_work(struct work_struct *work)
 {
 	struct alcor_sdmmc_host *host = container_of(work, struct alcor_sdmmc_host, bounce_work);
-	struct mmc_request *mrq = host->mrq;
-	struct mmc_data *data = mrq ? mrq->data : NULL;
+	struct mmc_request *mrq;
+	struct mmc_data *data;
 
+	/*
+	 * Under cmd_mutex like every other completion path (IRQ thread,
+	 * timeout_work, cd_work). bounce_wait says this request is still
+	 * the one that queued the copy: if cd_work (card removed) or a
+	 * timeout completed it in between, host->mrq is NULL or already a
+	 * NEW request, whose pages must not receive this buffer.
+	 */
+	mutex_lock(&host->cmd_mutex);
+	mrq = host->mrq;
+	if (!host->bounce_wait || !mrq) {
+		host->bounce_wait = 0;
+		mutex_unlock(&host->cmd_mutex);
+		return;
+	}
+	host->bounce_wait = 0;
+	data = mrq->data;
 	if (data) {
 		unsigned int bytes = data->blocks * data->blksz;
 		u64 t0 = ktime_get_ns();
 
-		dma_sync_single_for_cpu(alcor_dma_dev(host), host->bounce_addr, bytes, DMA_FROM_DEVICE);
+		/* direction must match the dma_map_single() of the buffer (BIDIRECTIONAL) */
+		dma_sync_single_for_cpu(alcor_dma_dev(host), host->bounce_addr, bytes, DMA_BIDIRECTIONAL);
 		if (sg_copy_from_buffer(data->sg, data->sg_len, host->bounce_buf, bytes) != bytes)
 			data->error = -EIO;
 		st.bnc_ns += ktime_get_ns() - t0;
 		st.bnc_bytes += bytes;
 	}
 	alcor_request_complete(host, 1);
+	mutex_unlock(&host->cmd_mutex);
 }
 
 static void alcor_request_complete(struct alcor_sdmmc_host *host,
@@ -1211,11 +1230,13 @@ static void alcor_request_complete(struct alcor_sdmmc_host *host,
 	/* lectura por el bufer sin errores: copiar a las paginas del bloque (en proceso) antes de completar */
 	if (host->bounce_rd && mrq->data && !mrq->cmd->error && !mrq->data->error) {
 		host->bounce_rd = 0;
+		host->bounce_wait = 1;
 		queue_work(system_dfl_wq, &host->bounce_work);
 		return;
 	}
 	host->bounce_rd = 0;
 	host->bounce_req = 0;
+	host->bounce_wait = 0;	/* completed by another path: a queued copy must not run for it */
 
 	if (dma_timing && host->tm_req0) {
 		u64 now = ktime_get_ns();
