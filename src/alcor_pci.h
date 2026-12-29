@@ -307,7 +307,7 @@ struct alcor_dbg {
 	raw_spinlock_t lock;
 	u32 bar0_init;
 	bool reset_seen;
-	bool aspm_fallback_done;
+	bool aspm_fallback_done;	/* pci_disable_link_state() already asked (once per probe) */
 	bool gone_logged;	/* INT_STATUS=0xffffffff ya registrado */
 	unsigned int head;
 	struct alcor_wr_rec ring[ALCOR_TRACE_RING];
