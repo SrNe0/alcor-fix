@@ -371,7 +371,12 @@ struct alcor_sdmmc_host {
 	struct scatterlist bounce_sg;	/* un solo segmento DMA: el bufer */
 	unsigned int bounce_req:1;	/* esta peticion usa el bufer */
 	unsigned int bounce_rd:1;	/* ... y es una lectura que aun hay que copiar a las paginas del bloque */
-	unsigned int bounce_wait:1;	/* bounce_work queued for host->mrq (cleared by any other completion) */
+	/*
+	 * bounce_work queued for host->mrq (cleared by any other completion). A plain bool, not a
+	 * bitfield: the hardirq fast path (alcor_trigger_data_transfer) rewrites the bitfield word
+	 * that holds bounce_req/bounce_rd.
+	 */
+	bool bounce_wait;
 	struct work_struct bounce_work;	/* copia de salida de las lecturas, en contexto de proceso */
 
 	struct mutex cmd_mutex;
@@ -1189,11 +1194,11 @@ static void alcor_bounce_work(struct work_struct *work)
 	mutex_lock(&host->cmd_mutex);
 	mrq = host->mrq;
 	if (!host->bounce_wait || !mrq) {
-		host->bounce_wait = 0;
+		host->bounce_wait = false;
 		mutex_unlock(&host->cmd_mutex);
 		return;
 	}
-	host->bounce_wait = 0;
+	host->bounce_wait = false;
 	data = mrq->data;
 	if (data) {
 		unsigned int bytes = data->blocks * data->blksz;
@@ -1230,13 +1235,13 @@ static void alcor_request_complete(struct alcor_sdmmc_host *host,
 	/* lectura por el bufer sin errores: copiar a las paginas del bloque (en proceso) antes de completar */
 	if (host->bounce_rd && mrq->data && !mrq->cmd->error && !mrq->data->error) {
 		host->bounce_rd = 0;
-		host->bounce_wait = 1;
+		host->bounce_wait = true;
 		queue_work(system_dfl_wq, &host->bounce_work);
 		return;
 	}
 	host->bounce_rd = 0;
 	host->bounce_req = 0;
-	host->bounce_wait = 0;	/* completed by another path: a queued copy must not run for it */
+	host->bounce_wait = false;	/* completed by another path: a queued copy must not run for it */
 
 	if (dma_timing && host->tm_req0) {
 		u64 now = ktime_get_ns();
