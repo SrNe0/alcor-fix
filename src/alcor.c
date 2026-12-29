@@ -2724,6 +2724,18 @@ static void alcor_timeout_timer(struct work_struct *work)
 						timeout_work);
 	mutex_lock(&host->cmd_mutex);
 
+	/*
+	 * Stale run: the timer expired while another path held cmd_mutex and
+	 * completed the request (its cancel_delayed_work() cannot stop a work
+	 * that is already running). If a new request, or DMA progress, has
+	 * armed the timeout again meanwhile, the work is pending: this run
+	 * belongs to the old arming and must not time out host->mrq.
+	 */
+	if (delayed_work_pending(&host->timeout_work)) {
+		mutex_unlock(&host->cmd_mutex);
+		return;
+	}
+
 	dev_dbg(host->dev, "triggered timeout\n");
 	if (host->mrq) {
 		dev_err(host->dev, "Timeout waiting for hardware interrupt.\n");
