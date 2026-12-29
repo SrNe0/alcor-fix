@@ -20,8 +20,11 @@
 set -u
 
 DIR="$(dirname "$(readlink -f "$0")")"
-DEV=02:00.0          # lector AU6625 (1aea:6625)
-RP=00:1b.0           # root port
+# alcor-fix hp15dk1-fixes: detect the reader instead of the author's 02:00.0 (override: DEV=bb:dd.f)
+DEV="${DEV:-$(lspci -n -d 1aea:6625 2>/dev/null | awk 'NR==1{print $1}')}"
+[ -n "$DEV" ] || { echo "ABORTO: no encuentro un AU6625 (1aea:6625) en lspci; pasa DEV=bb:dd.f" >&2; exit 1; }
+# root port = upstream bridge of the reader (override: RP=bb:dd.f)
+RP="${RP:-$(basename "$(dirname "$(readlink -f "/sys/bus/pci/devices/0000:$DEV")")" | sed 's/^0000://')}"
 ESPERA="${1:-15}"
 PARAMS_ALCOR_PCI="${PARAMS_ALCOR_PCI:-}"
 PARAMS_ALCOR="${PARAMS_ALCOR:-}"
@@ -117,8 +120,13 @@ estado() {  # $1 = etiqueta
 }
 
 # El chip ya reiniciado (BAR0 distinto del asignado por el BIOS) invalida la prueba.
-BAR0_ESPERADO=b4400004
+# expected BAR0 = the address the kernel assigned (sysfs resource) + the read-only type bits
+# (was the author's fixed b4400004; override: BAR0_ESPERADO=xxxxxxxx)
 BAR0_ACTUAL="$(pci $DEV BASE_ADDRESS_0)"
+if [ -z "${BAR0_ESPERADO:-}" ]; then
+    _start="$(awk 'NR==1{print $1}' "/sys/bus/pci/devices/0000:$DEV/resource")"
+    BAR0_ESPERADO="$(printf '%08x' $(( (_start & 0xfffffff0) | (0x$BAR0_ACTUAL & 0xf) )))"
+fi
 if [ "$BAR0_ACTUAL" != "$BAR0_ESPERADO" ]; then
     echo "ABORTO: BASE_ADDRESS_0 de $DEV es '$BAR0_ACTUAL', se esperaba $BAR0_ESPERADO." >&2
     echo "El chip ya esta reiniciado y la prueba no vale. Apaga del todo y arranca en frio." >&2

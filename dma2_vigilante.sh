@@ -9,7 +9,9 @@ set -u
 DIR="$(dirname "$(readlink -f "$0")")"
 source "$DIR/dma2_comun.sh"
 PATRON="$ALERTA_RE"
-DEV=02:00.0
+# alcor-fix hp15dk1-fixes: detect the reader instead of the author's 02:00.0 (override: DEV=bb:dd.f)
+DEV="${DEV:-$(lspci -n -d 1aea:6625 2>/dev/null | awk 'NR==1{print $1}')}"
+[ -n "$DEV" ] || { echo "ABORTO: no encuentro un AU6625 (1aea:6625) en lspci; pasa DEV=bb:dd.f" >&2; exit 1; }
 MARCA="$DIR/ABORTADO-REQUIERE-APAGADO.txt"
 # AER/DPC/TLP/enlace; IOMMU (DMAR en Intel, AMD-Vi/IO_PAGE_FAULT en AMD); anomalias de alcor-fix
 [ "$(id -u)" -eq 0 ] || { echo "Ejecuta con sudo." >&2; exit 1; }
