@@ -95,3 +95,30 @@ cat /sys/module/alcor/version       # alcor-fix-0.7.1
 2. Write a 512 MiB file with `dd oflag=direct conv=fsync`, read it with `iflag=direct`, and compare the sha256.
 3. Eject and re-insert three times.
 4. `journalctl -k -b | grep -E 'alcor|mmc0'` has no `Timeout`, `anomalia`, `DMAR` or `AER` lines.
+
+## 6. Validation against current kernel practice (0.7.2)
+
+**Baseline:** mainline 7.4 (2026-12-20). The target is 6.12 LTS (hp15dk1 runs 6.12.122; 6.12.123 is out). The behaviour below was checked in the 6.12.122 and 7.4 sources, not assumed.
+
+| Rule | Result | Notes |
+|---|---|---|
+| No sleeping in atomic context | **OK** | The hardirq fast path (`alcor_irq` → `alcor_cmd_irq_done` / `alcor_data_irq_done` → `alcor_trigger_data_transfer`) only does MMIO, `sg_miter` with `SG_MITER_ATOMIC`, `mod_delayed_work` and `udelay(1)`. Every `msleep`, the clock code and request completion run from the IRQ thread or process context |
+| `pci_intx()` from hardirq | **OK** | In 6.12.122 and 7.4 it is a plain config write: no devres, no allocation |
+| ASPM handling | **Fixed** (`efc694a`) | `pci_disable_link_state()` returns `-EPERM` / `-EINVAL` when the OS lacks ASPM control (FADT / `pcie_aspm=off`). The core then asks first; the manual LnkCtl clear runs only if it refuses. LnkCtl writes are locked (`pcie_cap_lock`) |
+| PM ops | **Fixed** (`efc694a`) | `DEFINE_SIMPLE_DEV_PM_OPS` + `pm_sleep_ptr()` in both modules |
+| Bounded user input (sysfs parameters) | **Fixed** (`3a6624b`) | The delay parameters are clamped. The others were already clamped, `0444`, or diagnostics. All are root-only |
+| DMA API | **OK** (after `8e2fc36`) | 32-bit mask set, every `dma_map_sg` result checked, each segment checked for 4 KiB alignment and for not crossing 4 GiB, IOVA truncation safe under the mask, syncs match the mapping direction. Without a translating IOMMU: bounce buffer or PIO, never direct DMA (unless the explicit `dma_sin_iommu=1`) |
+| Integer overflow | **OK** | Lengths are `blocks * blksz` ≤ `max_blk_count` × 512 (4 MiB); page counts fit the 16-bit counter (≤ 4096) |
+| Init order / teardown | **OK** (after `404db02`) | Locks and works are set up before the IRQ; remove: host first, then hardware, `synchronize_irq`, then the works |
+| Managed resources | **Mostly** | `pcim_*`, `devm_kzalloc`, `devm_mmc_alloc_host`, `devm_request_threaded_irq`. `mfd_add_devices()` stays unmanaged **on purpose**: with `devm_mfd_add_devices()` the children would be removed after `alcor_pci_remove()` has cleared bus mastering, so `mmc_remove_host()` would run with DMA off |
+| `dev_err_probe()` | Not used | Cosmetic here: no deferrable resources (clocks, regulators, GPIOs) |
+| Export namespaces | Not used | 12 `EXPORT_SYMBOL_GPL` between the two modules. Docs recommend `EXPORT_SYMBOL_NS_GPL`, but the macro changed from a bare identifier (≤ 6.12) to a string literal (6.13+), so an out-of-tree module built for both needs `#if` glue. Worth doing when upstreaming, not for DKMS |
+| Static `mfd_cell` written in probe | Inherited | `alcor_pci_cells[].platform_data = priv` patches a static array (upstream does the same). Harmless with one reader |
+| Lockless hardirq fast path | Inherited | See section 2 |
+| `mdelay(20)` / `mdelay(100)` | Inherited | Only in the AU6601/AU6621 power-on path (not used on the AU6625). Upstream original, timing-sensitive per its comment |
+| Style (checkpatch `--strict`) | Style only | Long lines (the limit has been 100 columns since 2020), `} else`, Spanish words flagged as misspellings |
+| Static analysis | **Not run** | `sparse` (`make C=1`) and `smatch` are not installed on hp15dk1 |
+
+### Install 0.7.2 over 0.7.1
+
+Same steps as section 5, with `0.7.1` → `0.7.2`. **Eject the card before `rmmod`**: at 22:40:15 a reload with the card mounted left the FAT volume dirty (`Volume was not properly unmounted`).
