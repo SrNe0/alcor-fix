@@ -31,8 +31,19 @@ set -u
 export LC_ALL=C
 
 DIR="$(dirname "$(readlink -f "$0")")"
-PCI=0000:02:00.0
-BDF=02:00.0
+# alcor-fix hp15dk1-fixes: detect the reader instead of the author's 02:00.0 (override: BDF=bb:dd.f)
+BDF="${BDF:-$(lspci -n -d 1aea:6625 2>/dev/null | awk 'NR==1{print $1}')}"
+[ -n "$BDF" ] || { echo "ABORTO: no encuentro un AU6625 (1aea:6625) en lspci; pasa BDF=bb:dd.f" >&2; exit 1; }
+PCI="0000:$BDF"
+# expected BAR0 = address assigned by the kernel (sysfs) + the read-only type bits of the current value
+# (was the author's fixed b4400004; override: BAR0_ESPERADO=xxxxxxxx)
+bar0_esperado() {
+    local start cur
+    [ -n "${BAR0_ESPERADO:-}" ] && { echo "$BAR0_ESPERADO"; return; }
+    start="$(awk 'NR==1{print $1}' "/sys/bus/pci/devices/$PCI/resource")"
+    cur="$(setpci -s "$BDF" BASE_ADDRESS_0 2>/dev/null)"
+    printf '%08x' $(( (start & 0xfffffff0) | (0x${cur:-0} & 0xf) ))
+}
 # SYSMOD, SYSPCI y DEV se pueden sustituir solo para probar el script en seco
 SYSMOD="${SYSMOD:-/sys/module}"
 SYSPCI="${SYSPCI:-/sys/bus/pci/devices}"
@@ -218,7 +229,7 @@ principal() {
     local bar0 bar0_f
     bar0="$(setpci -s $BDF BASE_ADDRESS_0 2>/dev/null)"
     echo "BAR0 antes: ${bar0:-?}"
-    [ -z "$bar0" ] || [ "$bar0" = b4400004 ] || { echo "NO EJECUTADO: BAR0=$bar0 (se esperaba b4400004; el chip se reinicio: reinicia el equipo)."; return; }
+    [ -z "$bar0" ] || [ "$bar0" = "$(bar0_esperado)" ] || { echo "NO EJECUTADO: BAR0=$bar0 (se esperaba $(bar0_esperado); el chip se reinicio: reinicia el equipo)."; return; }
 
     # cursor del journal: "lineas nuevas desde el inicio de la prueba"
     local cur

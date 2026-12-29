@@ -222,25 +222,36 @@ void alcor_trace(struct alcor_pci_priv *priv, const char *fmt, ...)
 EXPORT_SYMBOL_GPL(alcor_trace);
 
 /*
- * NOTAS.md 3.1 y 7.A.1: ASPM fuera ANTES de tocar la tarjeta. Si el SO no
- * controla ASPM (FADT), pci_disable_link_state() falla y el enlace queda como
- * lo dejo el BIOS; entonces se borran LnkCtl[1:0] a mano: primero el
- * dispositivo y despues el root port (como Windows al deshabilitar).
+ * NOTAS.md 3.1 y 7.A.1: ASPM off BEFORE touching the card.
+ *
+ * The PCI core is asked first (once per probe; it warns on every refusal): when the OS owns
+ * ASPM, pci_disable_link_state() turns L0s/L1 off on both ends AND records it, so the ASPM core
+ * will not re-enable it later (policy change, restore of LnkCtl). Only if the core refuses
+ * (FADT ACPI_FADT_NO_ASPM / no _OSC control / pcie_aspm=off: -EPERM or -EINVAL, the case on HP
+ * Pavilion 15) or the bits are still set are LnkCtl[1:0] cleared by hand: device first, then the
+ * upstream port, as the Windows driver does. pcie_capability_clear_word() on PCI_EXP_LNKCTL takes
+ * pcie_cap_lock (6.5+), so it does not race the ASPM core or other LnkCtl writers.
+ * Re-run at power on and resume: firmware may set ASPM again.
  */
 void alcor_aspm_off(struct alcor_pci_priv *priv, const char *why)
 {
 	struct pci_dev *pdev = priv->pdev;
 	struct pci_dev *rp = priv->parent_pdev;
 	u16 d = 0xffff, r = 0;
-	int ret = -1;
+	int ret = 1;	/* 1 = core not asked in this call */
+
+	if (!priv->dbg->aspm_fallback_done) {
+		priv->dbg->aspm_fallback_done = true;
+		ret = pci_disable_link_state(pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+	}
 
 	pcie_capability_read_word(pdev, PCI_EXP_LNKCTL, &d);
 	if (rp)
 		pcie_capability_read_word(rp, PCI_EXP_LNKCTL, &r);
-	dev_dbg(&pdev->dev, "alcor-fix: ASPM off (%s): LnkCtl dev=%04x rp=%04x\n",
-		why, d, r);
+	dev_dbg(&pdev->dev, "alcor-fix: ASPM off (%s): pci_disable_link_state=%d, LnkCtl dev=%04x rp=%04x\n",
+		why, ret, d, r);
 
-	/* borrado directo: primero el dispositivo, despues el root port */
+	/* direct clear only where the core could not (or did not) */
 	if (d & PCI_EXP_LNKCTL_ASPMC) {
 		pcie_capability_clear_word(pdev, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_ASPMC);
 		udelay(1);
@@ -250,24 +261,15 @@ void alcor_aspm_off(struct alcor_pci_priv *priv, const char *why)
 		udelay(1);
 	}
 
-	d = 0xffff;
-	r = 0;
-	pcie_capability_read_word(pdev, PCI_EXP_LNKCTL, &d);
-	if (rp)
-		pcie_capability_read_word(rp, PCI_EXP_LNKCTL, &r);
-
-	/* solo si el borrado directo no funciono: kernel, una sola vez */
-	if (((d | r) & PCI_EXP_LNKCTL_ASPMC) && !priv->dbg->aspm_fallback_done) {
-		priv->dbg->aspm_fallback_done = true;
-		ret = pci_disable_link_state(pdev,
-					     PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+	if ((d | r) & PCI_EXP_LNKCTL_ASPMC) {
+		d = 0xffff;
+		r = 0;
 		pcie_capability_read_word(pdev, PCI_EXP_LNKCTL, &d);
 		if (rp)
 			pcie_capability_read_word(rp, PCI_EXP_LNKCTL, &r);
+		dev_dbg(&pdev->dev, "alcor-fix: ASPM off (%s): cleared by hand, LnkCtl final dev=%04x rp=%04x\n",
+			why, d, r);
 	}
-	dev_dbg(&pdev->dev,
-		"alcor-fix: ASPM off (%s): LnkCtl final dev=%04x rp=%04x (pci_disable_link_state=%d)\n",
-		why, d, r, ret);
 }
 EXPORT_SYMBOL_GPL(alcor_aspm_off);
 
@@ -569,7 +571,6 @@ static void alcor_pci_remove(struct pci_dev *pdev)
 	pci_set_drvdata(pdev, NULL);
 }
 
-#ifdef CONFIG_PM_SLEEP
 static int alcor_suspend(struct device *dev)
 {
 	return 0;
@@ -585,9 +586,9 @@ static int alcor_resume(struct device *dev)
 
 	return 0;
 }
-#endif /* CONFIG_PM_SLEEP */
 
-static SIMPLE_DEV_PM_OPS(alcor_pci_pm_ops, alcor_suspend, alcor_resume);
+/* modern form (upstream 80195a4358d0): no #ifdef, the compiler drops the ops when !CONFIG_PM_SLEEP */
+static DEFINE_SIMPLE_DEV_PM_OPS(alcor_pci_pm_ops, alcor_suspend, alcor_resume);
 
 static struct pci_driver alcor_driver = {
 	.name	=	DRV_NAME_ALCOR_PCI,
@@ -595,7 +596,7 @@ static struct pci_driver alcor_driver = {
 	.probe	=	alcor_pci_probe,
 	.remove =	alcor_pci_remove,
 	.driver	=	{
-		.pm	= &alcor_pci_pm_ops
+		.pm	= pm_sleep_ptr(&alcor_pci_pm_ops),
 	},
 };
 

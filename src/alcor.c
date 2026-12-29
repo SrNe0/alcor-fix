@@ -243,25 +243,41 @@ static unsigned int uhs_win;
 module_param(uhs_win, uint, 0644);
 MODULE_PARM_DESC(uhs_win, "alcor-fix: UHS diagnostico (def. 0, no hace falta): bit0=reloj de identificacion justo tras 0x83=0x80, bit1=pads Sdr100 antes de CMD11, bit6=comprobacion estricta de 0x84 a 1,8 V");
 
+/*
+ * Tuning options (hp15dk1-fixes; default = alcor-fix 0.7 behaviour).
+ * tune_passes: a phase counts as good only if N CMD19 tests in a row pass (1 = as before; the
+ *   Windows routine also tests once). Rejects phases that pass by luck at the edge of the eye.
+ * tune_wrap: treat the 16 phases of 0x86[3:0] as a circle, so a window like 9..15 + 0..2 is one
+ *   window of 10 and its centre is used (0 = as before / as Windows: no wrap, NOTAS 8.5). That the
+ *   phases are circular is an assumption [HIPOTESIS]; check with the stat lines before keeping it.
+ */
+static unsigned int tune_passes = 1;
+module_param(tune_passes, uint, 0644);
+MODULE_PARM_DESC(tune_passes, "alcor-fix: UHS tuning: CMD19 tests that must pass in a row per phase (def. 1, max 4)");
+
+static bool tune_wrap;
+module_param(tune_wrap, bool, 0644);
+MODULE_PARM_DESC(tune_wrap, "alcor-fix: UHS tuning: treat the 16 phases as circular when choosing the window (def. 0)");
+
 static bool force_pio = true;
 module_param(force_pio, bool, 0444);
 MODULE_PARM_DESC(force_pio, "alcor-fix: no usar nunca DMA, solo PIO (def. 1)");
 
 static unsigned int cmd_delay_us = 20;
 module_param(cmd_delay_us, uint, 0644);
-MODULE_PARM_DESC(cmd_delay_us, "alcor-fix: espera antes de cada comando a reloj de identificacion (NOTAS 2.6 p.13; def. 20)");
+MODULE_PARM_DESC(cmd_delay_us, "alcor-fix: espera antes de cada comando a reloj de identificacion (NOTAS 2.6 p.13; def. 20; max 1000)");
 
 static unsigned int detect_delay_ms = 200;
 module_param(detect_delay_ms, uint, 0644);
-MODULE_PARM_DESC(detect_delay_ms, "alcor-fix: debounce de la deteccion de tarjeta; los cambios de DETECT_STATUS solo se notifican si siguen igual tras este tiempo (def. 200)");
+MODULE_PARM_DESC(detect_delay_ms, "alcor-fix: debounce de la deteccion de tarjeta; los cambios de DETECT_STATUS solo se notifican si siguen igual tras este tiempo (def. 200; max 5000)");
 
 static unsigned int pwr_off_ms = 100;
 module_param(pwr_off_ms, uint, 0644);
-MODULE_PARM_DESC(pwr_off_ms, "alcor-fix: espera del apagado previo en el encendido (NOTAS 2.6 p.1 dice 10; def. 100, medido)");
+MODULE_PARM_DESC(pwr_off_ms, "alcor-fix: espera del apagado previo en el encendido (NOTAS 2.6 p.1 dice 10; def. 100, medido; max 2000)");
 
 static unsigned int pwr_settle_ms = 50;
 module_param(pwr_settle_ms, uint, 0644);
-MODULE_PARM_DESC(pwr_settle_ms, "alcor-fix: espera extra al final del encendido (def. 50, medido)");
+MODULE_PARM_DESC(pwr_settle_ms, "alcor-fix: espera extra al final del encendido (def. 50, medido; max 2000)");
 
 /*
  * Diagnostico de velocidad (NO cambia el comportamiento). Con pio_stats=1 se
@@ -371,6 +387,12 @@ struct alcor_sdmmc_host {
 	struct scatterlist bounce_sg;	/* un solo segmento DMA: el bufer */
 	unsigned int bounce_req:1;	/* esta peticion usa el bufer */
 	unsigned int bounce_rd:1;	/* ... y es una lectura que aun hay que copiar a las paginas del bloque */
+	/*
+	 * bounce_work queued for host->mrq (cleared by any other completion). A plain bool, not a
+	 * bitfield: the hardirq fast path (alcor_trigger_data_transfer) rewrites the bitfield word
+	 * that holds bounce_req/bounce_rd.
+	 */
+	bool bounce_wait;
 	struct work_struct bounce_work;	/* copia de salida de las lecturas, en contexto de proceso */
 
 	struct mutex cmd_mutex;
@@ -995,8 +1017,9 @@ static void alcor_send_cmd(struct alcor_sdmmc_host *host,
 		host->vchk = ALCOR_VCHK_LOW;	/* NOTAS 8.1 paso 3: lo comprobara card_busy() */
 	}
 	/* NOTAS 2.6 p.13: 20 us entre comandos a reloj de identificacion */
+	/* busy wait under cmd_mutex: bound the 0644 parameter (udelay > ~1 ms is discouraged) */
 	if (cmd_delay_us && host->ident_clk)
-		udelay(cmd_delay_us);
+		udelay(min(READ_ONCE(cmd_delay_us), 1000u));
 	alcor_prepare_data(host, cmd);
 
 	dev_dbg(host->dev, "send CMD. opcode: 0x%02x, arg; 0x%08x\n",
@@ -1157,11 +1180,11 @@ static void alcor_bounce_start(struct alcor_sdmmc_host *host, struct mmc_request
 			st.bnc_pio++;
 			return;
 		}
-		dma_sync_single_for_device(alcor_dma_dev(host), host->bounce_addr, bytes, DMA_TO_DEVICE);
+		dma_sync_single_for_device(alcor_dma_dev(host), host->bounce_addr, bytes, DMA_BIDIRECTIONAL);
 		st.bnc_ns += ktime_get_ns() - t0;
 		st.bnc_bytes += bytes;
 	} else {
-		dma_sync_single_for_device(alcor_dma_dev(host), host->bounce_addr, bytes, DMA_FROM_DEVICE);
+		dma_sync_single_for_device(alcor_dma_dev(host), host->bounce_addr, bytes, DMA_BIDIRECTIONAL);
 		host->bounce_rd = 1;
 	}
 	sg_init_one(&host->bounce_sg, host->bounce_buf, bytes);
@@ -1175,20 +1198,38 @@ static void alcor_bounce_start(struct alcor_sdmmc_host *host, struct mmc_request
 static void alcor_bounce_work(struct work_struct *work)
 {
 	struct alcor_sdmmc_host *host = container_of(work, struct alcor_sdmmc_host, bounce_work);
-	struct mmc_request *mrq = host->mrq;
-	struct mmc_data *data = mrq ? mrq->data : NULL;
+	struct mmc_request *mrq;
+	struct mmc_data *data;
 
+	/*
+	 * Under cmd_mutex like every other completion path (IRQ thread,
+	 * timeout_work, cd_work). bounce_wait says this request is still
+	 * the one that queued the copy: if cd_work (card removed) or a
+	 * timeout completed it in between, host->mrq is NULL or already a
+	 * NEW request, whose pages must not receive this buffer.
+	 */
+	mutex_lock(&host->cmd_mutex);
+	mrq = host->mrq;
+	if (!host->bounce_wait || !mrq) {
+		host->bounce_wait = false;
+		mutex_unlock(&host->cmd_mutex);
+		return;
+	}
+	host->bounce_wait = false;
+	data = mrq->data;
 	if (data) {
 		unsigned int bytes = data->blocks * data->blksz;
 		u64 t0 = ktime_get_ns();
 
-		dma_sync_single_for_cpu(alcor_dma_dev(host), host->bounce_addr, bytes, DMA_FROM_DEVICE);
+		/* direction must match the dma_map_single() of the buffer (BIDIRECTIONAL) */
+		dma_sync_single_for_cpu(alcor_dma_dev(host), host->bounce_addr, bytes, DMA_BIDIRECTIONAL);
 		if (sg_copy_from_buffer(data->sg, data->sg_len, host->bounce_buf, bytes) != bytes)
 			data->error = -EIO;
 		st.bnc_ns += ktime_get_ns() - t0;
 		st.bnc_bytes += bytes;
 	}
 	alcor_request_complete(host, 1);
+	mutex_unlock(&host->cmd_mutex);
 }
 
 static void alcor_request_complete(struct alcor_sdmmc_host *host,
@@ -1211,11 +1252,13 @@ static void alcor_request_complete(struct alcor_sdmmc_host *host,
 	/* lectura por el bufer sin errores: copiar a las paginas del bloque (en proceso) antes de completar */
 	if (host->bounce_rd && mrq->data && !mrq->cmd->error && !mrq->data->error) {
 		host->bounce_rd = 0;
+		host->bounce_wait = true;
 		queue_work(system_dfl_wq, &host->bounce_work);
 		return;
 	}
 	host->bounce_rd = 0;
 	host->bounce_req = 0;
+	host->bounce_wait = false;	/* completed by another path: a queued copy must not run for it */
 
 	if (dma_timing && host->tm_req0) {
 		u64 now = ktime_get_ns();
@@ -1567,7 +1610,7 @@ static void alcor_cd_irq(struct alcor_sdmmc_host *host, u32 intmask)
 
 	/* cada flanco reinicia la ventana: solo cuenta el estado final estable */
 	mod_delayed_work(system_dfl_wq, &host->cd_work,
-			 msecs_to_jiffies(detect_delay_ms));
+			 msecs_to_jiffies(min(READ_ONCE(detect_delay_ms), 5000u)));
 }
 
 /*
@@ -2172,6 +2215,8 @@ static int alcor_execute_tuning(struct mmc_host *mmc, u32 opcode)
 	u8 base, saved_cnt, line[ALCOR_TUNE_PHASES + 1];
 	u16 good = 0;
 	int ret = 0;
+	unsigned int passes;
+	bool wrapped = false;
 
 	if (mmc->ios.clock <= 50000000)
 		return 0;	/* NOTAS 8.5: solo con reloj > 50 MHz */
@@ -2183,12 +2228,18 @@ static int alcor_execute_tuning(struct mmc_host *mmc, u32 opcode)
 	host->tuning = true;
 	mutex_unlock(&host->cmd_mutex);
 
+	passes = clamp(READ_ONCE(tune_passes), 1u, 4u);
 	for (ph = 0; ph < ALCOR_TUNE_PHASES; ph++) {
+		unsigned int p;
+		bool ok = true;
+
 		mutex_lock(&host->cmd_mutex);
 		alcor_write8(priv, base | ph, AU6601_CLK_DELAY);
 		mutex_unlock(&host->cmd_mutex);
 
-		if (mmc_send_tuning(mmc, opcode, NULL) == 0)
+		for (p = 0; p < passes && ok; p++)
+			ok = mmc_send_tuning(mmc, opcode, NULL) == 0;
+		if (ok)
 			good |= BIT(ph);
 	}
 
@@ -2207,15 +2258,43 @@ static int alcor_execute_tuning(struct mmc_host *mmc, u32 opcode)
 		}
 	}
 
+	/*
+	 * tune_wrap: longest run on the circle (phase 15 is followed by 0). Scan two laps and
+	 * cap the run at 16; all 16 good keeps the linear result (0..15, centre 7).
+	 */
+	if (READ_ONCE(tune_wrap) && good && good != 0xffff) {
+		int run = 0, wstart = -1, wlen = 0;
+
+		for (ph = 0; ph < 2 * ALCOR_TUNE_PHASES; ph++) {
+			if (good & BIT(ph % ALCOR_TUNE_PHASES)) {
+				if (!run)
+					run_start = ph;
+				if (++run > wlen && run <= ALCOR_TUNE_PHASES) {
+					wlen = run;
+					wstart = run_start;
+				}
+			} else {
+				run = 0;
+			}
+		}
+		if (wlen > best_len) {
+			best_len = wlen;
+			best_start = wstart;
+			wrapped = true;
+		}
+	}
+
 	mutex_lock(&host->cmd_mutex);
 	host->tuning = false;
 	alcor_write8(priv, saved_cnt, AU6601_TIME_OUT_CTRL);
 	if (best_len) {
-		chosen = best_start + (best_len - 1) / 2;	/* (inicio + fin) >> 1 */
+		chosen = (best_start + (best_len - 1) / 2) % ALCOR_TUNE_PHASES;	/* (inicio + fin) >> 1 */
 		alcor_write8(priv, base | chosen, AU6601_CLK_DELAY);
 		dev_info(host->dev,
-			 "alcor-fix: UHS: tuning CMD%u: fases buenas 0x%04x [%s] (0..15), tramo %d-%d, elegida %d\n",
-			 opcode, good, line, best_start, best_start + best_len - 1, chosen);
+			 "alcor-fix: UHS: tuning CMD%u: fases buenas 0x%04x [%s] (0..15), tramo %d-%d%s, elegida %d (passes=%u)\n",
+			 opcode, good, line, best_start % ALCOR_TUNE_PHASES,
+			 (best_start + best_len - 1) % ALCOR_TUNE_PHASES, wrapped ? " (circular)" : "",
+			 chosen, passes);
 	} else {
 		alcor_write8(priv, base, AU6601_CLK_DELAY);
 		dev_err(host->dev, "alcor-fix: UHS: tuning CMD%u FALLIDO: ninguna de las 16 fases es buena\n",
@@ -2479,7 +2558,7 @@ static void alcor_power_on_6625(struct alcor_sdmmc_host *host,
 	alcor_rmw8(host, AU6601_OUTPUT_ENABLE, AU6601_SD_CARD, 0);
 	alcor_rmw8(host, AU6601_POWER_CONTROL, AU6601_SD_CARD, 0);
 	alcor_write8(priv, 0, AU6601_OPT);
-	msleep(pwr_off_ms);
+	msleep(min(READ_ONCE(pwr_off_ms), 2000u));
 	alcor_trace(priv, "power_on 1: apagado previo + %u ms", pwr_off_ms);
 
 	/* 2-3 */
@@ -2516,7 +2595,7 @@ static void alcor_power_on_6625(struct alcor_sdmmc_host *host,
 	/* 9 */
 	alcor_write8(priv, 0x7d, AU6601_TIME_OUT_CTRL);
 	if (pwr_settle_ms)
-		msleep(pwr_settle_ms);
+		msleep(min(READ_ONCE(pwr_settle_ms), 2000u));
 	alcor_trace(priv, "power_on 9: TIME_OUT_CTRL=0x7d (fin)");
 }
 
@@ -2697,6 +2776,18 @@ static void alcor_timeout_timer(struct work_struct *work)
 	struct alcor_sdmmc_host *host = container_of(d, struct alcor_sdmmc_host,
 						timeout_work);
 	mutex_lock(&host->cmd_mutex);
+
+	/*
+	 * Stale run: the timer expired while another path held cmd_mutex and
+	 * completed the request (its cancel_delayed_work() cannot stop a work
+	 * that is already running). If a new request, or DMA progress, has
+	 * armed the timeout again meanwhile, the work is pending: this run
+	 * belongs to the old arming and must not time out host->mrq.
+	 */
+	if (delayed_work_pending(&host->timeout_work)) {
+		mutex_unlock(&host->cmd_mutex);
+		return;
+	}
 
 	dev_dbg(host->dev, "triggered timeout\n");
 	if (host->mrq) {
@@ -3067,22 +3158,41 @@ static int alcor_pci_sdmmc_drv_probe(struct platform_device *pdev)
 	/* por si un 0xffffffff anterior dejo INTx desactivada */
 	pci_intx(priv->pdev, 1);
 
+	/*
+	 * Upstream c688a972baa9 ("mmc: alcor: init cmd_mutex and timeout_work
+	 * before requesting the IRQ"): the line is IRQF_SHARED, so the handler
+	 * can run as soon as it is requested. alcor_irq_thread() takes
+	 * cmd_mutex at once, and alcor_cd_irq() schedules cd_work, so both
+	 * (and timeout_work) must be initialised first.
+	 */
+	mutex_init(&host->cmd_mutex);
+	INIT_DELAYED_WORK(&host->timeout_work, alcor_timeout_timer);
+	INIT_DELAYED_WORK(&host->cd_work, alcor_cd_work);
+
 	ret = devm_request_threaded_irq(&pdev->dev, priv->irq,
 			alcor_irq, alcor_irq_thread, IRQF_SHARED,
 			DRV_NAME_ALCOR_PCI_SDMMC, host);
 	if (ret)
 		return ret;
 
-	mutex_init(&host->cmd_mutex);
-	INIT_DELAYED_WORK(&host->timeout_work, alcor_timeout_timer);
-	INIT_DELAYED_WORK(&host->cd_work, alcor_cd_work);
-
 	alcor_init_mmc(host);
 	alcor_hw_init(host);
 
 	dev_set_drvdata(&pdev->dev, host);
 
-	return mmc_add_host(mmc);
+	ret = mmc_add_host(mmc);
+	if (ret) {
+		/*
+		 * hw_init() unmasked the card-detect IRQ: quiesce the chip and
+		 * flush the works before devm frees host (and the IRQ).
+		 */
+		alcor_hw_uninit(host);
+		synchronize_irq(priv->irq);
+		cancel_delayed_work_sync(&host->cd_work);
+		cancel_delayed_work_sync(&host->timeout_work);
+		cancel_work_sync(&host->bounce_work);
+	}
+	return ret;
 }
 
 static void alcor_pci_sdmmc_drv_remove(struct platform_device *pdev)

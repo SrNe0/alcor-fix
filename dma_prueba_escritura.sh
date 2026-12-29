@@ -187,7 +187,7 @@ principal() {
     local bar0 bar0_f
     bar0="$(setpci -s $BDF BASE_ADDRESS_0 2>/dev/null)"
     echo "BAR0 antes: ${bar0:-?}"
-    [ -z "$bar0" ] || [ "$bar0" = b4400004 ] || { echo "NO EJECUTADO: BAR0=$bar0 (se esperaba b4400004; el chip se reinicio: reinicia el equipo)."; return; }
+    [ -z "$bar0" ] || [ "$bar0" = "$(bar0_esperado)" ] || { echo "NO EJECUTADO: BAR0=$bar0 (se esperaba $(bar0_esperado); el chip se reinicio: reinicia el equipo)."; return; }
 
     local cur
     cur="$(journalctl -k -n 0 --show-cursor --no-pager 2>/dev/null | sed -n 's/^-- cursor: //p')"
