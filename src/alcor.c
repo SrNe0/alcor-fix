@@ -243,6 +243,22 @@ static unsigned int uhs_win;
 module_param(uhs_win, uint, 0644);
 MODULE_PARM_DESC(uhs_win, "alcor-fix: UHS diagnostico (def. 0, no hace falta): bit0=reloj de identificacion justo tras 0x83=0x80, bit1=pads Sdr100 antes de CMD11, bit6=comprobacion estricta de 0x84 a 1,8 V");
 
+/*
+ * Tuning options (hp15dk1-fixes; default = alcor-fix 0.7 behaviour).
+ * tune_passes: a phase counts as good only if N CMD19 tests in a row pass (1 = as before; the
+ *   Windows routine also tests once). Rejects phases that pass by luck at the edge of the eye.
+ * tune_wrap: treat the 16 phases of 0x86[3:0] as a circle, so a window like 9..15 + 0..2 is one
+ *   window of 10 and its centre is used (0 = as before / as Windows: no wrap, NOTAS 8.5). That the
+ *   phases are circular is an assumption [HIPOTESIS]; check with the stat lines before keeping it.
+ */
+static unsigned int tune_passes = 1;
+module_param(tune_passes, uint, 0644);
+MODULE_PARM_DESC(tune_passes, "alcor-fix: UHS tuning: CMD19 tests that must pass in a row per phase (def. 1, max 4)");
+
+static bool tune_wrap;
+module_param(tune_wrap, bool, 0644);
+MODULE_PARM_DESC(tune_wrap, "alcor-fix: UHS tuning: treat the 16 phases as circular when choosing the window (def. 0)");
+
 static bool force_pio = true;
 module_param(force_pio, bool, 0444);
 MODULE_PARM_DESC(force_pio, "alcor-fix: no usar nunca DMA, solo PIO (def. 1)");
@@ -2198,6 +2214,8 @@ static int alcor_execute_tuning(struct mmc_host *mmc, u32 opcode)
 	u8 base, saved_cnt, line[ALCOR_TUNE_PHASES + 1];
 	u16 good = 0;
 	int ret = 0;
+	unsigned int passes;
+	bool wrapped = false;
 
 	if (mmc->ios.clock <= 50000000)
 		return 0;	/* NOTAS 8.5: solo con reloj > 50 MHz */
@@ -2209,12 +2227,18 @@ static int alcor_execute_tuning(struct mmc_host *mmc, u32 opcode)
 	host->tuning = true;
 	mutex_unlock(&host->cmd_mutex);
 
+	passes = clamp(READ_ONCE(tune_passes), 1u, 4u);
 	for (ph = 0; ph < ALCOR_TUNE_PHASES; ph++) {
+		unsigned int p;
+		bool ok = true;
+
 		mutex_lock(&host->cmd_mutex);
 		alcor_write8(priv, base | ph, AU6601_CLK_DELAY);
 		mutex_unlock(&host->cmd_mutex);
 
-		if (mmc_send_tuning(mmc, opcode, NULL) == 0)
+		for (p = 0; p < passes && ok; p++)
+			ok = mmc_send_tuning(mmc, opcode, NULL) == 0;
+		if (ok)
 			good |= BIT(ph);
 	}
 
@@ -2233,15 +2257,43 @@ static int alcor_execute_tuning(struct mmc_host *mmc, u32 opcode)
 		}
 	}
 
+	/*
+	 * tune_wrap: longest run on the circle (phase 15 is followed by 0). Scan two laps and
+	 * cap the run at 16; all 16 good keeps the linear result (0..15, centre 7).
+	 */
+	if (READ_ONCE(tune_wrap) && good && good != 0xffff) {
+		int run = 0, wstart = -1, wlen = 0;
+
+		for (ph = 0; ph < 2 * ALCOR_TUNE_PHASES; ph++) {
+			if (good & BIT(ph % ALCOR_TUNE_PHASES)) {
+				if (!run)
+					run_start = ph;
+				if (++run > wlen && run <= ALCOR_TUNE_PHASES) {
+					wlen = run;
+					wstart = run_start;
+				}
+			} else {
+				run = 0;
+			}
+		}
+		if (wlen > best_len) {
+			best_len = wlen;
+			best_start = wstart;
+			wrapped = true;
+		}
+	}
+
 	mutex_lock(&host->cmd_mutex);
 	host->tuning = false;
 	alcor_write8(priv, saved_cnt, AU6601_TIME_OUT_CTRL);
 	if (best_len) {
-		chosen = best_start + (best_len - 1) / 2;	/* (inicio + fin) >> 1 */
+		chosen = (best_start + (best_len - 1) / 2) % ALCOR_TUNE_PHASES;	/* (inicio + fin) >> 1 */
 		alcor_write8(priv, base | chosen, AU6601_CLK_DELAY);
 		dev_info(host->dev,
-			 "alcor-fix: UHS: tuning CMD%u: fases buenas 0x%04x [%s] (0..15), tramo %d-%d, elegida %d\n",
-			 opcode, good, line, best_start, best_start + best_len - 1, chosen);
+			 "alcor-fix: UHS: tuning CMD%u: fases buenas 0x%04x [%s] (0..15), tramo %d-%d%s, elegida %d (passes=%u)\n",
+			 opcode, good, line, best_start % ALCOR_TUNE_PHASES,
+			 (best_start + best_len - 1) % ALCOR_TUNE_PHASES, wrapped ? " (circular)" : "",
+			 chosen, passes);
 	} else {
 		alcor_write8(priv, base, AU6601_CLK_DELAY);
 		dev_err(host->dev, "alcor-fix: UHS: tuning CMD%u FALLIDO: ninguna de las 16 fases es buena\n",
